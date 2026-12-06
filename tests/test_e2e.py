@@ -39,8 +39,11 @@ def run(capsys, *args) -> tuple[int, str]:
 
 @pytest.fixture(scope="module")
 def project(tmp_path_factory):
+    import shutil
     import sys
 
+    if not shutil.which("say"):  # the fixture's speech comes from macOS `say`; the product itself does not need it
+        pytest.skip("test media needs macOS `say` for speech (Windows/Linux CI skips this end-to-end flow)")
     sys.path.insert(0, str(HERE))
     from make_media import make
 
