@@ -434,8 +434,9 @@ def cmd_setup(a) -> int:
     rows = doctor() if a.check else setup(skip_models=a.no_models, log=_err)
     bad = 0
     for name, ok, note in rows:
-        print(f"{'ok ' if ok else 'MISSING'} {name}: {note}")
-        bad += not ok
+        skipped = not ok and a.no_models and name.startswith("model ")  # asked not to fetch: report, don't fail
+        print(f"{'ok ' if ok else 'skipped' if skipped else 'MISSING'} {name}: {note}")
+        bad += not ok and not skipped
     return 0 if not bad else 2
 
 

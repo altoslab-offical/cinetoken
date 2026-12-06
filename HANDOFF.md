@@ -111,6 +111,11 @@
 Tommy 要「讓 Windows 也能用」。打包結果：`dist/cinetoken-1.2.0-windows.zip`，內容是 `git archive` 匯出的 v1.2.0，加上
 `uv.lock`；使用者雙擊 `install-windows.cmd` 安裝，說明見 `docs/WINDOWS.md`。
 
+**公開發布（2026-12-06，Tommy 指定公開）**：repo https://github.com/altoslab-offical/cinetoken ，
+下載 https://github.com/altoslab-offical/cinetoken/releases/download/v1.2.0/cinetoken-1.2.0-windows.zip 。
+推上去的是單一 commit 的快照，作者 email 是 GitHub noreply，不帶本機歷史，因為本機 commit 的作者欄位有私人 Gmail。
+本機 repo 沒有設定 remote；之後要更新，用同樣做法推快照，不要直接 `git push` 本機的歷史。
+
 **改了什麼，以及為什麼**
 - 人臉偵測改成可替換：Mac 用 Apple Vision，其他平台用 OpenCV YuNet（`faces_cv.py`）。模型由 `ct setup` 下載，0.23 MB，MIT 授權。
   OpenCV 5 已經不附 Haar cascade，所以沒有免下載的選項。`CINETOKEN_FACES=vision|opencv` 可以強制指定其中一個。
