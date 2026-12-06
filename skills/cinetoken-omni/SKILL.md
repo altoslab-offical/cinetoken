@@ -1,0 +1,89 @@
+---
+name: cinetoken-omni
+description: Edit any video with the CineToken engine by writing a compact .cine shot table (CineDSL) and compiling it with ct (CLI) or ct_* MCP tools. Covers film essays, Shorts/TikTok/Reels, streamer/variety highlights, esports/sports highlights, AI-generated footage and explainers/vlogs. Use whenever cutting, editing, reframing or publishing video.
+allowed-tools: Read Write Edit Bash
+---
+
+# CineToken Omni (hub)
+
+You never write FFmpeg, JSX or millisecond JSON. You write one small text file, `edit.cine`;
+the compiler renders frame-exact video. `ct lint` enforces every rule, so when unsure, lint.
+
+## Token budget: load exactly one mode file
+
+1. Decide the mode from the task (table below). Read **only** `modes/<that file>`. Never read all of them.
+2. Read `QUALITY.md` once: it defines done (`ct qa` PASS), the human-eye pass and the upload steps.
+3. Read **one** craft file when you write or fix a cut: `craft/long-form.md` (16:9 essays) or `craft/shorts.md` (9:16); `craft/packaging.md` before writing the title, thumbnail and description.
+4. Read the project's `manifest.toon` once. Use `ct look` (one contact-sheet image) instead of extracting frames.
+5. After a render, read only FAIL lines and the sheets, then `ct patch` only the bad rows. Unchanged rows come from cache.
+
+| task | `mode:` | file | status |
+|---|---|---|---|
+| film / series analysis, ending explained | `cinema-essay` (default) | `modes/01-cinema-essay.md` | ready |
+| 9:16 Shorts / TikTok / Reels / Douyin, incl. cutdowns of a long video | `shortform-viral` | `modes/05-shortform-viral.md` | partial |
+| streamer VOD / VTuber / variety-show highlights | `variety-streamer` | `modes/03-variety-streamer.md` | planned |
+| esports / sports / music-sync montage | `highlight-edit` | `modes/04-highlight-edit.md` | planned |
+| AI-generated footage: prompt -> proxy -> trim -> upscale | `ai-gen-studio` | `modes/02-ai-gen-studio.md` | planned |
+| finance/tech explainer, POV vlog, podcast mascot stage | `explainer-vlog` | `modes/06-explainer-vlog.md` | planned |
+
+**Status means what it says.** A code marked `plan` in `ct catalog` is accepted and *substituted* (lint W199 names what
+rendered instead). Vocabulary that a planned mode file lists but the catalog lacks is rejected (E001): do not write it.
+Never tell the user a planned effect was rendered. `ct catalog <cat>` is the source of truth.
+
+## Tools (CLI and MCP are the same engine)
+
+| step | CLI | MCP |
+|---|---|---|
+| new project | `ct init <dir>` | (CLI) |
+| analyse media | `ct ingest media` | `ct_ingest` |
+| contact sheet + dialogue of a range | `ct look f_x 1:20:00-1:25:00` | `ct_look` |
+| find a line / word-exact cut | `ct find f_x "death trap"` / `ct quote f_x "..."` | `ct_find` (`exact=true`) |
+| script check before voicing (length, cold open, cues, AI tells) | `ct script-check script/x.txt --min 10` | (CLI) |
+| narration from a script | `ct voice script/x.txt` | `ct_voice` |
+| full-length draft (score arc, end screen) / Short from a range | `ct draft --vo vo_x --out x.cine` / `--range s38-s47 --aspect 9:16` | (CLI) |
+| codes and their status | `ct catalog cam` | `ct_catalog` |
+| check | `ct lint edit.cine` | `ct_lint` |
+| preview + sheets | `ct preview edit.cine` | `ct_render mode=preview` |
+| **mandatory self-review** | `ct critique edit.cine --video renders/x.mp4` | `ct_critique` |
+| fix one row | `ct patch edit.cine 12 "<row>"` | `ct_patch` |
+| master (-14 LUFS, <= -1 dBTP) | `ct render edit.cine --verify` | `ct_render mode=final` |
+| **publish gate (definition of done)** | `ct qa edit.cine --render` | `ct_qa render=true` |
+| chapter lines for the description | `ct chapters edit.cine` | (CLI) |
+| thumbnail (frame + <= 3 words) | `ct thumb f_x --at 1:27:53 --text "DEATH TRAP."` | (CLI) |
+| 3 thumbnail candidates from the cut (faces, Test & Compare) | `ct thumb f_x --pick x.cine --text "DEATH TRAP." --out renders/yt/x_thumb.jpg` | (CLI) |
+| captions (.srt for upload) | `ct captions x.cine` | (CLI) |
+| upload files > 10 MB to Studio | `ct relay renders/x.final.mp4 --thumb renders/yt/x_thumb.jpg` | (CLI) |
+| timeline for Resolve/Premiere | `ct export edit.cine` | `ct_render mode=otio` |
+
+Never report a video as done, or upload it, while `ct qa` says FAIL; look at the keyframe sheet yourself.
+Each edit renders to its own file: `edit.cine` -> `renders/final.mp4`, `short_01.cine` -> `renders/short_01.final.mp4`.
+
+## CineDSL core (shared by every mode)
+
+```
+title: "..."
+mode: cinema-essay        # picks the rule set lint and critique apply
+rig: essay_noir           # look + pacing preset (ct catalog rig)
+aspect: 16:9              # 16:9 | 9:16 | 1:1 | 4:5
+fps: 24
+guard: strict             # fair-use discipline for third-party footage: strict | rights | off
+bgm: drone_dark|duck=carve
+shots[N]{at,vis,cam,cut,mg,sfx}:
+  s01,f_x@1:23:45.5,push_slow,hard,hook_title:"Title|kicker",whoosh_fast
+```
+
+- One row per shot, six cells, comma-separated; quote a cell that contains commas. Aim for 12–18 tokens a row.
+- Column aliases: `audio`=`at`, `cam_3d`=`cam`, `mg_3d`/`fx_mg`=`mg`. `_` or `-` is an empty cell.
+- **at** (the audio is the clock): a narration sentence `s05`, a range `s05-s07`, a part `s05:2/3`,
+  a silent gap `_~1.8`, or a film line beat `@f_x@44:02~3.5`. Every sentence is used once or listed in `drop[N]: ...`.
+- **vis**: `id@tc`, `id@tc|still`, `a|still+b` (split), `black`, `paper`, `line` (the line beat's own picture).
+- **cam**: one move plus `+modifiers`. **cut**: how the shot comes in (`hard`, `j0.3`, `smash`, transitions).
+- **mg**: one 2D graphic, then any 3D graphics joined with `+`. **sfx**: stack with `+`, anchor `@cut|@mid|@end`.
+
+## Shared rules
+
+- Third-party footage: commentary carries the video. Never add Content ID evasion (mirroring, pitch-shifting
+  someone else's audio, crop games), and never call guard rules legal advice.
+- Publishing: write title, description and thumbnail text with `contrarian-angle-lab`, then run `humanizer-en-us`.
+  Uploading or publishing on the user's channel needs their explicit go-ahead.
+- Real human narration beats synthetic voice for YPP; say so when the user is choosing.

@@ -1,0 +1,12 @@
+# CineDSL v1 — full-line comments are legal TOON
+v: 1
+rig: docu_cold
+aspect: "16:9"
+bgm: m01|duck=carve|snap=beat
+shots[6]{at,vis,cam,cut,mg,sfx}:
+  s01,v_hook,push.f,hard,title:華爾街不敢說的秘密,hit+riser
+  s02,b_nyse,pan.r,j.4,_,amb
+  s03,img_fed,para,whip.l,hl:隱藏負債 4.2 兆;1929,whoosh+paper
+  s04,v_host,punch,l.3,lt:聯準會季度報告,pop
+  s05-s06,b_chart,hand,zoom,line:2022=100;2024=240;2026=580,tick
+  _~4,v_outro,pull.s,burn,cta:訂閱追蹤深度解析,braam

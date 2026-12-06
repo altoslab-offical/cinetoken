@@ -1,0 +1,505 @@
+"""Back-end: Timeline -> cached video segments -> concat, plus the audio master -> mux.
+
+Segment contract (what makes `concat -c copy` and ct_patch safe):
+* every segment has exactly `frames` frames, starts with an IDR frame, no B-frames
+* identical codec, size, fps, pixel format and colour tags across one build
+* cache key = hash(segment IR + media fingerprints + LUT + look + settings + VERSION)
+
+Two segment kinds:
+* body  : one shot's own window. pieces -> (bars crop) -> fill/fit -> camera ->
+          [matte composite] -> LUT -> grain -> vignette -> motion graphics (ungraded)
+* trans : the overlap window of a transition. Both shots' layers are rendered to RGB
+          through the *same* layer graph as their bodies (so the image is continuous
+          into and out of the transition), blended in numpy (fx.py), then encoded with
+          the same grain/vignette tail.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import hashlib
+import json
+import os
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+
+import numpy as np
+
+from . import camera, ffmpeg, fx
+from .lut import write_cube
+from .model import Ingest
+from .project import assets_dir
+from .rigs import Rig, get_rig
+from .timeline import Layer, Piece, Timeline, VSeg
+
+VERSION = "seg-v2"
+MATTE_FRAC = 0.86
+
+
+@dataclass(frozen=True)
+class Settings:
+    mode: str  # preview | final
+    width: int
+    height: int
+    fps: int
+    encoder: str  # vt | x264
+    lut_interp: str
+
+    def encode_args(self) -> list[str]:
+        g = str(self.fps * 2)
+        if self.encoder == "vt":
+            rate = ["-b:v", "1800k"] if self.mode == "preview" else ["-b:v", "16M", "-maxrate", "24M", "-bufsize", "32M"]
+            codec = ["-c:v", "h264_videotoolbox", "-profile:v", "high", *rate]
+        else:
+            codec = ["-c:v", "libx264", "-preset", "veryfast" if self.mode == "preview" else "medium", "-crf", "28" if self.mode == "preview" else "18", "-profile:v", "high"]
+        return [*codec, "-g", g, "-bf", "0", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-video_track_timescale", str(self.fps * 512)]
+
+
+def settings_for(tl: Timeline, mode: str, encoder: str | None = None) -> Settings:
+    enc = encoder or ("vt" if ffmpeg.has_working_videotoolbox() else "x264")
+    if mode == "preview":
+        short = 360
+        if tl.width >= tl.height:
+            w, h = round(tl.width * short / tl.height / 2) * 2, short
+        else:
+            w, h = short, round(tl.height * short / tl.width / 2) * 2
+        return Settings("preview", w, h, tl.fps, enc, "nearest")
+    return Settings("final", tl.width, tl.height, tl.fps, enc, "tetrahedral")
+
+
+def lut_path(rig: Rig) -> Path | None:
+    if rig.name == "identity":
+        return None
+    p = assets_dir() / "luts" / f"{rig.name}.cube"
+    if not p.exists():
+        write_cube(p, rig.grade, rig.name)
+    return p
+
+
+def _matrix(p: Piece, h: int) -> str:
+    cs = p.color_space
+    if cs in ("bt709",):
+        return "bt709"
+    if cs in ("smpte170m", "bt470bg", "bt601"):
+        return "bt601"
+    return "bt709" if h >= 720 or not cs else "bt601"
+
+
+def _even(x: float) -> int:
+    return max(2, int(round(x / 2)) * 2)
+
+
+def piece_frames(pieces: list[Piece], frames: int, fps: int) -> list[int]:
+    """Frame count per piece, quantized from cumulative time so they sum to `frames`."""
+    out, acc, prev = [], 0.0, 0
+    for p in pieces[:-1]:
+        acc += p.span
+        f = min(round(acc * fps), frames)
+        out.append(f - prev)
+        prev = f
+    out.append(frames - prev)
+    return out
+
+
+def canvas(layer: Layer, s: Settings) -> tuple[int, int, bool, bool]:
+    """(content w, h, matte?, split?) for a layer at these settings."""
+    move, mods = camera.split_chain(layer.cam)
+    split = bool(layer.pieces2)
+    if "matte" in mods and not split:
+        a = layer.pieces[0].aspect or s.width / s.height
+        fw = _even(min(s.width * MATTE_FRAC, s.height * MATTE_FRAC * a))
+        return fw, _even(fw / a), True, False
+    return s.width, s.height, False, split
+
+
+def _matte_assets(s: Settings, fw: int, fh: int) -> tuple[Path, Path]:
+    from PIL import Image, ImageDraw, ImageFilter
+
+    d = assets_dir() / "matte"
+    d.mkdir(parents=True, exist_ok=True)
+    r = max(2, round(s.height * 0.014))
+    mask = d / f"mask_{fw}x{fh}_r{r}.png"
+    shadow = d / f"shadow_{s.width}x{s.height}_{fw}x{fh}.png"
+    if not mask.exists():
+        im = Image.new("L", (fw, fh), 0)
+        ImageDraw.Draw(im).rounded_rectangle([0, 0, fw - 1, fh - 1], radius=r, fill=255)
+        im.save(mask)
+    if not shadow.exists():
+        im = Image.new("RGBA", (s.width, s.height), (0, 0, 0, 0))
+        x, y = (s.width - fw) // 2, (s.height - fh) // 2 + round(s.height * 0.012)
+        ImageDraw.Draw(im).rounded_rectangle([x, y, x + fw, y + fh], radius=r, fill=(0, 0, 0, 170))
+        im.filter(ImageFilter.GaussianBlur(s.height * 0.022)).save(shadow)
+    return mask, shadow
+
+
+class _Graph:
+    def __init__(self) -> None:
+        self.args: list[str] = []
+        self.chains: list[str] = []
+        self.n = 0
+
+    def input(self, a: list[str]) -> int:
+        self.args += a
+        self.n += 1
+        return self.n - 1
+
+
+def _stream(g: _Graph, pieces: list[Piece], frames: int, cw: int, ch: int, s: Settings, lab: str) -> str:
+    fps = s.fps
+    labels = []
+    for k, (p, n) in enumerate(zip(pieces, piece_frames(pieces, frames, fps))):
+        pre = ""
+        if p.kind == "video":
+            i = g.input(["-ss", f"{p.src_in:.6f}", "-t", f"{p.dur + 0.5:.6f}", "-i", p.path])
+        elif p.kind == "image":
+            i = g.input(["-loop", "1", "-framerate", str(fps), "-t", f"{p.span + 0.5:.6f}", "-i", p.path])
+        elif p.kind == "still":
+            i = g.input(["-ss", f"{p.src_in:.6f}", "-t", "0.6", "-i", p.path])
+            pre = f"trim=end_frame=1,loop=loop=-1:size=1,setpts=N/({fps}*TB),"
+        elif p.kind == "color":
+            i = g.input(["-f", "lavfi", "-i", f"color=c={p.color}:s={cw}x{ch}:r={fps}:d={p.span + 0.5:.4f}"])
+            pre = "noise=alls=5," if p.color == "0x17140f" else ""
+        else:
+            raise ValueError(f"unprepared piece kind {p.kind}")
+        bars = f"crop={p.crop}," if p.crop and p.kind != "color" else ""
+        hold = f"tpad=start_mode=clone:start_duration={p.hold:.6f}," if p.hold > 0 else ""
+        g.chains.append(
+            f"[{i}:v]{pre}{bars}scale={cw}:{ch}:force_original_aspect_ratio=increase:flags=bicubic+accurate_rnd+full_chroma_int"
+            f":in_color_matrix={_matrix(p, ch)}:out_color_matrix=bt709:out_range=tv,"
+            f"crop={cw}:{ch},setsar=1,fps={fps},format=yuv420p,{hold}"
+            f"tpad=stop_mode=clone:stop_duration={max(2.0, p.span):.3f},trim=end_frame={n},setpts=PTS-STARTPTS[{lab}{k}]"
+        )
+        labels.append(f"[{lab}{k}]")
+    if len(labels) > 1:
+        g.chains.append("".join(labels) + f"concat=n={len(labels)}:v=1:a=0[{lab}]")
+    else:
+        g.chains[-1] = g.chains[-1].rsplit("[", 1)[0] + f"[{lab}]"
+    return f"[{lab}]"
+
+
+def layer_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab: str) -> str:
+    """Add one layer to the graph; returns the label of its graded RGB24 output."""
+    W, H = s.width, s.height
+    cw, ch, matte, split = canvas(layer, s)
+    if split:
+        hw = _even((W - round(W * 0.006)) / 2)
+        left = _stream(g, layer.pieces, frames, hw, H, s, f"{lab}l")
+        right = _stream(g, layer.pieces2, frames, hw, H, s, f"{lab}r")
+        g.chains.append(f"{left}pad=w={W - hw}:h={H}:x=0:y=0:color=black[{lab}lp];[{lab}lp]{right}hstack=2[{lab}raw]")
+        raw = f"[{lab}raw]"
+    else:
+        raw = _stream(g, layer.pieces, frames, cw, ch, s, f"{lab}s")
+    cam = camera.filter_chain(layer.cam, layer.shot_dur, cw, ch, layer.t0) or "null"
+    if matte:
+        mask, shadow = _matte_assets(s, cw, ch)
+        mi = g.input(["-loop", "1", "-framerate", str(s.fps), "-t", f"{frames / s.fps + 1:.3f}", "-i", str(mask)])
+        si = g.input(["-loop", "1", "-framerate", str(s.fps), "-t", f"{frames / s.fps + 1:.3f}", "-i", str(shadow)])
+        x, y = (W - cw) // 2, (H - ch) // 2
+        g.chains.append(
+            f"{raw}{cam},split=2[{lab}fg0][{lab}bg0];"
+            f"[{lab}bg0]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma={H * 0.028:.1f},eq=brightness=-0.09:saturation=0.75[{lab}bg1];"
+            f"[{mi}:v]format=gray,fps={s.fps}[{lab}mk];[{lab}fg0][{lab}mk]alphamerge[{lab}fg];"
+            f"[{si}:v]fps={s.fps}[{lab}sh];[{lab}bg1][{lab}sh]overlay=0:0:format=auto:shortest=1[{lab}bg2];"
+            f"[{lab}bg2][{lab}fg]overlay={x}:{y}:format=auto:shortest=1,format=yuv420p[{lab}c]"
+        )
+    else:
+        g.chains.append(f"{raw}{cam}[{lab}c]")
+    lp = lut_path(rig)
+    if lp:
+        lut_file = str(lp).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=rgb24,lut3d=file='{lut_file}':interp={s.lut_interp}[{lab}g]")
+    else:
+        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=rgb24[{lab}g]")
+    return f"[{lab}g]"
+
+
+def _tail(rig: Rig) -> str:
+    """Look applied after the grade, identical for body and transition segments."""
+    t = ["scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p"]
+    if rig.grain > 0:
+        t.append(f"noise=c0s={max(1, round(rig.grain * 100))}:c0f=t")
+    if rig.vignette > 0:
+        t.append(f"vignette=angle={0.2 + 0.75 * rig.vignette:.3f}")
+    return ",".join(t)
+
+
+def body_command(v: VSeg, s: Settings, rig: Rig, out: Path, mg_dir: Path | None) -> list[str]:
+    g = _Graph()
+    graded = layer_graph(g, v.layer, v.frames, s, rig, "b")
+    tail = _tail(rig)
+    if mg_dir is not None:
+        mi = g.input(["-framerate", str(s.fps), "-start_number", "1", "-i", str(mg_dir / "f_%05d.png")])
+        g.chains.append(f"{graded}{tail}[pre];[{mi}:v]format=rgba[mg];[pre][mg]overlay=0:0:format=auto:eof_action=pass,format=yuv420p[out]")
+    else:
+        g.chains.append(f"{graded}{tail},format=yuv420p[out]")
+    return [*g.args, "-filter_complex", ";".join(g.chains), "-map", "[out]", "-frames:v", str(v.frames), "-r", str(s.fps), *s.encode_args(), "-an", str(out)]
+
+
+def _rgb_frames(layer: Layer, frames: int, s: Settings, rig: Rig) -> np.ndarray:
+    g = _Graph()
+    graded = layer_graph(g, layer, frames, s, rig, "x")
+    g.chains.append(f"{graded}null[out]")
+    p = ffmpeg.run([*g.args, "-filter_complex", ";".join(g.chains), "-map", "[out]", "-frames:v", str(frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    fs = s.width * s.height * 3
+    got = len(p.stdout) // fs
+    arr = np.frombuffer(p.stdout[: got * fs], np.uint8).reshape(got, s.height, s.width, 3)
+    if got < frames:  # source ran out: hold the last frame
+        arr = np.concatenate([arr, np.repeat(arr[-1:], frames - got, axis=0)]) if got else np.zeros((frames, s.height, s.width, 3), np.uint8)
+    return arr
+
+
+def render_trans(v: VSeg, s: Settings, rig: Rig, out: Path) -> None:
+    assert v.layer_a is not None and v.trans
+    A = _rgb_frames(v.layer_a, v.frames, s, rig)
+    B = _rgb_frames(v.layer, v.frames, s, rig)
+    frames = fx.run(v.trans, A, B, seed=v.row * 7919 + v.frame_start)
+    ffmpeg.run(["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{s.width}x{s.height}", "-r", str(s.fps), "-i", "-",
+                "-vf", _tail(rig), "-frames:v", str(v.frames), "-r", str(s.fps), *s.encode_args(), "-an", str(out)], input=frames.tobytes())
+
+
+# ---------------------------------------------------------------- keys + prep
+
+def seg_key(v: VSeg, s: Settings, rig: Rig, fingerprints: dict[str, str]) -> str:
+    lp = lut_path(rig)
+
+    def lay(layer: Layer | None):
+        if layer is None:
+            return None
+        d = asdict(layer)
+        for p in d["pieces"] + d["pieces2"]:
+            p["fp"] = fingerprints.get(p["media"], "")
+        return d
+
+    from .mg import COMPONENTS, VERSION as MGV
+
+    blob = {
+        "v": VERSION, "mgv": MGV, "mgjs": hashlib.sha1(COMPONENTS[v.mg.type]["js"].encode()).hexdigest()[:12] if v.mg and v.mg.type in COMPONENTS else None, "kind": v.kind, "frames": v.frames, "trans": v.trans,
+        "layer": lay(v.layer), "layer_a": lay(v.layer_a), "mg": v.mg.model_dump() if v.mg else None,
+        "settings": asdict(s), "rig": rig.name, "lut": hashlib.sha1(lp.read_bytes()).hexdigest() if lp else None,
+        "tail": _tail(rig), "theme": rig.theme, "x3d": v.x3d, "s3d": _s3d_code(v) if _uses_3d(v) else None,
+    }
+    return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def _uses_3d(v: VSeg) -> bool:
+    from .catalog import CAM_3D, TRANS_3D
+
+    return v.layer.cam in CAM_3D or (v.layer_a is not None and v.layer_a.cam in CAM_3D) or (v.trans in TRANS_3D)
+
+
+def _s3d_code(v: VSeg) -> str:
+    from .catalog import CAM_3D, TRANS_3D
+    from .stage3d.prep import VERSION, _code_hash
+
+    cams = sorted({c for c in (v.layer.cam, v.layer_a.cam if v.layer_a else None) if c in CAM_3D})
+    if v.trans in TRANS_3D:
+        cams = [v.trans]
+    return VERSION + "".join(_code_hash(c) for c in cams)
+
+
+@functools.lru_cache(maxsize=64)
+def _media_dur(path: str) -> float:
+    try:
+        return float(ffmpeg.media_info(path).get("dur") or 0.0)
+    except Exception:
+        return 0.0
+
+
+def plan_3d_extras(tl: Timeline) -> dict[int, object]:
+    """Per body/transition segment: the evidence board so far and stills for the film strips.
+
+    The board grows through the video: every pull_to_board pins its still, and later
+    boards show the earlier evidence (most recent first), with the *next* shot's frame
+    as the target of the new red thread."""
+    from .catalog import CAM_3D, TRANS_3D
+    from .stage3d.prep import Extras, Still
+
+    def film_still(v: VSeg) -> Still | None:
+        p = next((q for q in v.layer.pieces if q.kind in ("video", "still", "parallax") and q.path), None)
+        if p is None:
+            return None
+        return Still(p.path, p.src_in + (p.dur / 2 if p.kind == "video" else 0.0), p.crop)
+
+    out: dict[int, object] = {}
+    history: list = []
+    order = list(enumerate(tl.vsegs))
+    for j, (idx, v) in enumerate(order):
+        if not (v.layer.cam in CAM_3D or v.trans in TRANS_3D or (v.layer_a is not None and v.layer_a.cam in CAM_3D)):
+            continue
+        me = film_still(v)
+        strips = []
+        if me is not None:
+            # decoration frames from around this moment, kept inside the file (a shot near the end of a
+            # film used to ask for a frame past its last one)
+            last = max(0.0, _media_dur(me.path) - 1.0) or me.t
+            strips = [Still(me.path, min(max(0.0, me.t - 27.0), last), me.crop), Still(me.path, min(me.t + 19.0, last), me.crop)]
+        ex = Extras(strips=strips + history[-1:])
+        if v.kind == "body" and v.layer.cam == "pull_to_board" and me is not None:
+            nxt = next((film_still(w) for _, w in order[j + 1 :] if w.kind == "body" and film_still(w) is not None), None)
+            ex.board = ([nxt] if nxt else []) + list(reversed(history))[:6]
+            if not ex.board:
+                ex.board = strips
+            history.append(Still(me.path, v.layer.pieces[0].src_in, me.crop))
+        out[idx] = ex
+    return out
+
+
+def _prep_3d(jobs: list, tl: Timeline, s: Settings, cache: Path, log) -> list:
+    """Render the 3D windows of the jobs (main thread, one Chrome page, cached)."""
+    from .catalog import CAM_3D, TRANS_3D
+    from .stage3d import Stage3D
+    from .stage3d.prep import Extras, as_layer, build_spec, render_clip
+
+    if not any(_uses_3d(v) for v, _ in jobs):
+        return jobs
+    extras = plan_3d_extras(tl)
+    idx_of = {id(v): i for i, v in enumerate(tl.vsegs)}
+    body_x3d = {v.index: v.x3d for v in tl.vsegs if v.kind == "body"}
+    q = "preview" if s.mode == "preview" else "final"
+    out = []
+    with Stage3D() as st:
+        for v, p in jobs:
+            ex = extras.get(idx_of.get(id(v), -1), Extras())
+            if v.kind == "trans" and v.trans in TRANS_3D:
+                spec = build_spec(st, v.trans, v.layer, v.frames, s.width, s.height, s.fps, q, v.x3d, ex, cache, v.row,
+                                  layer_b=v.layer_a, shot_dur=v.frames / s.fps, t0=0.0)
+                # the neighbours' own 3D cameras at the window edges, so the fly starts and lands seamlessly
+                spec |= {"out_cam": v.layer_a.cam if v.layer_a else None, "out_t": v.layer_a.t0 if v.layer_a else 0.0,
+                         "out_dur": v.layer_a.shot_dur if v.layer_a else 1.0,
+                         "in_cam": v.layer.cam, "in_t": v.layer.t0 + v.frames / s.fps, "in_dur": v.layer.shot_dur}
+                clip = render_clip(st, spec, v.frames, cache, log)
+                v = replace(v, kind="body", layer=as_layer(clip, v.frames, s.fps, v.layer), layer_a=None, trans=None)
+            else:
+                if v.layer.cam in CAM_3D:
+                    spec = build_spec(st, v.layer.cam, v.layer, v.frames, s.width, s.height, s.fps, q, body_x3d.get(v.index, v.x3d), ex, cache, v.row)
+                    v = replace(v, layer=as_layer(render_clip(st, spec, v.frames, cache, log), v.frames, s.fps, v.layer))
+                if v.layer_a is not None and v.layer_a.cam in CAM_3D:
+                    spec = build_spec(st, v.layer_a.cam, v.layer_a, v.frames, s.width, s.height, s.fps, q, body_x3d.get(v.index - 1, {}), ex, cache, v.row - 1)
+                    v = replace(v, layer_a=as_layer(render_clip(st, spec, v.frames, cache, log), v.frames, s.fps, v.layer_a))
+            out.append((v, p))
+    return out
+
+
+def _prep_layer(layer: Layer, frames: int, s: Settings, cache: Path) -> Layer:
+    """Replace parallax pieces by rendered clips (main thread, cached)."""
+    from . import parallax
+
+    if not any(p.kind == "parallax" for p in layer.pieces):
+        return layer
+    cw, ch, _, _ = canvas(layer, s)
+    new = []
+    for p, n in zip(layer.pieces, piece_frames(layer.pieces, frames, s.fps)):
+        if p.kind != "parallax":
+            new.append(p)
+            continue
+        clip = parallax.clip(p.path, p.src_in, p.crop, cw, ch, n, s.fps, p.anim_t0, p.anim_d, cache)
+        new.append(replace(p, kind="video", path=str(clip), src_in=0.0, dur=n / s.fps, hold=0.0, crop="", color_space="bt709"))
+    return replace(layer, pieces=new)
+
+
+def _palette(layer: Layer, s: Settings) -> list[str]:
+    from .parallax import grab_rgb
+
+    p = next((q for q in layer.pieces if q.kind in ("video", "still", "image")), None)
+    if p is None:
+        return ["#111111", "#444444", "#777777", "#AAAAAA", "#DDDDDD"]
+    t = p.src_in + p.dur / 2 if p.kind == "video" else (p.src_in if p.kind == "still" else -1)
+    rgb = grab_rgb(p.path, t, p.crop)[::8, ::8].reshape(-1, 3).astype(np.float32)
+    rng = np.random.default_rng(0)
+    c = rgb[rng.choice(len(rgb), 5, replace=False)]
+    for _ in range(12):  # small k-means
+        lab = np.argmin(((rgb[:, None] - c[None]) ** 2).sum(-1), axis=1)
+        c = np.stack([rgb[lab == k].mean(0) if np.any(lab == k) else c[k] for k in range(5)])
+    c = c[np.argsort(c @ [0.2126, 0.7152, 0.0722])]
+    return ["#%02x%02x%02x" % tuple(int(x) for x in col) for col in c]
+
+
+@dataclass
+class VideoStats:
+    hits: int = 0
+    misses: int = 0
+    seconds: float = 0.0
+    rendered_rows: list[int] | None = None
+    mg_seconds: float = 0.0
+    s3d_seconds: float = 0.0
+
+
+def render_video(tl: Timeline, ingest: Ingest, s: Settings, cache: Path, workers: int | None = None, log=print) -> tuple[list[Path], VideoStats]:
+    from .mg import COMPONENTS, MgJob, MgRenderer
+
+    rig = get_rig(tl.rig)
+    segdir = cache / "seg"
+    segdir.mkdir(parents=True, exist_ok=True)
+    fps_map = {m.id: m.fingerprint for m in ingest.media}
+    jobs, paths, stats = [], [], VideoStats(rendered_rows=[])
+    for v in tl.vsegs:
+        key = seg_key(v, s, rig, fps_map)
+        p = segdir / f"{key}.mp4"
+        paths.append(p)
+        if p.exists():
+            stats.hits += 1
+        else:
+            stats.misses += 1
+            if v.row not in stats.rendered_rows:
+                stats.rendered_rows.append(v.row)
+            jobs.append((v, p))
+    t0 = time.time()
+    # prep in the main thread: 3D stage clips, parallax clips and motion-graphics frames
+    tm3 = time.time()
+    jobs = _prep_3d(jobs, tl, s, cache, log)
+    stats.s3d_seconds = time.time() - tm3
+    prepared = []
+    with MgRenderer() as mgr:
+        for v, p in jobs:
+            layer = _prep_layer(v.layer, v.frames, s, cache)
+            layer_a = _prep_layer(v.layer_a, v.frames, s, cache) if v.layer_a else None
+            mg_dir = None
+            if v.mg is not None and v.mg.type in COMPONENTS:
+                pal = _palette(v.layer, s) if v.mg.type == "palette_bar" else None
+                tm = time.time()
+                mg_dir = mgr.render(MgJob(v.mg, v.frames, s.width, s.height, s.fps, rig.theme, pal), cache)
+                stats.mg_seconds += time.time() - tm
+            prepared.append((replace(v, layer=layer, layer_a=layer_a), p, mg_dir))
+
+    def work(job):
+        v, p, mg_dir = job
+        tmp = p.with_name(p.stem + ".part.mp4")
+        if v.kind == "trans":
+            render_trans(v, s, rig, tmp)
+        else:
+            ffmpeg.run(body_command(v, s, rig, tmp, mg_dir))
+        got = ffmpeg.count_frames(tmp)
+        if got != v.frames:
+            tmp.unlink(missing_ok=True)
+            raise ffmpeg.FFmpegError(f"segment r{v.row} ({v.kind}): expected {v.frames} frames, got {got}")
+        tmp.replace(p)
+
+    n = workers or max(1, min(4, (os.cpu_count() or 4) // 3))
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        list(ex.map(work, prepared))  # re-raises the first failure
+    stats.seconds = time.time() - t0
+    return paths, stats
+
+
+def concat(paths: list[Path], audio: Path, out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lst = out.with_suffix(".concat.txt")
+    lst.write_text("".join(f"file '{str(p).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n" for p in paths))
+    tmp = out.with_name(out.stem + ".part" + out.suffix)
+    try:
+        ffmpeg.run(["-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(audio), "-map", "0:v", "-map", "1:a",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-movflags", "+faststart", str(tmp)])
+        tmp.replace(out)
+    finally:
+        lst.unlink(missing_ok=True)
+
+
+def frame_at(path: Path, frame: int, fps: int) -> np.ndarray:
+    """Decode one frame as RGB (tests, contact sheets)."""
+    p = subprocess.run([ffmpeg._bin("ffmpeg"), "-nostdin", "-v", "error", "-i", str(path), "-vf", f"select=eq(n\\,{frame}),scale=in_color_matrix=bt709:in_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=rgb24", "-frames:v", "1", "-f", "rawvideo", "-"], capture_output=True)
+    info = ffmpeg.media_info(path)
+    return np.frombuffer(p.stdout, np.uint8).reshape(info["height"], info["width"], 3)

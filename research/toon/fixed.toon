@@ -1,0 +1,7 @@
+shots[6]{talk,vis,cam,cut,mg,sfx}:
+  s01,v_hook_01,push_fast,hard,"title_impact:華爾街不敢說的秘密",hit_sub+riser_short
+  s02,b_nyse_night,pan_r_ease,j0.4,-,amb_city
+  s03,img_fed_doc,parallax_3d,whip_l,"hl_paper:隱藏負債 4.2 兆|1929",whoosh+paper_flip
+  s04,v_host_cam,punch_115,l0.3,"lower_third:聯準會季度報告",pop_soft
+  s05..s06,b_chart_bg,drift_handheld,match_zoom,"chart_line:2022=100|2024=240|2026=580",tick_clock
+  -,v_outro,pull_slow,fade_film_burn,"cta_minimal:訂閱追蹤深度解析",braam_end

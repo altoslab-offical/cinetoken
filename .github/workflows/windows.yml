@@ -1,0 +1,24 @@
+# Runs the full test suite (fast + slow renders) on a clean Windows machine: the only real Windows check we have.
+name: windows
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"  # the ct CLI relaunches itself in UTF-8 mode; in-process tests need the same
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: FFmpeg
+        run: choco install ffmpeg -y --no-progress
+      - name: "Engine (no stems: torch is heavy and its tests are covered on macOS)"
+        run: uv sync --extra ingest --extra voice --python 3.12
+      - name: Chromium for motion graphics
+        run: uv run python -m playwright install chromium
+      - name: Asset library (no models)
+        run: uv run ct setup --no-models
+      - name: Tests
+        run: uv run python -m pytest -q -ra
