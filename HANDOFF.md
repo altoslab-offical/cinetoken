@@ -1,5 +1,15 @@
 # HANDOFF — CineToken
 
+## v1.5 對標頂級創作者（2026-12-09）
+- **設計與結果**：`docs/UPGRADE_v1.5.md`。
+- **新模組**：`bench.py`（+ `vision.swift`）、`focus.py`、`hype.py`、`beats.py`、`stills.py`（+ `cutout.swift`）、`bench_profiles/`。
+- **新指令**：`ct bench`、`ct hype`、`ct panels`、`ct cutout`；MCP `ct_bench`、`ct_hype`；QA B1（只建議）。
+- **render cache VERSION = seg-v6**：運鏡或渲染輸出改了就要再加版號（cam 字串不變時快取不會失效）。
+- **驗證**：358 快速 + 8 慢速測試全過；四類樣片 14–16/17 達標（`../CINETOKEN_V15_SAMPLES/bench_scores.txt`）。
+- **清理**：參考影片（177 MB）量完已刪，只留 profile 數字；Ray EP04 專案裡的 zz_ 測試檔與測試快取已刪。
+- **未做**：沒有 push 到公開 repo（v1.4、v1.5 都等 Tommy 點頭）；韓漫／商品還沒用真素材剪過。
+- **已知**：Ray 原本的腳本 TP 會到 +1.3 dBTP，靠 master 限幅；bench 的單支參考 profile 樣本薄。
+
 ## 狀態（2026-12-05，v0.2；V2 見下節）
 - **v0.2 已完成。** brief 的模組大都做完了：learn-style、fetch、ingest、CineDSL v2、init-assets、fair-use guard、MCP、OTIO；學參考頻道的 `ct learn-style` 也有了。
 - **測試：118 項全過**，包含真實 FFmpeg 的逐幀、逐樣本驗證和端對端流程。
@@ -106,6 +116,60 @@
   Studio 頁面用「點擊開啟的彈出視窗」載入它，彈出頁把 File 用 postMessage 傳回 Studio（只收 127.0.0.1:8765 來源），
   再用 DataTransfer 塞進上傳框。直接 fetch localhost 會被 Studio 的 CSP 擋。腳本：session scratchpad 的 serve.py；現已產品化為 `ct relay`。
 
+## v1.4 升級（2026-12-09）：放寬風格、擴充特效、省 token、省記憶體
+
+計畫與決策：`docs/UPGRADE_v1.4.md`。Tommy 的四個選擇：
+- QA 只讓硬傷擋上傳，風格只給建議。
+- 先做 Ray。
+- 商品片做美國 Amazon／TikTok Shop，素材用官方圖片。
+- 特效全部自己寫或用開源授權素材。
+
+**本次做的（都有測試，`tests/test_v14_upgrade.py`）**
+- **QA 分兩層**
+  - 風格類檢查（G1、N1、C1–C3、R1–R3、S1–S2）未通過時只顯示 `ADVISE`，並給一個 `style x/y` 分數。
+  - 硬傷才判 FAIL。新增 D1：把 W114、W116、W117 從原本的 G1 移出來，改列為硬傷。
+  - `ct stage` 只認硬傷的判定。
+- **單機只跑一個重工作**（`jobs.heavy`）
+  - render、qa、ingest 一次只能跑一個，其他的排隊等。
+  - 同時開的 worker 數依剩餘記憶體決定（`jobs.workers`），並降低程序優先權。
+  - 可用 `CINETOKEN_JOBS` 和 `CINETOKEN_WORKERS` 調整。
+- **`ct review <video>`／`ct_review`**
+  - 任何影片都能看，產出一段文字摘要加一張小於 1 MB 的聯絡表。
+  - ANTIGRAVITY.md 規則 7：不准把媒體檔讀進對話。
+- **時間特效**（`timefx.py`）
+  - `ramp_spike`、`ramp_slowmo`、`ramp_rush`：平均速度維持 1，所以用掉的原片秒數不變。
+  - `freeze_2s`、`freeze_end`。
+- **調色修飾**
+  - `rgb_split`、`vhs`、`bw`、`pop_color`，在調色之後才套用。
+- **轉場 8 種**
+  - `slide_up`、`zoom_spin`、`pixelize`、`ripple`、`circle_open`、`shake_flash`、`blink_white`、`film_roll`。
+- **動態圖卡 7 種**
+  - `emoji_pop`、`word_pop`、`meme_caption`、`censor_bar`、`arrow_point`、`progress_bar`、`sub_button`。
+- **音效 13 種**（自己合成，CC0）
+  - `bleep`、`airhorn`、`cash_register`、`slide_whistle_up`／`slide_whistle_down`、`dun_dun`、`error_buzz`、`level_up`、`coin`、`notif_ping`、`heartbeat`、`typing`、`swish_up`。
+- **N1 多樣性**
+  - 每個頻道的歷史紀錄存在 `~/.cinetoken/history/<channel>.json`。
+  - 這支片和前 3 支重複超過 60% 時給建議，並列出還沒用過的選項。
+- **給 Antigravity 的效果菜單**
+  - `modes/03-variety-streamer.md` 新增「依段落選」的效果菜單，是建議，不是規定。
+
+**實測結果**
+- 全套測試 308 passed。
+- 新效果在 Dune 2 素材上實際算圖、看過畫面：ramp、freeze、bw（彩度量測接近 0）、8 種轉場、7 種圖卡都正常。
+- `ct review` 處理一支 39 MB 的 Ray Short：輸出 6 行文字加一張 92 KB 的圖，耗時 2.7 秒。
+- 一支 Short 算圖時的記憶體峰值：從 1.57 GB 降到 1.24 GB（剩餘 4.1 GB 時開 4 個 worker）。
+- 跨程序排隊實測可用：第二個 render 等了 3.2 秒，等第一個做完才開始。
+
+**順手發現（還沒修，屬於 Ray 自己的腳本，不是 ct 的問題）**
+- `CIC_EP26_StreamerU_Thought_Ray_Was_15_v5.mp4` 響度 -10 LUFS、true peak +1.3 dBTP，已經爆音。
+
+**還沒做**
+- 電影：LUT 組、底片顆粒、漏光。
+- 韓漫：切格、垂直捲動運鏡。
+- 商品片：去背、價格標籤、評分星星、比較表。
+- 9:16 臉部鏡頭分割版面。
+- 跟著節拍剪。
+
 ## 品質穩定系統（2026-12-09，v1.3.0）
 
 起因：Tommy 在 Antigravity「電影解說」session 43 批訊息裡反覆抓同類問題（PPT 感 6 次、你沒自己看 5 次、字幕 4 次…）。
@@ -127,6 +191,10 @@
 注入 3 幀橘色板到真實 Short → V1 抓到；5 支真實成片 V1 無誤報。全套 255 passed（含慢測 8）。
 
 影響（要讓 Tommy 知道）：目前 READY 夾裡的影片都沒有 sidecar，Ray 與 Shade On 的排程上傳會全部被擋，直到重剪並 PASS。
+
+公開版（2026-12-09，Tommy 同意）：快照 commit 5d36f57（noreply 作者）推到 main，tag v1.3.0，
+下載 https://github.com/altoslab-offical/cinetoken/releases/download/v1.3.0/cinetoken-1.3.0-windows.zip 。
+推之前掃過 email／頻道 ID／金鑰：SKILL.md 裡 Antigravity 加的舊 Shade On 流程（含頻道 ID、叫人用 builder）已改成指向品質系統，本機也一起改了。
 
 未做：Ray／健身的 60 秒金樣片（等 Antigravity 剪、Tommy 核准）；Ray 目前用 `~/gta6-shorts` 自己的腳本，還沒改用 `ct`。
 

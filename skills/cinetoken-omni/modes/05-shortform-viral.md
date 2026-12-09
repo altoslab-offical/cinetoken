@@ -1,10 +1,14 @@
 # Mode 05: shortform-viral (YouTube Shorts / TikTok / Reels / Douyin)
 
-Status: **partial**. Works today: `aspect: 9:16` (center fill-crop, or `+matte` for 4:3 faces), every 2D cam/cut/mg/sfx,
-line beats, 9:16 layouts for every graphic and 3D cam, and the Shorts gate: `ct critique` S1 hook frame, S2 cadence,
-S3 length + loop end, S4 text inside the safe zone (measured); `ct qa` for done.
-Craft and the cutdown recipe: `craft/shorts.md`. Planned, not in the parser yet (lint E001): `subs:` word-by-word skins,
-`loop_bridge`, `smart_split_*`. Do not promise the planned ones.
+Status: **ready (v1.5)**. `aspect: 9:16` (face-aware reframe, or `+matte` / `+cinema_box`), every 2D cam/cut/mg/sfx,
+line beats, 9:16 layouts for every graphic, and the Shorts gate: S1 hook frame, S2 cadence, S3 length + loop end,
+S4 text inside the safe zone, C5 captions off faces; `ct qa` for done.
+v1.5: `burn_subs: pop` = MrBeast/TikTok word-by-word captions (1-3 words, active word yellow, pop-in; streamer lines
+and movie lines are captioned too; every line takes the first of 4 positions that covers no face and no graphic).
+`punch_face` / `push_face` aim the eyes at 40 % height. `+facecam` stacks a streamer's face over the gameplay.
+Benchmark: `bench: mrbeast_shorts` (4 MrBeast Shorts measured 2026-12-09: 31.7 cuts/min, 45 % of seconds with text,
+text in the first 3 s, 97 % speech). Craft and the cutdown recipe: `craft/shorts.md`.
+Still planned: `loop_bridge`, `smart_split_*`.
 
 ## Shorts from a long video (the main use today)
 1. Pick 1 thesis + 1 film line from the long edit: the line beat and its payoff are the strongest 20–45 s.

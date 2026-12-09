@@ -81,6 +81,8 @@ shots[4]{at,vis,cam,cut,mg,sfx}:
 | 聲音 | 人聲處理鏈；音樂人聲頻段挖谷；15 類程式合成音效（CC0），依峰值對齊並帶輕微變化；原片引用；室內底噪；-14 LUFS 母帶 |
 | 給 AI 用 | 一行一個 lint 問題附修正建議；`look` 縮圖表；`quote` 逐字切點；10 個 MCP 工具；分段快取，只重渲改過的鏡頭 |
 | V2 3D 與台詞 | three.js 真 Z 軸運鏡（景深散景、動態模糊、霧、證據牆紅線、whip 飛越），共 7 種；用 HTDemucs 抽出乾淨台詞讓演員親口說，配旁白鋪陳 → 台詞 → 收束的節拍。詳見 `docs/V2-STAGE3D-WEAVE.md` |
+| v1.4 短影音層 | 硬傷擋上傳、風格只給建議；一台機器同時只跑一個重工作；`ct review` 看成片不必把 mp4 讀進對話；變速、定格、迷因圖卡與音效。詳見 `docs/UPGRADE_v1.4.md` |
+| v1.5 對標頂級創作者 | `ct bench` 用 17 項剪輯指標對比內建基準（MrBeast 長片／Shorts、實況、電影解說、韓漫、商品），`ct qa` B1 給建議；逐字彈跳字幕會自動避開人臉；人臉運鏡、facecam 版型、音樂拍點對齊；`ct hype`（精華）、`ct panels`（韓漫切格）、`ct cutout`（商品去背）。詳見 `docs/UPGRADE_v1.5.md` |
 | 交接 | OTIO 匯出（V1 畫面、V2 圖卡、A1–A4 聲音），幀數與成片一致 |
 
 ## 誠實的限制
@@ -92,11 +94,12 @@ shots[4]{at,vis,cam,cut,mg,sfx}:
 - **YPP 審的是整個頻道的原創性。** 這個工具剪得再好，也取代不了真正的論點和真人聲音。Kokoro 合成旁白是最弱的一環，建議用同一份腳本自己錄音，`ct ingest` 會自動對齊。
 - **分離出的台詞仍是電影原音，Content ID 仍可能比對到。** 台詞分離是混音工具，用來讓對白清楚，不是規避手段。
   HTDemucs 官方標示為 MIT，但權重的訓練資料是研究用資料集，商用前請自行確認。
-- **規劃中的代號會被替代並明確告知。** `rack_focus`、`freeze_2s`、`ramp_spike`、`depth_title`、`char_web` 會以替代效果渲染，lint 給 W199 並說明用了什麼。
+- **規劃中的代號會被替代並明確告知。** `rack_focus`、`depth_title`、`char_web` 會以替代效果渲染，lint 給 W199 並說明用了什麼。
+- **對標分數量的是剪輯手法，不是內容。** 內建基準的樣本少（MrBeast 長片 3 支、Shorts 4 支，其他類型各 1 支），只存數字、不含影片；點子、拍攝與製作預算量不到。
 
 ## 測試
 
 ```bash
-.venv/bin/python -m pytest -q     # 188 項（快速組）：DSL、時間軸、合理使用規則、轉場、音效錨點、OTIO、MCP，
+.venv/bin/python -m pytest -q     # 358 項（快速組；`-m slow` 另有 8 項真實渲染）：DSL、時間軸、合理使用規則、轉場、音效錨點、OTIO、MCP，
                                   # 外加真實 FFmpeg 的逐幀/逐樣本驗證與端對端流程
 ```

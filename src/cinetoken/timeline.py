@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import functools
 import math
-from dataclasses import dataclass, field
+from dataclasses import replace, dataclass, field
 
 import numpy as np
 
@@ -65,6 +65,10 @@ class Piece:
     anim_d: float = 0.0  # parallax: shot length (animation span)
     crop: str = ""  # burnt-in black bars to remove first (w:h:x:y)
     aspect: float = 0.0  # display aspect of the active picture
+    ramp: str = ""  # speed-ramp code (timefx): source is retimed to fill `dur` of output
+    ramp_t0: float = 0.0  # shot time at the piece start
+    ramp_d: float = 0.0  # shot length the ramp spans
+    src_dur: float = 0.0  # seconds of source a ramped piece consumes
 
     @property
     def span(self) -> float:
@@ -80,6 +84,7 @@ class Layer:
     t0: float  # shot time at the window start (camera clock)
     shot_dur: float  # nominal picture length of the shot (camera D)
     pieces2: list[Piece] = field(default_factory=list)  # split-screen right half
+    face: tuple[float, float] | None = None  # facecam centre in the active picture (0-1), set by focus.aim_faces
 
 
 @dataclass
@@ -404,8 +409,6 @@ def compile_timeline(edit: Edit, ingest: Ingest) -> tuple[Timeline | None, list[
 
             pool = [k for k, v in media.items() if v.kind == "music"] + music_ids()
             issues.append(Issue("E002", "bgm is neither an audio file in the manifest nor a library bed", field="bgm", value=edit.bgm.id, hints=catalog.suggest(edit.bgm.id, pool) or pool[:4]))
-        elif edit.bgm.snap == "beat":
-            issues.append(Issue("W199", "beat snap is planned; ignored", field="bgm"))
     if edit.score:
         from .assets import music_ids, music_path
 
@@ -458,6 +461,15 @@ def compile_timeline(edit: Edit, ingest: Ingest) -> tuple[Timeline | None, list[
         issues.append(Issue("E005", "first shot cannot J/L-cut or transition in", row=1, field="cut", hints=["hard"]))
     total_frames = round(total_t * fps)
     F = [round(c * fps) for c in cuts_t] + [total_frames]
+    if edit.bgm and edit.bgm.snap == "beat":
+        from .audio import bgm_path
+        from .beats import beat_times, snap_cuts
+
+        bp = bgm_path(edit.bgm, ingest)
+        if bp:
+            fixed = {i for i, sh in enumerate(edit.shots) if sh.cut.offset or sh.cut.kind in catalog.TRANSITIONS}
+            F, moved = snap_cuts(F, beat_times(bp, total_frames / fps), fps, fixed)
+            issues.append(Issue("I203", f"beat snap: {moved}/{len(F) - 2} cuts moved onto the music's beat", field="bgm"))
     for i in range(len(edit.shots)):
         if F[i + 1] <= F[i]:
             issues.append(Issue("E005", "shot has no frames after J/L shift", row=edit.shots[i].row, field="cut"))
@@ -487,7 +499,7 @@ def compile_timeline(edit: Edit, ingest: Ingest) -> tuple[Timeline | None, list[
 
     def layer(j: int, x_f: int, y_f: int) -> Layer:
         x, y = x_f / fps, y_f / fps
-        lay = Layer(_pieces(contents[j], ranges, x, y, F[j] / fps, (F[j + 1] - F[j]) / fps), cams[j], x - F[j] / fps, (F[j + 1] - F[j]) / fps)
+        lay = Layer(_pieces(contents[j], ranges, x, y, F[j] / fps, (F[j + 1] - F[j]) / fps, cams[j]), cams[j], x - F[j] / fps, (F[j + 1] - F[j]) / fps)
         if contents2[j] is not None:
             lay.pieces2 = _pieces(contents2[j], ranges, x, y, F[j] / fps, (F[j + 1] - F[j]) / fps)  # type: ignore[arg-type]
         return lay
@@ -564,8 +576,8 @@ def _content(shot: Shot, vis: VisRef, media: dict[str, Media], shot_src: list[st
     return Content("video", m, a_t, src_in), None, False
 
 
-def _pieces(c: Content, ranges: list[AudioRange], x: float, y: float, a_t: float, shot_d: float) -> list[Piece]:
-    """Picture for timeline window [x, y) of a shot whose content is c."""
+def _pieces(c: Content, ranges: list[AudioRange], x: float, y: float, a_t: float, shot_d: float, cam: str = "") -> list[Piece]:
+    """Picture for timeline window [x, y) of a shot whose content is c (cam: speed ramps / freezes retime video)."""
     d = y - x
     m = c.media
     if c.kind == "color":
@@ -580,6 +592,27 @@ def _pieces(c: Content, ranges: list[AudioRange], x: float, y: float, a_t: float
         return [Piece(m.id, m.path, "still", c.src_at_a, d, m.color_space, **pc)]
     if c.kind == "parallax":
         return [Piece(m.id, m.path, "parallax", c.src_at_a if m.kind != "image" else -1.0, d, m.color_space, anim_t0=x - a_t, anim_d=shot_d, **pc)]
+    from .camera import split_chain
+
+    move = split_chain(cam)[0] if cam else ""
+    from .timefx import FREEZE_AT, RAMPS
+
+    if move == "freeze_2s":
+        return [Piece(m.id, m.path, "still", max(0.0, c.src_at_a), d, m.color_space, **pc)]
+    if move == "freeze_end":
+        fp = a_t + FREEZE_AT * shot_d
+        held = Piece(m.id, m.path, "still", max(0.0, c.src_at_a + FREEZE_AT * shot_d), 0.0, m.color_space, **pc)
+        if x >= fp:
+            return [replace(held, dur=d)]
+        if y > fp:
+            return [Piece(m.id, m.path, "video", max(0.0, c.src_at_a + (x - a_t)), fp - x, m.color_space, **pc), replace(held, dur=y - fp)]
+    if move in RAMPS and c.src_at_a >= 0:
+        from .timefx import src_time
+
+        t0, t1 = x - a_t, y - a_t
+        s0 = c.src_at_a + src_time(move, shot_d, t0)
+        return [Piece(m.id, m.path, "video", s0, d, m.color_space, ramp=move, ramp_t0=t0, ramp_d=shot_d,
+                      src_dur=src_time(move, shot_d, t1) - src_time(move, shot_d, t0), **pc)]
     src = c.src_at_a + (x - a_t)
     hold = 0.0
     if src < 0:

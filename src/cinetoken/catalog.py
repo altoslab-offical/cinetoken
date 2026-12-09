@@ -25,6 +25,11 @@ CAM: dict[str, tuple[str, str]] = {
     "punch_115": ("ok", "static 115% axial cut-in, upper-third bias"),
     "punch_130": ("ok", "static 130% cut-in"),
     "drift": ("ok", "handheld breathing drift (summed sines)"),
+    "zoom_to": ("ok", "eased push into a point  zoom_to:0.62:0.30:2.0 (x, y 0-1, zoom; speech bubble, product detail, map)"),
+    "scroll_down": ("ok", "webtoon scroll: the whole tall image glides top -> bottom in a centre column over a blurred copy"),
+    "scroll_up": ("ok", "webtoon scroll bottom -> top"),
+    "punch_face": ("ok", "static 135% cut-in aimed at the main face (reaction beat; face found per shot)"),
+    "push_face": ("ok", "eased push 100% -> 128% into the main face over the shot"),
     "parallax_3d": ("ok", "2.5D depth parallax on a still (needs |still or an image)"),
     "auto": ("ok", "compiler picks a move different from the previous shot"),
     # true-Z 3D camera (WebGL Stage3D: perspective lens, depth of field, motion blur, fog, dust)
@@ -37,14 +42,31 @@ CAM: dict[str, tuple[str, str]] = {
     # modifiers: chain with +, e.g. matte+push_slow, punch_115+shake_hit
     "matte": ("ok", "MOD 82% rounded frame over a blurred, darkened copy"),
     "cinema_box": ("ok", "MOD full-width 16:9 widescreen cinema frame inside 9:16 Shorts canvas"),
+    "facecam": ("ok", "MOD 9:16 streamer stack: the streamer's face (found per shot) on top 38%, gameplay below"),
+    "teal_orange": ("ok", "MOD blockbuster teal shadows / warm skin"),
+    "bleach": ("ok", "MOD bleach bypass: desaturated, hard contrast (war, gritty)"),
+    "sepia": ("ok", "MOD old-photo sepia (period flashback)"),
+    "night_vision": ("ok", "MOD green night vision + noise (spy, found footage)"),
+    "neon": ("ok", "MOD cyberpunk magenta/cyan push"),
+    "light_leak": ("ok", "MOD warm film light leak drifting across the frame"),
+    "grain": ("ok", "MOD 35 mm grain + gentle vignette (film look on clean digital)"),
     "shake_hit": ("ok", "MOD 0.4s damped impact shake at shot start"),
     "dutch_3deg": ("ok", "MOD 3-degree roll"),
+    "rgb_split": ("ok", "MOD chromatic RGB split (hype, glitchy beats)"),
+    "vhs": ("ok", "MOD tape look: soft, chroma bleed, scanlines, noise (flashback, retro clip)"),
+    "bw": ("ok", "MOD punchy black & white (meme beat, flashback)"),
+    "pop_color": ("ok", "MOD short-form saturation + sharpness pop"),
     "rack_focus": ("plan", "depth-masked focus pull"),
-    "freeze_2s": ("plan", "freeze frame with dimmed background"),
-    "ramp_spike": ("plan", "speed ramp 100->320->45%"),
+    # time effects (video shots only; mean speed 1, so the shot uses the same source time as a plain cut)
+    "freeze_2s": ("ok", "whole shot frozen on its first frame, slow push (pair with record_scratch / comedy_pop)"),
+    "freeze_end": ("ok", "plays 45% of the shot, then freezes with a punch-in (meme freeze before the joke)"),
+    "ramp_spike": ("ok", "speed ramp 100% -> 320% -> 27% slow-mo tail, zoom spike (action hit, reveal)"),
+    "ramp_slowmo": ("ok", "165% rush into a 35% slow-mo reaction with a slow push (the 'wait for it' beat)"),
+    "ramp_rush": ("ok", "60% -> 160% burst -> 60% (comic speed-up, travel, montage)"),
 }
-CAM_MODS = {"matte", "cinema_box", "shake_hit", "dutch_3deg"}
-CAM_SUBST = {"rack_focus": "push_slow", "freeze_2s": "static", "ramp_spike": "push_fast"}
+CAM_MODS = {"matte", "cinema_box", "shake_hit", "dutch_3deg", "rgb_split", "vhs", "bw", "pop_color", "grain", "light_leak",
+            "teal_orange", "bleach", "night_vision", "sepia", "neon", "facecam"}
+CAM_SUBST = {"rack_focus": "push_slow"}
 
 CUT: dict[str, tuple[str, str]] = {
     "hard": ("ok", "straight cut"),
@@ -71,13 +93,23 @@ CUT: dict[str, tuple[str, str]] = {
     "whip_streak": ("ok", "physical whip-pan streak blur + 1.14x optical squeeze 0.26s"),
     "shadow_dissolve": ("ok", "optical shadow-first luminance dissolve with highlight linger 0.50s"),
     "whip_fly_3d": ("ok", "3D fly from screen to screen through the fog, real motion blur 0.6s"),
+    "slide_up": ("ok", "feed-style vertical swipe with motion blur 0.28s (next clip, next topic)"),
+    "zoom_spin": ("ok", "spin + zoom through the cut, rotational blur 0.4s (hype, transformation)"),
+    "pixelize": ("ok", "mosaic out -> in 0.4s (game moments, glitches, reveals)"),
+    "ripple": ("ok", "radial water ripple dissolve 0.6s (dream, memory, 'wait what')"),
+    "circle_open": ("ok", "iris opens onto the next shot 0.45s (cartoon reveal, 'meanwhile')"),
+    "shake_flash": ("ok", "impact shake around a white pop 0.24s (reaction hits)"),
+    "blink_white": ("ok", "camera-flash blink 0.12s (photo moment, beat drop)"),
+    "film_roll": ("ok", "projector frame slip 0.4s (retro, time jump)"),
 }
 TRANSITIONS = {k for k in CUT if k not in ("hard", "jN", "lN", "smash")}
 TRANS_DUR = {"dissolve": 0.5, "dip_black": 0.6, "dip_white": 0.5, "whip_l": 0.20, "whip_r": 0.20,
              "zoom_in": 0.35, "luma_fade": 0.6, "burn_fade": 0.7, "glitch_rgb": 0.25, "flash_cut": 0.22,
              "speed_whip": 0.26, "comic_wipe": 0.32, "luma_wipe": 0.38, "match_cut": 0.22,
              "trailer_slam": 0.34, "trailer_zoom": 0.34, "anamorphic_flash": 0.26,
-             "whip_streak": 0.26, "shadow_dissolve": 0.50, "whip_fly_3d": 0.6}
+             "whip_streak": 0.26, "shadow_dissolve": 0.50, "whip_fly_3d": 0.6,
+             "slide_up": 0.28, "zoom_spin": 0.40, "pixelize": 0.40, "ripple": 0.60, "circle_open": 0.45,
+             "shake_flash": 0.24, "blink_white": 0.12, "film_roll": 0.40}
 CAM_3D = {"dolly_3d_in", "dolly_3d_full", "pull_to_board", "orbit_parallax", "rack_3d_layers", "dutch_creep_3d"}
 TRANS_3D = {"whip_fly_3d"}
 STAGES_3D = {"darkroom_fog_v1": "near-black room, light haze, film strips, floating screens",
@@ -106,6 +138,20 @@ MG: dict[str, tuple[str, str]] = {
     "doc_3d_hl": ("ok", 'foreground script page, first line highlighted (rack_3d_layers)  doc_3d_hl:"LINE|other|other"'),
     "location_slam": ("ok", 'Marvel location & physical-rule slam card  location_slam:"MILLER\'S PLANET|7 YEARS PER HOUR"'),
     "freeze_callout": ("ok", 'graphic-novel freeze callout arrow  freeze_callout:"x:0.55,y:0.42|1 HOUR = 7 YEARS"'),
+    "emoji_pop": ("ok", 'bouncing emoji sticker  emoji_pop:"💀|x:.72,y:.30"'),
+    "word_pop": ("ok", 'one huge stroked word slams in (reaction beat)  word_pop:"BRO"  (2nd arg any text = warn color)'),
+    "meme_caption": ("ok", 'classic Impact top/bottom meme text  meme_caption:"WHEN CHAT SAYS|HE\'S 15"'),
+    "censor_bar": ("ok", 'black censor bar over a region  censor_bar:"x:.5,y:.62,w:.5,h:.07|BLEEP"  (pair with sfx bleep)'),
+    "arrow_point": ("ok", 'ring + arrow on a detail  arrow_point:"x:.4,y:.55|LOOK AT HIS FACE"'),
+    "progress_bar": ("ok", 'retention bar filling over the shot  progress_bar:"PART 2/3"'),
+    "sub_button": ("ok", 'subscribe button with a cursor click  sub_button:"Chat Is Cooked"'),
+    "price_tag": ("ok", "price slap with struck-out old price  price_tag:\"$29.99|$49.99\""),
+    "star_rating": ("ok", "5-star rating card  star_rating:\"4.7|38,000 reviews\""),
+    "pros_cons": ("ok", "checklist rows, - for a con  pros_cons:\"+ Charges in 20 min|+ Fits any car|- No case\""),
+    "buy_cta": ("ok", "pulsing buy button  buy_cta:\"LINK IN BIO|Amazon finds #12\""),
+    "compare_vs": ("ok", "A vs B face-off  compare_vs:\"Dyson/$599|Shark/$199\""),
+    "speed_lines": ("ok", "anime speed lines over the shot, optional shout  speed_lines:\"white|NO WAY\"  (black = dark lines)"),
+    "impact_burst": ("ok", "comic impact star with a word  impact_burst:\"BAM\""),
     "depth_title": ("plan", "title behind the foreground subject"),
     "char_web": ("plan", "character relationship web"),
 }
@@ -133,6 +179,19 @@ SFX: dict[str, tuple[str, str]] = {
     "bruh_drop": ("ok", "comedic descending tuba/brass drop"),
     "amb_drone": ("ok", "dark drone under this shot only"),
     "amb_rain": ("ok", "rain bed under this shot only"),
+    "bleep": ("ok", "1 kHz broadcast censor bleep (pair with censor_bar)"),
+    "airhorn": ("ok", "stadium air horn x3 (hype, W moments)"),
+    "cash_register": ("ok", "ka-ching (prices, deals, money)"),
+    "slide_whistle_up": ("ok", "comic rising slide whistle"),
+    "slide_whistle_down": ("ok", "comic falling slide whistle (fail, deflate)"),
+    "dun_dun": ("ok", "two dramatic low stabs (reveal, 'uh oh')"),
+    "error_buzz": ("ok", "wrong-answer buzzer (L moments)"),
+    "level_up": ("ok", "8-bit level-up arpeggio (win, unlock, upgrade)"),
+    "coin": ("ok", "8-bit coin pickup (small win, point scored)"),
+    "notif_ping": ("ok", "phone notification ping (chat, DM)"),
+    "heartbeat": ("ok", "two low heartbeat thumps (tension, close call)"),
+    "typing": ("ok", "keyboard typing burst (chat, search)"),
+    "swish_up": ("ok", "short rising swish (slide_up swipes)"),
 }
 SFX_DEFAULT_AT = {"riser_short": "end", "riser_vacuum": "end", "tick_clock": "cut", "amb_drone": "cut", "amb_rain": "cut"}
 
@@ -174,13 +233,21 @@ ALIASES: dict[str, dict[str, str]] = {
             "paper_flip": "foley_paper", "camera_shutter": "shutter", "impact": "hit_sub"},
 }
 
-MODES = {"cinema-essay": "ready", "shortform-viral": "partial", "variety-streamer": "ready", "highlight-edit": "planned",
+MODES = {"cinema-essay": "ready", "shortform-viral": "ready", "variety-streamer": "ready", "highlight-edit": "ready",
+         "movie-recap": "ready", "manhwa-recap": "ready", "affiliate-product": "ready",
          "ai-gen-studio": "planned", "explainer-vlog": "planned"}
 MODE_ALIASES = {"cinema": "cinema-essay", "essay": "cinema-essay", "shorts": "shortform-viral", "shortform": "shortform-viral", "tiktok": "shortform-viral",
-                "variety": "variety-streamer", "streamer": "variety-streamer", "highlight": "highlight-edit", "ai-gen": "ai-gen-studio", "explainer": "explainer-vlog", "vlog": "explainer-vlog"}
+                "variety": "variety-streamer", "streamer": "variety-streamer", "highlight": "highlight-edit",
+                "recap": "movie-recap", "manhwa": "manhwa-recap", "webtoon": "manhwa-recap", "manga": "manhwa-recap",
+                "product": "affiliate-product", "affiliate": "affiliate-product", "amazon": "affiliate-product", "ai-gen": "ai-gen-studio", "explainer": "explainer-vlog", "vlog": "explainer-vlog"}
 ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920), "1:1": (1080, 1080), "4:5": (1080, 1350)}
-_MODE_WHAT = {"cinema-essay": "film analysis: Stage3D, line beats, fair-use guard", "shortform-viral": "9:16 cutdowns (center reframe; safe-zone guard and word subs planned)",
-              "variety-streamer": "stream highlights, facecam split, replay_3x, variety subs", "highlight-edit": "speed ramps, beat-synced impact fx",
+_MODE_WHAT = {"cinema-essay": "film analysis: Stage3D, line beats, fair-use guard",
+              "shortform-viral": "9:16: face reframe, word-pop captions that dodge faces, safe-zone guard, bench mrbeast_shorts",
+              "variety-streamer": "stream highlights: ct hype picks moments, facecam stack, face punches, meme graphics, bench ref_streamer",
+              "highlight-edit": "speed ramps, freezes, beat snap (bgm snap=beat), impact fx",
+              "movie-recap": "fast plot recap over film clips: 1.5-2.5 s cuts, face moves, looks, bench ref_recap",
+              "manhwa-recap": "webtoon panels: ct panels, scroll_down, zoom_to bubbles, speed_lines/impact_burst, bench ref_manhwa",
+              "affiliate-product": "store images: ct cutout cards, price_tag/star_rating/pros_cons/buy_cta, bench ref_product",
               "ai-gen-studio": "generate -> proxy cut -> glitch trim -> upscale", "explainer-vlog": "animated charts, film looks, mascot stage"}
 MODE = {k: ({"ready": "ok", "partial": "part"}.get(v, "plan"), _MODE_WHAT[k]) for k, v in MODES.items()}
 CATEGORIES = {"cam": CAM, "cut": CUT, "mg": MG, "sfx": SFX, "rig": RIG, "mode": MODE}

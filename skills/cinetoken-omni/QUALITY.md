@@ -7,10 +7,20 @@ Read this once per session, after the hub. It defines **done**. Claude, Antigrav
 A video is done only when **`ct qa <edit>.cine` prints `verdict: PASS`** *and* you have looked at the sheets yourself.
 No PASS, no upload, no "it's finished" message. If a check cannot pass, say which one and why. Never weaken a threshold to get a PASS.
 
+**Defects block, style advises** (owner decision 2026-12-09). `FAIL` lines are defects: fix them. `ADVISE` lines are
+taste (B1, G1, N1, C1-C3, R1-R3, S1-S2): they print the numbers and a `style x/y` score and never block. Read them, decide,
+and say in your report which ones you shipped against on purpose. Aim at premium work, not at the bands.
+
+Look at finished videos with `ct review <video>` (text + one < 1 MB sheet). Never read a .mp4/.mov/.wav file into
+the conversation: one session that did read 525 MB of renders and timed out 26 times.
+
 | gate | what | checked by | fail means |
 |---|---|---|---|
 | G0 | lint has no `E` lines | `ct lint` | the edit does not compile |
-| G1 | with `gold: <profile>`: inside the bands of the owner-approved cut (ASL, VO share, line spacing, narration run, effect ratio and kinds, edit marks and cards per minute, no move/transition rotation, <= 3 s reused footage) | `ct qa` / `ct gold <cut> --check <profile>` | the cut drifted from the approved standard: fix the named metric, never edit the profile |
+| D1 | no mechanical defects: W114 move/transition on a fixed cycle, W116 the same footage twice, W117 narration over a film line | `ct qa` | re-pick by the beat; another source range; move the line |
+| N1 | (advise) share of this cut's effects the channel's last 3 passing cuts already used <= 60 %; lists unused options | `ct qa` | swap in fresh moves / transitions / graphics / sfx that fit the beat |
+| B1 | (advise) with `bench: <profile>`: this cut's measured edit grammar (cuts/min, shot length, short-shot share, visual + sound events/min, first cut, motion, saturation, brightness, faces, on-screen text, text in the first 3 s, speech, silence) vs the reference creators' AVERAGE: floors at 80 %, ceilings at 125 %. Shipped: mrbeast_long, mrbeast_shorts, ref_streamer, ref_recap, ref_manhwa, ref_product | `ct qa` / `ct bench <video> --vs <profile>` | read the OFF lines; change pace, captions or framing where it serves the video (loudness is shown, not scored) |
+| G1 | (advise) with `gold: <profile>`: inside the bands of the owner-approved cut (ASL, VO share, line spacing, narration run, effect ratio and kinds, edit marks and cards per minute, no move/transition rotation, <= 3 s reused footage) | `ct qa` / `ct gold <cut> --check <profile>` | the cut drifted from the approved standard: fix the named metric, never edit the profile |
 | V1 | no flash frames: 1-6 frame logo/colour plates or unreadable micro-shots (effect transitions, designed b-roll and card intros excepted) | `ct qa` (render) | move the in/out point off the source cut |
 | C5 | burned subtitles (`burn_subs:`) never cover a face (each cue sampled, face detector) | `ct qa` (render) | a wider shot or another frame for that line |
 | T1 | frames exact, -14 ±0.5 LUFS, true peak <= -1 dBTP, audio = video length | `ct qa` | re-render (`ct render --verify`) |
@@ -32,9 +42,8 @@ No PASS, no upload, no "it's finished" message. If a check cannot pass, say whic
 | P3 | tags <= 500 chars | `ct qa` | trim |
 | P4 | thumbnail 16:9, >= 1280 wide, < 2 MB, JPG/PNG (long form) | `ct qa` | re-export |
 
-Warnings `(warn)` do not fail the gate but you must mention them to the user. Treat these lint warnings as
-blocking before a render: W114 (camera moves or transitions on a fixed cycle), W116 (the same footage shown twice),
-W117 (narration over a film line: two voices at once).
+Warnings `(warn)` do not fail the gate but you must mention them to the user. W114/W116/W117 fail `ct qa` (D1):
+fix them before a render.
 
 After PASS, `ct stage <video> --to <upload folder>` is the only way into an upload folder (fresh PASS required; writes
 the `<video>.qa.json` sidecar the upload scripts check).

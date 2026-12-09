@@ -26,7 +26,7 @@ def _pieces(tl: Timeline) -> list[Piece]:
     out, seen = [], set()
     for v in tl.vsegs:
         for layer in (v.layer, v.layer_a):
-            if layer is None or "matte" in layer.cam or "cinema_box" in layer.cam:  # keep full widescreen framing inside matte/cinema_box
+            if layer is None or "matte" in layer.cam or "cinema_box" in layer.cam or "facecam" in layer.cam.split("+"):  # keep full widescreen framing inside matte/cinema_box
                 continue
             for p in list(layer.pieces) + list(layer.pieces2):
                 if id(p) not in seen and p.kind in ("video", "still", "parallax") and p.path:

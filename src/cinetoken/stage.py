@@ -50,7 +50,7 @@ def qa_verdict(video: Path) -> tuple[bool, str, dict | None]:
         return False, f"no QA report ({rep}): run ct qa on the edit first", None
     d = json.loads(rep.read_text(encoding="utf-8"))
     if d.get("verdict") != "PASS":
-        failed = [c["code"] for c in d.get("checks", []) if not c.get("ok")]
+        failed = [c["code"] for c in d.get("checks", []) if not c.get("ok") and not c.get("style")]
         return False, f"QA verdict {d.get('verdict')} (failed: {', '.join(failed) or '?'})", d
     if d.get("video") and Path(d["video"]).resolve() != video.resolve():
         return False, f"QA report is for {d['video']}, not this file", d

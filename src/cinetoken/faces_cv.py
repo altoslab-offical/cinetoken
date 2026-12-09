@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import sys
-from pathlib import Path
 
 MODEL = "face_detection_yunet_2023mar.onnx"
 

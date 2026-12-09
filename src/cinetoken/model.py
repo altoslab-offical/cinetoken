@@ -146,7 +146,9 @@ class Edit(BaseModel):
     aspect: str = "16:9"
     fps: int = 30
     pace: Literal["tight", "natural"] = "tight"
-    burn_subs: Literal["none", "cinema", "trailer"] = "none"
+    burn_subs: Literal["none", "cinema", "trailer", "pop"] = "none"
+    denoise: bool = False  # clean a phone / room voice recording (hum, hiss, sibilance) before the voice chain
+    bench: str | None = None  # reference profile (ct bench --save): ct qa B1 compares this cut's edit grammar with it
     gold: str | None = None  # gold profile name (ct gold): ct qa G1 holds this cut to the approved cut's bands
     bgm: Bgm | None = None
     stage_3d: str = "darkroom_fog_v1"

@@ -14,15 +14,19 @@ the compiler renders frame-exact video. `ct lint` enforces every rule, so when u
 1. Decide the mode from the task (table below). Read **only** `modes/<that file>`. Never read all of them.
 2. Read `QUALITY.md` once: it defines done (`ct qa` PASS), the human-eye pass and the upload steps.
 3. Read **one** craft file when you write or fix a cut: `craft/long-form.md` (16:9 essays) or `craft/shorts.md` (9:16); `craft/packaging.md` before writing the title, thumbnail and description.
-4. Read the project's `manifest.toon` once. Use `ct look` (one contact-sheet image) instead of extracting frames.
+4. Read the project's `manifest.toon` once. Use `ct look` (one contact-sheet image) instead of extracting frames, and `ct review <video>` to look at any
+   finished video. Never read a media file (.mp4/.mov/.wav) into the conversation.
 5. After a render, read only FAIL lines and the sheets, then `ct patch` only the bad rows. Unchanged rows come from cache.
 
 | task | `mode:` | file | status |
 |---|---|---|---|
 | film / series analysis, ending explained | `cinema-essay` (default) | `modes/01-cinema-essay.md` | ready |
-| 9:16 Shorts / TikTok / Reels / Douyin, incl. cutdowns of a long video | `shortform-viral` | `modes/05-shortform-viral.md` | partial |
-| streamer VOD / VTuber / variety-show highlights | `variety-streamer` | `modes/03-variety-streamer.md` | planned |
-| esports / sports / music-sync montage | `highlight-edit` | `modes/04-highlight-edit.md` | planned |
+| 9:16 Shorts / TikTok / Reels / Douyin, incl. cutdowns of a long video | `shortform-viral` | `modes/05-shortform-viral.md` | ready |
+| streamer VOD / VTuber / variety-show highlights | `variety-streamer` | `modes/03-variety-streamer.md` | ready |
+| esports / sports / music-sync montage | `highlight-edit` | `modes/04-highlight-edit.md` | ready |
+| fast movie / series plot recap | `movie-recap` | `modes/07-movie-recap.md` | ready |
+| manhwa / webtoon / manga recap from panels | `manhwa-recap` | `modes/08-manhwa-recap.md` | ready |
+| Amazon / TikTok Shop product video (affiliate) | `affiliate-product` | `modes/09-affiliate-product.md` | ready |
 | AI-generated footage: prompt -> proxy -> trim -> upscale | `ai-gen-studio` | `modes/02-ai-gen-studio.md` | planned |
 | finance/tech explainer, POV vlog, podcast mascot stage | `explainer-vlog` | `modes/06-explainer-vlog.md` | planned |
 
@@ -37,6 +41,11 @@ Never tell the user a planned effect was rendered. `ct catalog <cat>` is the sou
 | new project | `ct init <dir>` | (CLI) |
 | analyse media | `ct ingest media` | `ct_ingest` |
 | contact sheet + dialogue of a range | `ct look f_x 1:20:00-1:25:00` | `ct_look` |
+| look at any finished video (text + 1 sheet) | `ct review renders/x.mp4` | `ct_review` |
+| score a video's edit grammar vs top creators | `ct bench renders/x.mp4 --vs mrbeast_shorts` (`--save NAME` makes a profile from reference videos) | `ct_bench` |
+| top moments of a long VOD / podcast (12 lines, not the whole transcript) | `ct hype vod_id` | `ct_hype` |
+| webtoon strip -> panel images | `ct panels chapter.png` | (CLI) |
+| product image -> cut-out + clean card | `ct cutout item.jpg --size 1080x1920` | (CLI) |
 | find a line / word-exact cut | `ct find f_x "death trap"` / `ct quote f_x "..."` | `ct_find` (`exact=true`) |
 | script check before voicing (length, cold open, cues, AI tells) | `ct script-check script/x.txt --min 10` | (CLI) |
 | narration from a script | `ct voice script/x.txt` | `ct_voice` |
@@ -56,6 +65,7 @@ Never tell the user a planned effect was rendered. `ct catalog <cat>` is the sou
 | timeline for Resolve/Premiere | `ct export edit.cine` | `ct_render mode=otio` |
 | stage to `*_READY_TO_UPLOAD/` (zero-copy APFS CoW; video only after `ct qa` PASS, writes `<video>.qa.json` for the upload scripts) | `ct stage renders/<name>.final.mp4 --to ../X_READY_TO_UPLOAD/ [--move]` | (CLI) |
 | hold a cut to the owner-approved standard | header `gold: shade_on`; `ct gold <cut> --check shade_on` | `ct_qa` (G1) |
+| hold a cut to top creators (advice, never blocks) | header `bench: mrbeast_shorts` (or mrbeast_long, ref_streamer, ref_recap, ref_manhwa, ref_product) | `ct_qa` (B1) |
 
 Never report a video as done, or upload it, while `ct qa` says FAIL; look at the keyframe sheet yourself.
 Each edit renders to its own file: `edit.cine` -> `renders/final.mp4`, `short_01.cine` -> `renders/short_01.final.mp4`.

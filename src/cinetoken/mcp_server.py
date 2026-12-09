@@ -14,22 +14,27 @@ import anyio
 INSTRUCTIONS = """CineToken: a video-editing compiler. You write a small text edit (.cine); it renders frame-exact video.
 Loop: ct_ingest -> ct_look/ct_find (pick shots) -> write edit.cine -> ct_lint -> ct_render preview -> ct_critique (MANDATORY: look at its keyframe sheet yourself) -> ct_patch -> ct_qa render=true. Done means ct_qa verdict PASS (skill file QUALITY.md); never report done or upload on FAIL. Shorts: a second edit file (short_01.cine, aspect 9:16) in the same project gets the S1-S3 Shorts checks.
 edit.cine:
-  meta lines: title, rig (essay_noir|essay_warm|thriller_dark|studio_clean|cinemastix_3a_noir|<learned>), stage_3d darkroom_fog_v1|noir_board_v1, aspect 16:9|9:16|1:1|4:5, fps 24|30, pace tight|natural, guard strict|rights|off, bgm <music id>|duck=carve
+  meta lines: title, rig (essay_noir|essay_warm|thriller_dark|studio_clean|cinemastix_3a_noir|<learned>), stage_3d darkroom_fog_v1|noir_board_v1, aspect 16:9|9:16|1:1|4:5, fps 24|30, pace tight|natural, guard strict|rights|off, bgm <music id>|duck=carve|snap=beat (cuts land on the beat),
+       burn_subs none|cinema|trailer|pop (pop = word-by-word Shorts captions), denoise on (phone/room voice), bench <profile> (QA B1 vs top creators)
   shots[N]{at,vis,cam,cut,mg,sfx}:   one row per shot, cells comma-separated, quote cells containing commas
   at : s05 | s05-s07 | s05:2/3 (part 2 of sentence s05 split at word pauses) | _~1.8 (gap seconds, for quotes/cards)
        | @<film>@44:02~3.5 LINE BEAT: narrator silent, the actor's line plays clean (score removed: |stem:vocal_only is the default, |stem:full keeps the mix); vis=line
   (column aliases: audio=at, cam_3d=cam, mg_3d=mg)
   vis: <media>@1:23:45.5 | <media>@t|still | <media>@t|quote:1.6 (play film audio) | a|still+b (split) | black | paper | talk
-  cam: static push_slow push_fast pull_slow pan_l pan_r tilt_u drift punch_115 punch_130 parallax_3d(still only); +matte +shake_hit +dutch_3deg
+  cam: static push_slow push_fast pull_slow pan_l pan_r tilt_u drift punch_115 punch_130 parallax_3d(still only)
+       punch_face push_face (aimed at the face) zoom_to:x:y[:z] (bubble/detail) scroll_down scroll_up (webtoon panels) freeze_end ramp_spike ramp_slowmo
+       +matte +cinema_box +facecam (9:16 streamer: face top, game below) +shake_hit +dutch_3deg; looks: +grain +teal_orange +bleach +sepia +neon +light_leak +vhs +bw +pop_color +rgb_split +night_vision
        3D (real Z camera, DoF, motion blur, fog; no +modifiers): dolly_3d_in dolly_3d_full(line beats) pull_to_board(still: evidence wall, red thread) orbit_parallax(still) rack_3d_layers(doc_3d_hl) dutch_creep_3d
   cut: hard j0.3 l0.3 smash dissolve dip_black dip_white whip_l whip_r zoom_in luma_fade burn_fade glitch_rgb whip_fly_3d
-  mg : hook_title:"Title|kicker" chapter_card:"Part one|Name" kw_pop:"Word" spotlight:"x:.5,y:.4,r:.2|Label" quote_card:"text|who" split_2x:"A|B" plot_timeline:"a -> b -> c" lower_third:"Name|role" stamp:"Text" cta_minimal:"Next video"
+  mg : (Shorts/commerce/manhwa) word_pop emoji_pop meme_caption arrow_point price_tag:"$29|$49" star_rating:"4.7|38k reviews" pros_cons:"+ a|- b" buy_cta compare_vs:"A/$1|B/$2" speed_lines impact_burst:"BAM"
+       hook_title:"Title|kicker" chapter_card:"Part one|Name" kw_pop:"Word" spotlight:"x:.5,y:.4,r:.2|Label" quote_card:"text|who" split_2x:"A|B" plot_timeline:"a -> b -> c" lower_third:"Name|role" stamp:"Text" cta_minimal:"Next video"
        3D, stack after one 2D mg with +: sub_clean:"line text" floating_tag:"01:42" red_thread:"label" doc_3d_hl:"highlight|title|line|line"
   sfx: whoosh_fast hit_sub braam riser_short sub_drop pop_soft ui_click shutter tick_clock foley_paper glitch_zap amb_drone (+ to stack, @cut|@mid|@end)
 Rules the linter enforces (fix every E before rendering): every sentence used once or listed in drop; film clips <= 4.5s and quotes <= 2.5s under guard strict;
 never two moving clips of the same film back to back (put a |still, another source, or an analysis mg between).
 Dialogue weave (rig cinemastix_3a_noir): VO setup (+riser_short) -> line beat 2.0-6.5s on dolly_3d_full with sub_clean -> payoff row pull_to_board + red_thread + hit_sub;
 a line beat every 3-5 shots, narration never > 25s unbroken (W312), VO <= 80% of runtime.
+Long VODs: ct_hype lists the top moments first. Pictures: ct panels (webtoon strip -> panels), ct cutout (product card). Look at a finished video with ct_review; score it with ct_bench vs=mrbeast_shorts|mrbeast_long|ref_streamer|ref_recap|ref_manhwa|ref_product.
 Use ct_find exact=true for word-exact film quotes. ct_catalog lists every code with status (plan = accepted but substituted).
 Fair-use guard is editorial discipline, not legal advice; it does not and must not try to evade Content ID."""
 
@@ -82,6 +87,47 @@ def build_server():
             sheet, lines = look(ing, media, range or None, p.renders / "look", n=n)
             txt = f"sheet: {sheet}\n" + "\n".join(lines[:max_lines]) + (f"\n... {len(lines) - max_lines} more lines" if len(lines) > max_lines else "")
             return [txt, Image(path=str(sheet))]
+
+        return await anyio.to_thread.run_sync(run)
+
+    @srv.tool(name="ct_review", description="Look at ANY finished video (ct render, another script's output, a download) without reading the file: returns shots/ASL/loudness/black/silence/flash-frame text + one <1 MB contact sheet. Never read_file a .mp4/.mov/.wav: it floods the context (525 MB once = 26 timeouts). video: absolute path or relative to project; start/end: seconds or m:ss.")
+    async def ct_review(video: str, project: str = "", start: str = "", end: str = "") -> list:
+        def run():
+            from .review import parse_time, review
+
+            v = Path(video) if Path(video).is_absolute() or not project else _proj(project).root / video
+            v = v.resolve()
+            text, sheet = review(v, v.parent / "review", parse_time(start) or 0.0, parse_time(end))
+            return [text, Image(path=str(sheet))]
+
+        return await anyio.to_thread.run_sync(run)
+
+    @srv.tool(name="ct_bench", description="Measure a finished video's edit grammar (cuts/min, shot length, visual + sound events/min, on-screen text, faces, speech, loudness) and, with vs=<profile>, score it against top creators: mrbeast_long, mrbeast_shorts, ref_streamer, ref_recap, ref_manhwa, ref_product (or any `ct bench --save` profile). Text only, ~20 lines.")
+    async def ct_bench(video: str, vs: str = "", project: str = "", seconds: float = 0.0) -> str:
+        def run() -> str:
+            from .bench import load_profile, measure, report
+
+            v = Path(video) if Path(video).is_absolute() or not project else _proj(project).root / video
+            prof = load_profile(vs) if vs else None
+            if vs and prof is None:
+                raise ValueError(f"no bench profile '{vs}'")
+            m = measure(v.resolve(), seconds or None)
+            return f"{v.name} ({m['duration']:.0f}s)\n" + report(m, prof)
+
+        return await anyio.to_thread.run_sync(run)
+
+    @srv.tool(name="ct_hype", description="Top moments of a long recording (stream VOD, podcast, raw footage) from loudness, sound events and reaction words: a 12-line list of start-end + transcript instead of reading hours of text. media: ingested id or path.")
+    async def ct_hype(project: str, media: str, top: int = 12, length: float = 20.0) -> str:
+        def run() -> str:
+            from .hype import clock, hype
+
+            p = _proj(project)
+            ing = p.load_ingest()
+            m = ing.media_by_id().get(media) if ing else None
+            path = Path(m.path) if m else Path(media)
+            sents = [s for s in ing.sentences if s.src == m.id] if (ing and m) else []
+            rows = hype(path, sents, top, length)
+            return "\n".join(f"{k}. {clock(h['start'])}-{clock(h['end'])} peak {clock(h['peak'])}  {h['text'][:140]}" for k, h in enumerate(rows, 1)) or "no audio"
 
         return await anyio.to_thread.run_sync(run)
 
@@ -157,17 +203,17 @@ def build_server():
     @srv.tool(name="ct_critique", description="Mandatory after every preview render, before reporting done. C1 weave (VO<=80%, a line beat in every 30s), C2 3D camera (12-keyframe sheet + parallax/DoF metrics; LOOK at the sheet), C3 slam (line end -> hit < 80ms), C4 stems (score under lines < -45dB, clip caps). Returns the report and the keyframe sheet.")
     async def ct_critique(project: str, file: str = "edit.cine", video: str = "") -> list:
         def run():
-            from .critique import critique
+            from .critique import critique, style_score, verdict
 
             p = _proj(project)
             checks, report = critique(p, p.root / file, (p.root / video).resolve() if video else None)
-            text = "\n".join(c.render() for c in checks) + f"\nverdict: {'PASS' if all(c.ok for c in checks) else 'FAIL'}\nreport: {report}"
+            text = "\n".join(c.render() for c in checks) + f"\nverdict: {verdict(checks)}  style {style_score(checks)}\nreport: {report}"
             sheet = report.parent / "keyframes_3d.png"
             return [text] + ([Image(path=str(sheet))] if sheet.exists() else [])
 
         return await anyio.to_thread.run_sync(run)
 
-    @srv.tool(name="ct_qa", description="The publish gate. Run it last; never call a video done or upload it while the verdict is FAIL. G0 lint, T1 tech master (frames, -14 LUFS, <= -1 dBTP), the mode's critique (essay C1-C4; Shorts S1 hook frame, S2 cadence, S3 length + loop), P1-P4 upload package (renders/yt/<stem>.md: title, description + chapters, tags, thumbnail); G1 gold bands when the edit has `gold: <profile>`; V1 flash frames; C5 burned subtitles over faces. render=true renders the final master first. After PASS, only `ct stage` puts the video in an upload folder. Compact output.")
+    @srv.tool(name="ct_qa", description="The publish gate. Run it last; never call a video done or upload it while the verdict is FAIL. G0 lint, T1 tech master (frames, -14 LUFS, <= -1 dBTP), the mode's critique (essay C1-C4; Shorts S1 hook frame, S2 cadence, S3 length + loop), P1-P4 upload package (renders/yt/<stem>.md: title, description + chapters, tags, thumbnail); D1 mechanical defects (rotation, reused footage, two voices); V1 flash frames; C5 burned subtitles over faces. Defects FAIL; taste checks (G1 gold bands, N1 variety, C1-C3, R1-R3, S1-S2) print ADVISE + a style score and never block. render=true renders the final master first. After PASS, only `ct stage` puts the video in an upload folder. Compact output.")
     async def ct_qa(project: str, file: str = "edit.cine", video: str = "", package: str = "", render: bool = False) -> str:
         def run() -> str:
             from .qa import compact, run_qa

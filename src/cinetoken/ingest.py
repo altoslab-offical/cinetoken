@@ -224,6 +224,16 @@ def _is_film(p: Path, media_dir: Path, rights: dict) -> bool:
 
 def ingest(media_dir: Path, previous: Ingest | None, *, model: str = "large-v3-turbo", language: str | None = None,
            film_model: str = "small.en", film_cache: Path | None = None, log: Log = print) -> Ingest:
+    """Whisper + analysis hold the machine's heavy-job slot (jobs.heavy) like renders do."""
+    from .jobs import heavy, nice
+
+    nice()
+    with heavy(f"ingest {media_dir.parent.name}", log=log):
+        return _ingest(media_dir, previous, model=model, language=language, film_model=film_model, film_cache=film_cache, log=log)
+
+
+def _ingest(media_dir: Path, previous: Ingest | None, *, model: str, language: str | None,
+            film_model: str, film_cache: Path | None, log: Log) -> Ingest:
     files = sorted(p for p in media_dir.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT | IMAGE_EXT | AUDIO_EXT and not p.name.startswith(".") and ".part" not in p.suffixes)
     if not files:
         raise FileNotFoundError(f"no media files in {media_dir}")

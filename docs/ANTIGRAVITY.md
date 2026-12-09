@@ -44,6 +44,17 @@ reads of the engine folder up front, or the run ends at the first denied tool.
 6. A video reaches an upload folder only through `ct stage <video> --to <folder>`: it refuses anything without a
    fresh QA PASS and writes `<video>.qa.json`. The upload scripts refuse any file without that sidecar. Never copy
    renders by hand, never upload a file from `renders/` directly, never upload in Studio a file that has no sidecar.
+7. **Never read a media file into the conversation** (`read_file`/`view_file`/attachments on .mp4 .mov .mkv .webm .wav
+   .mp3 .m4a, and no frame dumps). To look at any finished video, yours or another script's: `ct review <video>`
+   (text + one < 1 MB sheet); for source footage `ct look`; for a cut `ct critique`'s sheets. Measured why: one session
+   read 34 raw renders (525 MB), ran at 383k input tokens a turn with no cache, and timed out 26 times.
+
+## v1.5 tools (2026-12-09, `docs/UPGRADE_v1.5.md`)
+- Put `bench: mrbeast_shorts` (Shorts) or `mrbeast_long` / `ref_streamer` / `ref_recap` / `ref_manhwa` / `ref_product` in the header;
+  `ct qa` then prints B1 (advice): which edit numbers are below the top creators' average. Fix where it serves the video.
+- `burn_subs: pop` for word-by-word captions; `punch_face` / `push_face` / `zoom_to:x:y:z`; `+facecam`; `bgm: id|snap=beat`.
+- `ct hype <vod>` lists the 12 strongest moments of a long VOD: pick from it instead of reading the transcript.
+- `ct panels` (webtoon strips), `ct cutout` (product images). Mode guides: `modes/07-09`.
 
 ## Quality system (owner decisions 2026-12-09; the reason: `docs/QUALITY_SYSTEM.md`)
 
@@ -51,9 +62,15 @@ Quality was unstable because the approved Dune 2 preview was never made the stan
 out of a builder that picked footage by availability, rotated 6 camera moves and 5 transitions by index, and reused
 2-4 minutes of footage per film. These rules stop that.
 
+0. **Defects block, style is yours (owner decision 2026-12-09, `docs/UPGRADE_v1.4.md`).** `ct qa` fails only on
+   defects: tech master, flash frames (V1), subtitles on faces (C5), D1 mechanical defects (rotation W114, reused
+   footage W116, two voices at once W117), score bleed and clip caps (C4), safe zone (S4), length, package. Taste
+   checks (G1 gold bands, C1-C3, R1-R3, S1-S2) print `ADVISE` with the numbers and a `style x/y` score: read them,
+   decide, and you may ship against them when the choice is deliberate. Aim at premium work, not at the bands:
+   pick effects per beat from the whole catalog (`ct catalog`), and do not reuse the last video's set.
 1. **Gold standard per channel.** Every edit names its channel's gold profile in the header: `gold: shade_on` (film).
-   `ct qa` G1 fails a cut that leaves the bands measured from the owner-approved cut (pace, narration share, line-beat
-   spacing, edit marks and cards per minute, no move/transition rotation, no reused footage). Ray and fitness get a
+   `ct qa` G1 compares the cut with the bands measured from the owner-approved cut (pace, narration share, line-beat
+   spacing, edit marks and cards per minute) and advises when it leaves them. Ray and fitness get a
    gold once the owner approves a 60 s sample from each (item 6); `ct gold <sample.cine> --name ray|ironframe`.
    Only Claude writes or changes a profile (`~/.cinetoken/profiles/`).
 2. **Pictures follow the words.** Each narrated sentence's picture is chosen for what that sentence says: a script cue
@@ -70,8 +87,8 @@ out of a builder that picked footage by availability, rotated 6 camera moves and
    QA-PASS videos. A video that FAILs is never uploaded: that day's slot comes from the buffer and the FAIL goes back
    to be fixed. Shorts are new cuts, never a re-upload or near-duplicate of an earlier Short.
 5. **QA reads more now:** V1 flash frames (logo plates / sub-quarter-second shots leaking from source cuts),
-   C5 burned subtitles over a face, G1 gold bands, plus everything before. Read only the FAIL lines and fix in the
-   `.cine` (in/out points, a wider shot for a subtitled line).
+   C5 burned subtitles over a face, D1 mechanical defects, plus everything before. Fix every FAIL in the `.cine`
+   (in/out points, a wider shot for a subtitled line); weigh every ADVISE.
 6. **All three channels are cut with `ct`** (film: cinema-essay; Ray: `mode: variety-streamer`, rig `streamer_comedy`;
    fitness: `mode: explainer-vlog`). Ray long videos have no narration: their value is one story across streams plus
    an edit layer (chapter cards, captions, sfx/meme punctuation, freeze jokes); G1's marks-per-minute floor holds it.
@@ -303,7 +320,10 @@ Minimum length for this channel: long videos >= 10:00 (check `ffprobe` duration 
 | `ct qa` again on an existing render | ~1.5 min |
 | step 11 publish, 11-min master (1.3 GB) | ~10 min (upload ~3 min, HD processing + copyright check ~6 min) |
 
-Run long commands in the background if your client allows it, and never start two renders at once.
+Run long commands in the background if your client allows it. `ct` itself runs one heavy job (render, qa, ingest)
+per machine and queues the rest ("waiting for another ct job"), and sizes its workers to the free memory, so a
+scheduled task and a live session no longer stack renders. Never kill a waiting `ct`; it starts when the slot frees.
 
 Token habits: never paste whole `.cine` files into your context to "check" them (use `ct lint`); read FAIL lines,
-not whole reports; one `ct look` image instead of extracting frames; patch rows, do not rewrite files.
+not whole reports; one `ct look` / `ct review` image instead of extracting frames or reading videos; patch rows,
+do not rewrite files; `/compact` or a new conversation after every 1-2 long videos.

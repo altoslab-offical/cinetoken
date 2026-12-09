@@ -213,10 +213,14 @@ VOICE_CHAIN = (
 )
 
 
-def mix_graph(duration: float, bgm: Bgm | None, rig_name: str, has_bgm_input: bool, mutes: list[tuple[float, float]] | None = None) -> str:
+DENOISE_CHAIN = "afftdn=nr=14:nf=-32:tn=1"  # phone / room recordings: broadband hiss, fan, hum (tracks the noise floor)
+
+
+def mix_graph(duration: float, bgm: Bgm | None, rig_name: str, has_bgm_input: bool, mutes: list[tuple[float, float]] | None = None,
+              denoise: bool = False) -> str:
     """Inputs: 0 voice (raw), 1 bgm, 2 key (voice + quotes), 3 fx bus."""
     r = get_rig(rig_name)
-    voice = f"[0:a]{VOICE_CHAIN}[v]"
+    voice = f"[0:a]{DENOISE_CHAIN + ',' if denoise else ''}{VOICE_CHAIN}[v]"
     fx = "[3:a]aformat=sample_rates=48000:channel_layouts=stereo[fx]"
     if not has_bgm_input or bgm is None:
         return f"{voice};{fx};[2:a]anullsink;[v][fx]amix=inputs=2:normalize=0:duration=first[out]"
@@ -416,7 +420,7 @@ def render_audio(tl: Timeline, ingest: Ingest, edit: Edit, cache: Path) -> tuple
     args = ["-i", str(paths["voice"])]
     args += ["-stream_loop", "-1", "-i", bfile] if bfile else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
     args += ["-i", str(paths["key"]), "-i", str(paths["fx"])]
-    graph = mix_graph(duration, edit.bgm, tl.rig, bfile is not None, mutes)
+    graph = mix_graph(duration, edit.bgm, tl.rig, bfile is not None, mutes, denoise=edit.denoise)
     if not bfile:
         graph = graph.replace("[2:a]anullsink;", "[2:a]anullsink;[1:a]anullsink;")
     ffmpeg.run([*args, "-filter_complex", graph, "-map", "[out]", "-t", f"{duration:.6f}", "-c:a", "pcm_f32le", "-ar", str(SR), str(paths["pre"])], timeout=180 + duration * 2)

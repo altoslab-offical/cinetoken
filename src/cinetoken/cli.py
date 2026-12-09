@@ -94,6 +94,84 @@ def cmd_catalog(a) -> int:
     return 0
 
 
+def cmd_review(a) -> int:
+    from .review import parse_time, review
+
+    v = Path(a.video).resolve()
+    if not v.exists():
+        _err(f"no such video: {v}")
+        return 2
+    out = Path(a.out).resolve() if a.out else v.parent / "review"
+    text, _ = review(v, out, parse_time(a.start) or 0.0, parse_time(a.end))
+    print(text)
+    return 0
+
+
+def cmd_panels(a) -> int:
+    from .stills import panels
+
+    src = Path(a.src).resolve()
+    out = Path(a.out).resolve() if a.out else Path(a.project).resolve() / "media" / "img"
+    res = panels(src, out, a.prefix)
+    for p, w, h in res:
+        print(f"{p.name}  {w}x{h}  {'scroll_down' if h > w * 1.25 else 'push_slow'}")
+    print(f"{len(res)} panels -> {out} (run ct ingest to use them as vis ids)")
+    return 0
+
+
+def cmd_cutout(a) -> int:
+    import tempfile
+
+    from .stills import cutout
+
+    out = Path(a.out).resolve() if a.out else Path(a.project).resolve() / "media" / "img"
+    w, h = (int(x) for x in a.size.lower().split("x"))
+    with tempfile.TemporaryDirectory(prefix="ctcut_") as td:
+        for src in a.images:
+            png, cardp, how = cutout(Path(src).resolve(), out, (w, h), Path(td))
+            print(f"{Path(src).name}: cut-out {png.name}, card {cardp.name} ({how})")
+    return 0
+
+
+def cmd_hype(a) -> int:
+    from .hype import clock, hype
+
+    proj = Project(Path(a.project).resolve())
+    ing = proj.load_ingest()
+    m = ing.media_by_id().get(a.media) if ing else None
+    path = Path(m.path) if m else Path(a.media).resolve()
+    if not path.exists():
+        _err(f"no media '{a.media}' (an ingested id, or a file path)")
+        return 2
+    sents = [s for s in ing.sentences if s.src == m.id] if (ing and m) else []
+    for k, h in enumerate(hype(path, sents, a.top, a.len), 1):
+        txt = (h["text"][:140] + "...") if len(h["text"]) > 140 else h["text"]
+        print(f"{k:2d}. {clock(h['start'])}-{clock(h['end'])} peak {clock(h['peak'])} score {h['score']:.2f}  {txt}")
+    return 0
+
+
+def cmd_bench(a) -> int:
+    from .bench import load_profile, measure, report, save_profile
+
+    vids = [Path(v).resolve() for v in a.videos]
+    ms = []
+    for v in vids:
+        m = measure(v, a.seconds)
+        ms.append(m)
+        if not a.save:
+            prof = load_profile(a.vs) if a.vs else None
+            if a.vs and prof is None:
+                _err(f"no bench profile '{a.vs}'")
+                return 2
+            print(f"== {v.name} ({m['duration']:.0f}s)")
+            print(report(m, prof))
+    if a.save:
+        p = save_profile(a.save, ms, [v.name for v in vids])
+        print(f"profile: {p} ({len(ms)} references)")
+        print(report({k: sum(m[k] for m in ms if k in m) / max(1, sum(k in m for m in ms)) for k in ms[0]}))
+    return 0
+
+
 def cmd_look(a) -> int:
     from .look import look
 
@@ -232,14 +310,15 @@ def cmd_stage(a) -> int:
 
 
 def cmd_critique(a) -> int:
-    from .critique import critique
+    from .critique import critique, style_score, verdict
 
     f = Path(a.file).resolve()
     checks, report = critique(Project(f.parent), f, Path(a.video).resolve() if a.video else None)
     for c in checks:
         print(c.render())
+    print(f"verdict: {verdict(checks)}  style {style_score(checks)}")
     print(f"report: {report}")
-    return 0 if all(c.ok for c in checks) else 1
+    return 0 if verdict(checks) == "PASS" else 1
 
 
 def _ranges(spec: str | None) -> list[tuple[float, float]]:
@@ -290,6 +369,7 @@ def cmd_draft(a) -> int:
 
 
 def cmd_qa(a) -> int:
+    from .critique import verdict
     from .qa import compact, run_qa
 
     f = Path(a.file).resolve()
@@ -297,7 +377,7 @@ def cmd_qa(a) -> int:
                             Path(a.package).resolve() if a.package else None, render=a.render, log=_err)
     print(compact(checks))
     print(f"report: {report}")
-    return 0 if all(c.ok for c in checks) else 1
+    return 0 if verdict(checks) == "PASS" else 1
 
 
 def cmd_gold(a) -> int:
@@ -591,6 +671,41 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-n", type=int, default=24)
     p.add_argument("--max-lines", type=int, default=40)
     p.set_defaults(fn=cmd_look)
+
+    p = sub.add_parser("panels", help="cut a webtoon / manhwa strip (or a folder of them) into panel images at the gutters")
+    p.add_argument("src")
+    p.add_argument("--project", default=".")
+    p.add_argument("--out")
+    p.add_argument("--prefix", default="panel")
+    p.set_defaults(fn=cmd_panels)
+
+    p = sub.add_parser("cutout", help="product cut-out + clean gradient card (official store images)")
+    p.add_argument("images", nargs="+")
+    p.add_argument("--project", default=".")
+    p.add_argument("--out")
+    p.add_argument("--size", default="1080x1920", help="card size WxH")
+    p.set_defaults(fn=cmd_cutout)
+
+    p = sub.add_parser("hype", help="the top moments of a long recording (loudness, sound events, reactions in the transcript)")
+    p.add_argument("media", help="ingested media id or a file path")
+    p.add_argument("--project", default=".")
+    p.add_argument("--top", type=int, default=12)
+    p.add_argument("--len", type=float, default=20.0, help="window seconds")
+    p.set_defaults(fn=cmd_hype)
+
+    p = sub.add_parser("bench", help="measure a finished video's edit grammar (pace, text, faces, sound); --save a reference profile; --vs compare")
+    p.add_argument("videos", nargs="+")
+    p.add_argument("--save", help="save the videos as reference profile NAME")
+    p.add_argument("--vs", help="compare with reference profile NAME")
+    p.add_argument("--seconds", type=float, help="only the first N seconds")
+    p.set_defaults(fn=cmd_bench)
+
+    p = sub.add_parser("review", help="look at any finished video as text + one <1 MB contact sheet (agents never read .mp4 files)")
+    p.add_argument("video")
+    p.add_argument("--start", help="seconds or m:ss")
+    p.add_argument("--end", help="seconds or m:ss")
+    p.add_argument("--out", help="folder for the sheet (default: <video folder>/review)")
+    p.set_defaults(fn=cmd_review)
 
     p = sub.add_parser("find", help="search a film's dialogue")
     p.add_argument("media")

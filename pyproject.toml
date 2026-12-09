@@ -1,6 +1,6 @@
 [project]
 name = "cinetoken"
-version = "1.3.0"
+version = "1.5.0"
 description = "AI-native, token-frugal video editing compiler: CineDSL (TOON) -> FFmpeg segment graph."
 requires-python = ">=3.12,<3.14"
 dependencies = [

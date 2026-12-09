@@ -26,6 +26,15 @@ class BuildResult:
 
 
 def build(project: Project, text: str, mode: str, *, encoder: str | None = None, out_name: str | None = None, log: Callable[[str], None] = print) -> BuildResult:
+    """One render at a time per machine (jobs.heavy), at lowered CPU priority, so the owner's Mac stays usable."""
+    from .jobs import heavy, nice
+
+    nice()
+    with heavy(f"render {project.root.name}", log=log):
+        return _build(project, text, mode, encoder=encoder, out_name=out_name, log=log)
+
+
+def _build(project: Project, text: str, mode: str, *, encoder: str | None = None, out_name: str | None = None, log: Callable[[str], None] = print) -> BuildResult:
     t0 = time.time()
     ingest = project.load_ingest()
     edit, tl, issues = lint_text(text, ingest)
@@ -35,6 +44,10 @@ def build(project: Project, text: str, mode: str, *, encoder: str | None = None,
         from .reframe import reframe_vertical
 
         reframe_vertical(tl, ingest, project.cache, log=log)
+    from .focus import FACE_ALL, aim_faces
+
+    if any(any(c.split(":")[0] in FACE_ALL for c in sh.cam.split("+")) for sh in edit.shots):
+        aim_faces(tl, ingest, project.cache, log=log)
     s = settings_for(tl, mode, encoder)
     log(f"render {mode} {s.width}x{s.height}@{s.fps} encoder={s.encoder} shots={len(tl.vsegs)} dur={tl.duration:.1f}s")
     paths, vstats = render_video(tl, ingest, s, project.cache, log=log)
@@ -45,7 +58,12 @@ def build(project: Project, text: str, mode: str, *, encoder: str | None = None,
     out = project.renders / (out_name or f"{mode}.mp4")
     subs_overlay = None
     if edit.burn_subs != "none":
-        subs_overlay = captions.render_overlay(edit, tl, ingest, edit.burn_subs, s.width, s.height, project.cache / f"subs_{out.stem}_{edit.burn_subs}")
+        slots = None
+        if edit.burn_subs == "pop":
+            from .subsafe import pop_slots
+
+            slots = pop_slots(edit, tl, ingest, paths, s.width, s.height, project.cache / "subpos", project.renders / f"{out.stem}.subpos.json")
+        subs_overlay = captions.render_overlay(edit, tl, ingest, edit.burn_subs, s.width, s.height, project.cache / f"subs_{out.stem}_{edit.burn_subs}", slots)
     concat(paths, audio, out, subs_overlay=subs_overlay, s=s)
     sheets: list[Path] = []
     if mode == "preview":

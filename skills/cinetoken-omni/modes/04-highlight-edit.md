@@ -1,7 +1,9 @@
 # Mode 04: highlight-edit (esports, sports, music-sync montages)
 
-Status: **planned; the codes below are not in the parser yet (lint E001) (M4)**. Today: hard cuts, `smash`, `punch_*`, `shake_hit`, `glitch_rgb`, `dip_white`, SFX on
-`@cut`. No speed changes yet. Rights: the user's own gameplay or licensed footage; music must be cleared (CC0 or licensed).
+Status: **ready (v1.5)**: `bgm: <id>|snap=beat` moves hard cuts onto the music's beat (within 0.15 s, never a
+shot under 0.45 s; J/L cuts and transitions stay put); speed ramps `ramp_spike` `ramp_slowmo` `ramp_rush`; freezes
+`freeze_2s` `freeze_end`; `zoom_to:x:y:z` for the HUD/kill feed; `impact_burst`, `speed_lines`, `shake_flash`, `blink_white`.
+The planned vocabulary below is the next step (optical-flow slow motion, beat anchors in `at`). Rights: the user's own gameplay or licensed footage; music must be cleared (CC0 or licensed).
 
 ## Planned vocabulary
 - meta `beat_snap: on`: detect beats in the BGM; anchor `@beat_drop`, `@beat:n` in `at`.

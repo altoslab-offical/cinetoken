@@ -377,6 +377,114 @@ def shadow_dissolve(A, B, p, rng):
     return np.clip(mixed + crest * tint * (1.0 - mixed * 0.45), 0.0, 1.0)
 
 
+# ---- short-form / streamer set (2026-12-09). Own implementations of common edit-app transition ideas.
+
+def slide_up(A, B, p, rng, taps=12):
+    """Feed-style vertical swipe: B pushes A up with motion blur (Shorts/TikTok scroll feel)."""
+    H, W, _ = A.shape
+    strip = np.concatenate([A, B], axis=0)
+    acc = np.zeros_like(A)
+    dp = 0.07
+    for k in range(taps):
+        q = min(max(p + (k / (taps - 1) - 0.5) * dp * 2, 0.0), 1.0)
+        o = int(round(ease_inout_quint(q) * H))
+        acc += strip[o : o + H]
+    return np.clip(acc / taps, 0, 1)
+
+
+def zoom_spin(A, B, p, rng, taps=10):
+    """Spin + zoom through the cut with rotational blur (hype, transformation beats)."""
+    import cv2
+
+    H, W, _ = A.shape
+    e = ease_inout_quint(p)
+    src, k = (A, e * 2) if e < 0.5 else (B, (1 - e) * 2)
+    sign = 1 if e < 0.5 else -1
+    acc = np.zeros_like(A)
+    for i in range(taps):
+        kk = max(0.0, k - 0.10 * i / taps)
+        ang = sign * 180.0 * kk ** 2
+        sc = 1.0 + 0.55 * kk
+        M = cv2.getRotationMatrix2D((W / 2, H / 2), ang, sc)
+        acc += cv2.warpAffine(src, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    return np.clip(acc / taps, 0, 1)
+
+
+def pixelize(A, B, p, rng):
+    """Blocks grow to a coarse mosaic, swap, resolve (game / glitch / reveal)."""
+    import cv2
+
+    H, W, _ = A.shape
+    k = 1 - abs(2 * p - 1)
+    src = A if p < 0.5 else B
+    cells = max(1, int(round(2 + 70 * (1 - k) ** 3)))  # 72 -> 2 cells across at the midpoint
+    if cells >= 72:
+        return src
+    small = cv2.resize(src, (cells, max(1, round(cells * H / W))), interpolation=cv2.INTER_AREA)
+    return cv2.resize(small, (W, H), interpolation=cv2.INTER_NEAREST)
+
+
+def ripple(A, B, p, rng):
+    """Radial water ripple carrying a dissolve (dream, memory, 'wait what')."""
+    import cv2
+
+    H, W, _ = A.shape
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    cx, cy = W / 2, H / 2
+    dx, dy = xx - cx, yy - cy
+    r = np.sqrt(dx * dx + dy * dy) + 1e-3
+    amp = 0.022 * max(W, H) * np.sin(np.pi * p)
+    off = amp * np.sin(r / (0.035 * max(W, H)) - p * 18)
+    mx, my = (xx + dx / r * off).astype(np.float32), (yy + dy / r * off).astype(np.float32)
+    e = ease_inout(p)
+    a = cv2.remap(A, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    b = cv2.remap(B, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    return a * (1 - e) + b * e
+
+
+def circle_open(A, B, p, rng):
+    """Iris opens from the centre onto B with a soft edge (cartoon / reveal / 'meanwhile')."""
+    H, W, _ = A.shape
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    r = np.sqrt((xx - W / 2) ** 2 + (yy - H / 2) ** 2) / np.hypot(W / 2, H / 2)
+    edge = 0.04
+    m = 1 - _smooth(ease_inout_quint(p) * (1 + edge) - edge, ease_inout_quint(p) * (1 + edge), r)
+    return A * (1 - m[..., None]) + B * m[..., None]
+
+
+def shake_flash(A, B, p, rng):
+    """Impact cut: hard shake on both sides of a white pop (reaction hits, 'BRO')."""
+    import cv2
+
+    H, W, _ = A.shape
+    src = A if p < 0.5 else B
+    amp = 0.035 * W * np.exp(-6 * abs(p - 0.5))
+    dx, dy = amp * np.sin(p * 61.0), amp * 0.7 * np.cos(p * 47.0)
+    M = np.float32([[1.06, 0, -0.03 * W + dx], [0, 1.06, -0.03 * H + dy]])
+    out = cv2.warpAffine(src, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return np.clip(out + 0.85 * np.exp(-((p - 0.5) / 0.06) ** 2), 0, 1)
+
+
+def blink_white(A, B, p, rng):
+    """Two-frame camera-flash blink (photo moment, beat drop); keeps the cut hard."""
+    src = A if p < 0.5 else B
+    return np.clip(src + np.exp(-((p - 0.5) / 0.18) ** 2), 0, 1)
+
+
+def film_roll(A, B, p, rng, taps=10):
+    """Projector frame slip: A rolls out the top past a frame line, B rolls in (retro, time jump)."""
+    H, W, _ = A.shape
+    bar = np.zeros((max(2, H // 30), W, 3), np.float32)
+    strip = np.concatenate([A, bar, B], axis=0)
+    acc = np.zeros_like(A)
+    span = strip.shape[0] - H
+    for k in range(taps):
+        q = min(max(p + (k / (taps - 1) - 0.5) * 0.12, 0.0), 1.0)
+        o = int(round(ease_inout(q) * span))
+        acc += strip[o : o + H]
+    flicker = 1.0 - 0.10 * np.sin(np.pi * p) * (0.5 + 0.5 * np.sin(p * 90))
+    return np.clip(acc / taps * flicker, 0, 1)
+
 TRANSITIONS = {
     "dissolve": dissolve,
     "dip_black": lambda A, B, p, r: dip(A, B, p, r, 0.0),
@@ -399,6 +507,14 @@ TRANSITIONS = {
     "shadow_dissolve": shadow_dissolve,
     # 2D stand-in, used only if a 3D transition reaches the numpy path (Stage3D renders it normally)
     "whip_fly_3d": lambda A, B, p, r: whip(A, B, p, r, -1),
+    "slide_up": slide_up,
+    "zoom_spin": zoom_spin,
+    "pixelize": pixelize,
+    "ripple": ripple,
+    "circle_open": circle_open,
+    "shake_flash": shake_flash,
+    "blink_white": blink_white,
+    "film_roll": film_roll,
 }
 
 

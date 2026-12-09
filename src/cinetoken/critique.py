@@ -38,7 +38,7 @@ from .model import Edit, Ingest
 from .thumb import mono_font
 from .timeline import Timeline
 
-HITS = {"hit_sub", "braam", "riser_vacuum", "sub_drop", "vine_boom", "record_scratch", "boing_pop", "ding_bell", "bruh_drop"}
+HITS = {"hit_sub", "braam", "riser_vacuum", "sub_drop", "vine_boom", "record_scratch", "boing_pop", "ding_bell", "bruh_drop", "airhorn", "dun_dun", "error_buzz"}
 VO_MAX = 0.80
 WINDOW = 30.0
 SLAM_MS = 80.0
@@ -48,6 +48,13 @@ LIFT_MIN = 1.5        # ...and this many times the same frame under a flat 2D mo
 LAYER_MIN = 0.6
 
 
+# Owner decision 2026-12-09 (docs/UPGRADE_v1.4.md): defects block, style advises. These checks measure taste
+# (pace, narration share, line-beat spacing, hooks, cadence, the gold bands): a miss prints ADVISE with the
+# numbers and never fails the verdict. Every other check is a defect (tech, flash frames, subtitles on faces,
+# reused footage, mechanical rotation, two voices at once, score bleed, clip caps, safe zone, package).
+STYLE_CODES = frozenset({"B1", "G1", "N1", "C1", "C2", "C3", "R1", "R2", "R3", "S1", "S2"})
+
+
 @dataclass
 class Check:
     code: str
@@ -55,9 +62,31 @@ class Check:
     ok: bool
     lines: list[str] = field(default_factory=list)
 
+    @property
+    def style(self) -> bool:
+        return self.code in STYLE_CODES
+
+    @property
+    def status(self) -> str:
+        return "PASS" if self.ok else ("ADVISE" if self.style else "FAIL")
+
     def render(self) -> str:
-        head = f"{'PASS' if self.ok else 'FAIL'} {self.code} {self.name}"
+        head = f"{self.status} {self.code} {self.name}"
         return "\n".join([head] + [f"  {x}" for x in self.lines])
+
+
+def verdict(checks: list[Check]) -> str:
+    """PASS when every defect check passes; style checks never fail a video."""
+    return "PASS" if all(c.ok for c in checks if not c.style) else "FAIL"
+
+
+def style_score(checks: list[Check]) -> str:
+    st = [c for c in checks if c.style]
+    return f"{sum(c.ok for c in st)}/{len(st)}" if st else "n/a"
+
+
+def check_json(c: Check) -> dict:
+    return {"code": c.code, "ok": bool(c.ok), "style": c.style, "lines": c.lines}
 
 
 # ---------------------------------------------------------------- C1
@@ -173,7 +202,7 @@ def layering(rgb: np.ndarray) -> float:
 
 
 def c2_3d(edit: Edit, tl: Timeline, video: Path, out_dir: Path) -> Check:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     fps = tl.fps
     info = ffmpeg.media_info(video)
@@ -466,5 +495,5 @@ def critique(project, edit_file: Path, video: Path | None = None) -> tuple[list[
         checks += retention(edit, tl, video)
     report = out_dir / "critique.txt"
     report.write_text("\n".join(c.render() for c in checks) + "\n")
-    (out_dir / "critique.json").write_text(json.dumps([{"code": c.code, "ok": bool(c.ok), "lines": c.lines} for c in checks], indent=1))
+    (out_dir / "critique.json").write_text(json.dumps([check_json(c) for c in checks], indent=1))
     return checks, report

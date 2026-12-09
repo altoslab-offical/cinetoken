@@ -21,7 +21,7 @@ from . import catalog
 from .issues import Issue
 from .model import Anchor, Bgm, Cut, Edit, Mg, Sfx, Shot, VisRef
 
-META_KEYS = {"v", "title", "rig", "aspect", "fps", "pace", "burn_subs", "gold", "bgm", "drop", "guard", "look", "stage_3d", "mode", "vo", "score"}
+META_KEYS = {"v", "title", "rig", "aspect", "fps", "pace", "burn_subs", "bench", "denoise", "gold", "bgm", "drop", "guard", "look", "stage_3d", "mode", "vo", "score"}
 META_ALIASES = {"fair_use_guard": "guard", "version": "v", "stage": "stage_3d", "stage3d": "stage_3d"}
 REQUIRED_FIELDS = ("at", "vis", "cam", "cut")
 OPTIONAL_FIELDS = ("mg", "sfx")
@@ -194,16 +194,26 @@ def parse(text: str) -> tuple[Edit | None, list[Issue]]:
                 edit.pace = val  # type: ignore[assignment]
             else:
                 issues.append(Issue("E001", "unknown pace", field="pace", value=val, hints=["tight", "natural"]))
+        elif k == "denoise":
+            if val in ("on", "off", "true", "false", "yes", "no"):
+                edit.denoise = val in ("on", "true", "yes")
+            else:
+                issues.append(Issue("E001", "denoise is on or off", field="denoise", value=val, hints=["on", "off"]))
+        elif k == "bench":
+            if re.fullmatch(r"[A-Za-z0-9_\-]+", val or ""):
+                edit.bench = val
+            else:
+                issues.append(Issue("E001", "bench must be a profile name (letters, digits, _ -)", field="bench", value=val))
         elif k == "gold":
             if re.fullmatch(r"[A-Za-z0-9_\-]+", val or ""):
                 edit.gold = val
             else:
                 issues.append(Issue("E001", "gold must be a profile name (letters, digits, _ -)", field="gold", value=val))
         elif k == "burn_subs":
-            if val in ("none", "cinema", "trailer"):
+            if val in ("none", "cinema", "trailer", "pop"):
                 edit.burn_subs = val  # type: ignore[assignment]
             else:
-                issues.append(Issue("E001", "unknown burn_subs", field="burn_subs", value=val, hints=["none", "cinema", "trailer"]))
+                issues.append(Issue("E001", "unknown burn_subs", field="burn_subs", value=val, hints=["none", "cinema", "trailer", "pop"]))
         elif k == "guard":
             if val in ("strict", "rights", "off"):
                 edit.guard = val  # type: ignore[assignment]
@@ -353,13 +363,34 @@ def parse_vis(s: str) -> tuple[VisRef | None, list[Issue]]:
     return v, issues
 
 
+PARAM_CAMS = {"zoom_to"}  # zoom_to:x:y[:zoom], x/y 0-1 of the frame
+
+
+def _param_cam(p: str) -> tuple[str, Issue | None]:
+    name, *args = p.split(":")
+    try:
+        v = [float(x) for x in args]
+    except ValueError:
+        v = []
+    if len(v) not in (2, 3) or not all(0 <= x <= 1 for x in v[:2]) or (len(v) == 3 and not 1.05 <= v[2] <= 4):
+        return name, Issue("E001", f"{name} takes x:y (0-1) and an optional zoom 1.05-4", field="cam", value=p, hints=[f"{name}:0.5:0.4:1.8"])
+    return p, None
+
+
 def parse_cam(s: str) -> tuple[str | None, list[Issue]]:
-    parts = [catalog.canon("cam", p.strip()) for p in s.split("+") if p.strip()]
     issues: list[Issue] = []
+    parts = []
+    for p in (x.strip() for x in s.split("+") if x.strip()):
+        if p.split(":")[0] in PARAM_CAMS:
+            p, err = _param_cam(p)
+            if err:
+                issues.append(err)
+                continue
+        parts.append(catalog.canon("cam", p))
     moves = [p for p in parts if p not in catalog.CAM_MODS]
     mods = [p for p in parts if p in catalog.CAM_MODS]
     for p in parts:
-        if p not in catalog.CAM:
+        if p.split(":")[0] not in catalog.CAM:
             issues.append(Issue("E001", "unknown cam", field="cam", value=p, hints=catalog.suggest(p, list(catalog.CAM))))
     if len(moves) > 1:
         issues.append(Issue("E001", "one move per shot (modifiers matte/shake_hit/dutch_3deg chain with +)", field="cam", value=s, hints=[f"{moves[0]}+{mods[0]}" if mods else moves[0]]))
@@ -370,6 +401,7 @@ def parse_cam(s: str) -> tuple[str | None, list[Issue]]:
     move = moves[0] if moves else "static"
     prefix = [m for m in ("cinema_box", "matte") if m in mods]
     chain = prefix + [move] + [m for m in ("dutch_3deg", "shake_hit") if m in mods]
+    chain += [m for m in mods if m not in chain]  # look mods + facecam, in the writer's order
     return "+".join(chain), []
 
 
@@ -544,6 +576,10 @@ def emit(edit: Edit) -> str:
     lines += [f"rig: {edit.rig}", f'aspect: "{edit.aspect}"', f"fps: {edit.fps}", f"pace: {edit.pace}", f"guard: {edit.guard}"]
     if edit.burn_subs != "none":
         lines.append(f"burn_subs: {edit.burn_subs}")
+    if edit.denoise:
+        lines.append("denoise: on")
+    if edit.bench:
+        lines.append(f"bench: {edit.bench}")
     if edit.gold:
         lines.append(f"gold: {edit.gold}")
     if edit.mode != "cinema-essay":

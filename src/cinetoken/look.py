@@ -36,7 +36,7 @@ def scenes_in(m: Media, lo: float, hi: float) -> list[tuple[int, float, float]]:
 
 
 def look(ing: Ingest, media_id: str, spec: str | None, out_dir: Path, n: int = 24, cols: int = 6) -> tuple[Path, list[str]]:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     from .parallax import grab_rgb
 

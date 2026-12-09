@@ -252,9 +252,24 @@ def ass(edit: Edit, tl: Timeline, ingest: Ingest, style: str, width: int, height
     return header + "\n".join(lines) + ("\n" if lines else "")
 
 
-def _load_font(style: str, size: int):
+def _load_font(style: str, size: int, text: str = ""):
     from PIL import ImageFont
 
+    if any("\u3000" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af" for ch in text):  # CJK / Hangul
+        hangul = any("\uac00" <= ch <= "\ud7af" for ch in text)
+        for path in (("/System/Library/Fonts/AppleSDGothicNeo.ttc", "C:/Windows/Fonts/malgunbd.ttf") if hangul else ()) + (
+                "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc", "C:/Windows/Fonts/msjhbd.ttc"):
+            try:
+                return ImageFont.truetype(path, size, index=0)
+            except Exception:
+                continue
+    if style == "pop":
+        for path in ("/System/Library/Fonts/Supplemental/Impact.ttf", "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+                     "C:/Windows/Fonts/impact.ttf", "C:/Windows/Fonts/ariblk.ttf"):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
     candidates = (
         ["/System/Library/Fonts/Avenir Next Condensed.ttc", "/System/Library/Fonts/HelveticaNeue.ttc"]
         if style == "trailer"
@@ -309,7 +324,15 @@ def _render_cue_png(png_path, txt: str, style: str, fs: int, wrap_w: int, width:
 def overlay_layout(edit: Edit, tl: Timeline, ingest: Ingest, style: str, width: int, height: int) -> tuple[dict, list[tuple[float, float, str]]]:
     """Band geometry + text style for a burn style, and the cues that will actually show (shared by render and QA)."""
     k = min(width, height) / 1080.0
-    if style == "trailer":
+    if style == "pop":  # word-by-word short-form captions: 1-3 words, active word highlighted, pop-in
+        fs, wrap_w, max_chars, max_dur = max(28, round(92 * k)), 14, 16, 1.3
+        band_h = max(60, round(fs * 2.7) // 2 * 2)
+        centre = 0.62 if height > width else 0.74
+        band_y = max(0, round(height * centre - band_h / 2) // 2 * 2)
+        ml = max(36, round(70 * width / 1080))
+        mr = max(36, round((190 if height > width else 70) * width / 1080))
+        fill, stroke_c, stroke_w = (255, 255, 255, 255), (0, 0, 0, 255), max(5, round(fs * 0.11))
+    elif style == "trailer":
         fs, wrap_w, max_chars, max_dur = max(24, round(64 * k)), 18, 34, 2.0
         band_h = max(48, round(fs * 3.4) // 2 * 2)
         band_y = max(0, height - band_h - round(height * 0.245) // 2 * 2)
@@ -329,13 +352,155 @@ def overlay_layout(edit: Edit, tl: Timeline, ingest: Ingest, style: str, width: 
         mid = 0.5 * (a + b)
         if not any(w0 <= mid <= w1 for w0, w1 in wins):
             cleaned = _clean_caption(txt)
-            active.append((a, b, cleaned.upper() if style == "trailer" else cleaned))
+            active.append((a, b, cleaned.upper() if style in ("trailer", "pop") else cleaned))
 
+    if style == "pop":
+        active = _pop_chunks(active, max_chars)
     return {"fs": fs, "wrap_w": wrap_w, "band_h": band_h, "band_y": band_y, "ml": ml, "mr": mr,
             "fill": fill, "stroke_c": stroke_c, "stroke_w": stroke_w}, active
 
 
-def render_overlay(edit: Edit, tl: Timeline, ingest: Ingest, style: str, width: int, height: int, out_dir) -> tuple[object, int] | None:
+def _pop_chunks(cues_in: list[tuple[float, float, str]], max_chars: int) -> list[tuple[float, float, str]]:
+    """Pop captions show 1-3 words at a time: a long cue (a streamer's line, a quote) is split into short chunks
+    timed by their share of the characters, so the text stays big instead of shrinking to fit."""
+    out = []
+    for a, b, txt in cues_in:
+        words = txt.split()
+        chunks, cur = [], []
+        for w in words:
+            if cur and (len(" ".join(cur + [w])) > max_chars or len(cur) >= 3):
+                chunks.append(cur)
+                cur = []
+            cur.append(w)
+        if cur:
+            chunks.append(cur)
+        if len(chunks) <= 1:
+            out.append((a, b, txt))
+            continue
+        weight = [len(" ".join(c)) + 1 for c in chunks]
+        t = a
+        for c, wgt in zip(chunks, weight):
+            d = (b - a) * wgt / sum(weight)
+            out.append((t, t + d, " ".join(c)))
+            t += d
+    return out
+
+
+POP_SLOTS = (0.62, 0.68, 0.25, 0.33)  # band centres (share of height) a pop cue may use, in order of preference
+
+
+# vertical share of a 9:16 frame each graphic occupies (from mg.py): a pop caption never shares it
+MG_ZONES: dict[str, tuple[tuple[float, float], ...]] = {
+    "chat_toast": ((0.52, 0.78),), "star_rating": ((0.64, 0.82),), "buy_cta": ((0.68, 0.88),), "sub_button": ((0.55, 0.80),),
+    "word_pop": ((0.38, 0.52),), "impact_burst": ((0.26, 0.58),), "meme_caption": ((0.12, 0.24), (0.62, 0.76)),
+    "pros_cons": ((0.20, 0.52),), "price_tag": ((0.18, 0.36),), "compare_vs": ((0.14, 0.30),), "comedy_pop": ((0.30, 0.55),),
+}
+
+
+def choose_slots(active, L: dict, width: int, height: int, faces: list[list[list[float]]],
+                 blocked: list[tuple[tuple[float, float], ...]] | None = None) -> list[float]:
+    """Per cue, the first slot whose band covers no face (boxes x,y,w,h,conf in 0-1) and no graphic zone."""
+    from .subsafe import _face_hits
+
+    bh = L["band_h"] / height
+    text_x = (L["ml"] / width, 1 - L["mr"] / width)
+    out = []
+    for k, f in enumerate(faces):
+        zones = blocked[k] if blocked else ()
+        free = [c for c in POP_SLOTS if not any(min(c + bh / 2, z1) - max(c - bh / 2, z0) > 0.01 for z0, z1 in zones)]
+        pick = (free or list(POP_SLOTS))[0]
+        for c in free:
+            if not _face_hits(f, (c - bh / 2, c + bh / 2), text_x):
+                pick = c
+                break
+        out.append(pick)
+    return out
+
+
+def slot_y(c: float, L: dict, height: int) -> int:
+    return max(0, round(height * c - L["band_h"] / 2) // 2 * 2)
+
+
+POP_ACCENT = (255, 230, 0, 255)  # active word
+POP_SCALES = (1.16, 1.06)  # first frames of a chunk: pop-in, then 1.0
+
+
+def _render_pop_png(png_path, words: list[str], active: int, fs: int, width: int, band_h: int, max_px: int, tx: int, stroke_w: int, scale: float = 1.0) -> None:
+    """One caption chunk, word `active` in the accent colour, heavy stroke + drop shadow, centred at tx."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    size = max(14, round(fs * scale))
+    text = " ".join(words)
+    font = _load_font("pop", size, text)
+    d = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+    sw = max(3, round(stroke_w * scale))
+    while size > 14 and d.textbbox((0, 0), text, font=font, stroke_width=sw)[2] > max_px:
+        size -= 2
+        font = _load_font("pop", size, text)
+    space = d.textlength(" ", font=font)
+    widths = [d.textlength(w, font=font) for w in words]
+    total = sum(widths) + space * (len(words) - 1)
+    x, y = tx - total / 2, band_h / 2
+    im = Image.new("RGBA", (width, band_h), (0, 0, 0, 0))
+    shad = Image.new("RGBA", (width, band_h), (0, 0, 0, 0))
+    ds, di = ImageDraw.Draw(shad), ImageDraw.Draw(im)
+    for k, (w, wd) in enumerate(zip(words, widths)):
+        ds.text((x, y + size * 0.07), w, font=font, fill=(0, 0, 0, 200), anchor="lm", stroke_width=sw + 2, stroke_fill=(0, 0, 0, 200))
+        di.text((x, y), w, font=font, fill=POP_ACCENT if k == active else (255, 255, 255, 255), anchor="lm", stroke_width=sw, stroke_fill=(0, 0, 0, 255))
+        x += wd + space
+    Image.alpha_composite(shad.filter(ImageFilter.GaussianBlur(radius=max(2, size * 0.06))), im).save(png_path)
+
+
+def _pop_entries(active_cues, d, L, width: int, fps: int, slots: list[float] | None = None, height: int = 0) -> list[tuple[object, float]]:
+    """Concat entries for pop captions: per chunk, a pop-in (2 frames) then one image per spoken word.
+    With `slots`, every image is the full frame with the band at that cue's slot (captions dodge faces)."""
+    from PIL import Image
+
+    band_h, ml, mr, fs = L["band_h"], L["ml"], L["mr"], L["fs"]
+    max_px, tx = max(100, width - ml - mr), (ml + (width - mr)) // 2
+    blank = d / "blank.png"
+    Image.new("RGBA", (width, height if slots else band_h), (0, 0, 0, 0)).save(blank)
+    entries, cur, n = [], 0.0, 0
+
+    def _place(png, ci: int) -> None:
+        if not slots:
+            return
+        band = Image.open(png)
+        full = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        full.paste(band, (0, slot_y(slots[ci], L, height)))
+        full.save(png)
+
+    for ci, (a, b, txt) in enumerate(active_cues):
+        words = txt.split()
+        if not words:
+            continue
+        a = max(cur, a)
+        if a - cur > 0.02:
+            entries.append((blank, a - cur))
+        dur = max(0.25, b - a)
+        weights = [len(w) + 1 for w in words]
+        t_words = [dur * wgt / sum(weights) for wgt in weights]
+        frame = 1.0 / fps
+        for k, t in enumerate(t_words):
+            if k == 0:
+                for sc in POP_SCALES:
+                    n += 1
+                    png = d / f"cue_{n:05d}.png"
+                    _render_pop_png(png, words, 0, fs, width, band_h, max_px, tx, L["stroke_w"], sc)
+                    _place(png, ci)
+                    entries.append((png, frame))
+                t -= frame * len(POP_SCALES)
+            n += 1
+            png = d / f"cue_{n:05d}.png"
+            _render_pop_png(png, words, k, fs, width, band_h, max_px, tx, L["stroke_w"])
+            _place(png, ci)
+            entries.append((png, max(frame, t)))
+        cur = a + dur
+    return entries
+
+
+def render_overlay(edit: Edit, tl: Timeline, ingest: Ingest, style: str, width: int, height: int, out_dir,
+                   slots: list[float] | None = None) -> tuple[object, int] | None:
     """Render time-indexed transparent caption strip PNGs + FFmpeg concat list (libass-free)."""
     from pathlib import Path
     from PIL import Image
@@ -352,6 +517,15 @@ def render_overlay(edit: Edit, tl: Timeline, ingest: Ingest, style: str, width: 
 
     blank = d / "blank.png"
     Image.new("RGBA", (width, band_h), (0, 0, 0, 0)).save(blank)
+    if style == "pop":
+        full = slots is not None and len(slots) == len(active)
+        entries = _pop_entries(active, d, L, width, tl.fps, slots if full else None, height)
+        cur = sum(dur for _, dur in entries)
+        if tl.duration - cur > 0.02:
+            entries.append((d / "blank.png", tl.duration - cur))
+        cat = d / "subs.concat.txt"
+        cat.write_text("".join([f"file '{p}'\nduration {dur:.4f}\n" for p, dur in entries] + [f"file '{entries[-1][0]}'\n"]))
+        return cat, 0 if full else band_y
     max_px, tx, entries, cur = max(100, width - ml - mr), (ml + (width - mr)) // 2, [], 0.0
     for idx, (a, b, txt) in enumerate(active, 1):
         a = max(cur, a)

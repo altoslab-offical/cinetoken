@@ -20,7 +20,6 @@ import functools
 
 import hashlib
 import json
-import os
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +35,7 @@ from .project import assets_dir
 from .rigs import Rig, get_rig
 from .timeline import Layer, Piece, Timeline, VSeg
 
-VERSION = "seg-v4"
+VERSION = "seg-v6"  # v1.5: scroll, facecam, look mods in the DSL, face moves aim the eyes at 40 %
 MATTE_FRAC = 0.86
 
 
@@ -172,7 +171,12 @@ def _stream(g: _Graph, pieces: list[Piece], frames: int, cw: int, ch: int, s: Se
     labels = []
     for k, (p, n) in enumerate(zip(pieces, piece_frames(pieces, frames, fps))):
         pre = ""
-        if p.kind == "video":
+        if p.kind == "video" and p.ramp:
+            from .timefx import setpts_expr
+
+            i = g.input(["-ss", f"{p.src_in:.6f}", "-t", f"{p.src_dur + 0.5:.6f}", "-i", p.path])
+            pre = f"setpts=PTS-STARTPTS,setpts='({setpts_expr(p.ramp, p.ramp_d, p.ramp_t0)})/TB',"
+        elif p.kind == "video":
             i = g.input(["-ss", f"{p.src_in:.6f}", "-t", f"{p.dur + 0.5:.6f}", "-i", p.path])
         elif p.kind == "image":
             i = g.input(["-loop", "1", "-framerate", str(fps), "-t", f"{p.span + 0.5:.6f}", "-i", p.path])
@@ -200,10 +204,75 @@ def _stream(g: _Graph, pieces: list[Piece], frames: int, cw: int, ch: int, s: Se
     return f"[{lab}]"
 
 
+FACECAM_TOP = 0.38  # share of the 9:16 frame for the streamer's face
+FACECAM_W = 0.30    # face window width as a share of the 16:9 source
+
+
+def _facecam_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab: str) -> str:
+    """Streamer Shorts stack: face window on top, gameplay centre below, a thin bar between."""
+    W, H = s.width, s.height
+    sw, sh = _even(W * 16 / 9), W  # work on a 16:9 copy of the source
+    raw = _stream(g, layer.pieces, frames, sw, sh, s, f"{lab}s")
+    top = _even(H * FACECAM_TOP)
+    bot = H - top
+    fx, fy = layer.face or (0.84, 0.78)  # no face found: lower-right, the usual facecam corner
+    fw = _even(sw * FACECAM_W)
+    fh = _even(fw * top / W)
+    x = int(min(max(fx * sw - fw / 2, 0), sw - fw)) // 2 * 2
+    y = int(min(max(fy * sh - fh / 2, 0), sh - fh)) // 2 * 2
+    gw = _even(min(sw, sh * W / bot))
+    cam = camera.filter_chain(layer.cam, layer.shot_dur, W, bot, layer.t0) or "null"
+    g.chains.append(
+        f"{raw}split=2[{lab}fa][{lab}ga];"
+        f"[{lab}fa]crop={fw}:{fh}:{x}:{y},scale={W}:{top}:flags=lanczos[{lab}ft];"
+        f"[{lab}ga]crop={gw}:{sh}:{(sw - gw) // 2 // 2 * 2}:0,scale={W}:{bot}:flags=lanczos,{cam}[{lab}gb];"
+        f"[{lab}ft][{lab}gb]vstack=2,drawbox=x=0:y={top - 3}:w={W}:h=6:color=black:t=fill[{lab}c]"
+    )
+    return _finish(g, layer, s, rig, lab)
+
+
+SCROLL_TRAVEL = 1.3  # the scrolled image is at least this many frame heights tall
+SCROLL_COL = 0.44  # 16:9: the webtoon column is this share of the width; 9:16 uses the full width
+
+
+def _scroll_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab: str, up: bool) -> str:
+    """Webtoon scroll: the tall image, fit to a column, glides top -> bottom (eased) over a blurred, darker copy."""
+    W, H, fps = s.width, s.height, s.fps
+    p = layer.pieces[0]
+    if p.kind == "image":
+        i = g.input(["-loop", "1", "-framerate", str(fps), "-t", f"{frames / fps + 0.5:.6f}", "-i", p.path])
+        pre = ""
+    else:
+        i = g.input(["-ss", f"{p.src_in:.6f}", "-t", "0.6", "-i", p.path])
+        pre = f"trim=end_frame=1,loop=loop=-1:size=1,setpts=N/({fps}*TB),"
+    colw = W if H > W else _even(W * SCROLL_COL)
+    T = f"(t+{layer.t0:.6f})"
+    prog = camera._inout(camera._p(T, max(layer.shot_dur, 1e-3)))
+    if up:
+        prog = f"(1-{prog})"
+    bars = f"crop={p.crop}," if p.crop else ""
+    yexpr = camera._esc(f"max(ih-oh,0)*{prog}")
+    g.chains.append(
+        # fit the column width, but never shorter than SCROLL_TRAVEL x the frame (so there is always a glide)
+        f"[{i}:v]{pre}{bars}fps={fps},scale=w='max({colw},iw*{H * SCROLL_TRAVEL:.0f}/ih)':h=-2:flags=lanczos,"
+        f"crop={colw}:ih,setsar=1,format=yuv420p,split=2[{lab}p0][{lab}b0];"
+        f"[{lab}b0]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma={H * 0.03:.1f},"
+        f"eq=brightness=-0.14:saturation=0.75[{lab}b1];"
+        f"[{lab}p0]crop=w={colw}:h='min(ih,{H})':x=0:y='{yexpr}'[{lab}p1];"
+        f"[{lab}b1][{lab}p1]overlay=x={(W - colw) // 2}:y='({H}-h)/2':format=auto,trim=end_frame={frames},setpts=PTS-STARTPTS[{lab}c]"
+    )
+    return _finish(g, layer, s, rig, lab)
+
+
 def layer_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab: str) -> str:
     """Add one layer to the graph; returns the label of its graded RGB24 output."""
     W, H = s.width, s.height
     cw, ch, x, y, box_kind, split = _box_layout(layer, s)
+    move0, mods0 = camera.split_chain(layer.cam)
+    if move0 in ("scroll_down", "scroll_up") and len(layer.pieces) == 1 and layer.pieces[0].kind in ("image", "still") and not split:
+        return _scroll_graph(g, layer, frames, s, rig, lab, up=move0 == "scroll_up")
+    if "facecam" in mods0 and H > W and not split:
+        return _facecam_graph(g, layer, frames, s, rig, lab)
     if split:
         hw = _even(W / 2)
         left = _stream(g, layer.pieces, frames, hw, H, s, f"{lab}l")
@@ -230,12 +299,20 @@ def layer_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab
         )
     else:
         g.chains.append(f"{raw}{cam}[{lab}c]")
+    return _finish(g, layer, s, rig, lab)
+
+
+def _finish(g: _Graph, layer: Layer, s: Settings, rig: Rig, lab: str) -> str:
+    """Grade [lab c] -> [lab g]: the rig's LUT, then look modifiers."""
+    W = s.width
     lp = lut_path(rig)
+    look = camera.look_chain(layer.cam, W)
+    look = f",{look},format=rgb24" if look else ""
     if lp:
         lut_file = str(lp).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
-        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24,lut3d=file='{lut_file}':interp={s.lut_interp}[{lab}g]")
+        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24,lut3d=file='{lut_file}':interp={s.lut_interp}{look}[{lab}g]")
     else:
-        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24[{lab}g]")
+        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24{look}[{lab}g]")
     return f"[{lab}g]"
 
 
@@ -500,7 +577,9 @@ def render_video(tl: Timeline, ingest: Ingest, s: Settings, cache: Path, workers
             raise ffmpeg.FFmpegError(f"segment r{v.row} ({v.kind}): expected {v.frames} frames, got {got}")
         tmp.replace(p)
 
-    n = workers or max(1, min(6, (os.cpu_count() or 6) // 2))
+    from .jobs import workers as free_workers
+
+    n = workers or free_workers()
     with ThreadPoolExecutor(max_workers=n) as ex:
         list(ex.map(work, prepared))  # re-raises the first failure
     stats.seconds = time.time() - t0

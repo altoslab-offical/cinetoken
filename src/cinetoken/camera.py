@@ -35,9 +35,27 @@ def _inout(p: str) -> str:
 
 def split_chain(cam: str) -> tuple[str, set[str]]:
     parts = cam.split("+")
-    mods = {p for p in parts if p in ("matte", "cinema_box", "shake_hit", "dutch_3deg")}
+    from .catalog import CAM_MODS
+
+    mods = {p for p in parts if p in CAM_MODS}
     move = next((p for p in parts if p not in mods), "static")
     return move, mods
+
+
+def _face_center(move: str) -> tuple[str, float, float]:
+    """'punch_face:0.62:0.31' -> ('punch_face', 0.62, 0.31); unaimed face moves aim at the upper third."""
+    name, *xy = move.split(":")
+    if len(xy) == 2:
+        return name, float(xy[0]), float(xy[1])
+    return name, 0.5, 0.36
+
+
+FACE_EYE_Y = 0.40  # face moves put the eyes here (upper third: headroom, and clear of the caption band below)
+
+
+def _aim(u: float, z: float, at: float = 0.5) -> str:
+    """Crop position (0-1 of the spare margin) that puts canvas point u at screen position `at` under zoom z."""
+    return f"clip(({u:.4f}*{z}-{at})/max({z}-1,0.0001),0,1)"
 
 
 def exprs(cam: str, dur: float, t0: float = 0.0) -> tuple[str, str, str]:
@@ -66,9 +84,25 @@ def exprs(cam: str, dur: float, t0: float = 0.0) -> tuple[str, str, str]:
         # parallax is rendered from a depth map upstream; the crop only adds a slow push
         "parallax_3d": ("1", "0.5", "0.5"),
         "rack_focus": (f"(1+0.07*{s})", "0.5", "0.45"),
-        "freeze_2s": ("1", "0.5", "0.5"),
+        # time effects (timefx): the picture is retimed upstream; these add the matching push
+        "freeze_2s": (f"(1+0.08*{s})", "0.5", "0.4"),
+        "freeze_end": (f"(1+0.14*{_expo(f'clip(({T}-{0.45 * d:.6f})/0.22,0,1)')})", "0.5", "0.38"),
         "ramp_spike": (f"(1+0.15*{_expo(_p(T, min(0.9, d)))})", "0.5", "0.45"),
+        "ramp_slowmo": (f"(1+0.12*{_inout(f'clip(({T}-{0.5 * d:.6f})/{0.5 * d:.6f},0,1)')})", "0.5", "0.4"),
+        "ramp_rush": ("1.04", "0.5", "0.5"),
     }
+    if move.startswith("zoom_to:"):
+        _, zx, zy, *zz = move.split(":")
+        zmax = float(zz[0]) if zz else 1.8
+        zq = f"(1+{zmax - 1:.4f}*{s})"
+        table[move] = (zq, _aim(float(zx), zq), _aim(float(zy), zq))
+    if move.split(":")[0] in ("punch_face", "push_face"):
+        name, fx, fy = _face_center(move)
+        if name == "punch_face":
+            table[move] = ("1.35", _aim(fx, "1.35"), _aim(fy, "1.35", FACE_EYE_Y))
+        else:
+            zz = f"(1+0.28*{s})"
+            table[move] = (zz, _aim(fx, zz), _aim(fy, zz, FACE_EYE_Y))
     z, cx, cy = table.get(move, table["static"])
     if "shake_hit" in mods:  # damped impact: needs crop margin, so zoom at least 1.06
         z = f"max({z},1.06)" if z != "1" else "1.06"
@@ -101,4 +135,39 @@ def filter_chain(cam: str, dur: float, w: int, h: int, t0: float = 0.0) -> str:
         k = math.cos(DUTCH_RAD) + max(w / h, h / w) * math.sin(DUTCH_RAD)  # zoom that hides the corners
         zw, zh = round(w * k / 2) * 2 + 2, round(h * k / 2) * 2 + 2
         parts.append(f"scale={zw}:{zh}:flags=bicubic,rotate={DUTCH_RAD:.5f}:ow={w}:oh={h}:c=black")
+    return ",".join(parts)
+
+
+LOOK_MODS = ("rgb_split", "vhs", "bw", "pop_color", "grain", "light_leak", "teal_orange", "bleach", "night_vision", "sepia", "neon")
+
+
+def look_chain(cam: str, w: int) -> str:
+    """Look modifiers, applied after the rig's grade (so bw stays black and white). Empty when none."""
+    _, mods = split_chain(cam)
+    parts: list[str] = []
+    off = max(2, round(w / 240))
+    if "rgb_split" in mods:  # chromatic split that breathes (hype / glitchy beats)
+        parts.append(f"rgbashift=rh=-{off}:bh={off}:rv={off // 2}:bv=-{off // 2}:edge=smear")
+    if "vhs" in mods:  # tape look: soft, chroma bleed, line noise, lifted blacks
+        parts.append(f"gblur=sigma=0.8,rgbashift=rh={off}:bh=-{off}:edge=smear,noise=alls=14:allf=t,eq=saturation=1.25:contrast=0.92:brightness=0.03,"
+                     f"drawgrid=w=iw:h=3:t=1:c=black@0.18")
+    if "bw" in mods:  # meme / flashback mono with punch
+        parts.append("hue=s=0,eq=contrast=1.18")
+    if "pop_color" in mods:  # short-form saturation pop
+        parts.append("eq=saturation=1.35:contrast=1.06,unsharp=5:5:0.6")
+    if "teal_orange" in mods:  # blockbuster split-tone: cool shadows, warm skin
+        parts.append("colorbalance=rs=-0.10:gs=0.02:bs=0.12:rh=0.10:gh=0.03:bh=-0.10,eq=saturation=1.12:contrast=1.05")
+    if "bleach" in mods:  # bleach bypass: desaturated, hard contrast (war, gritty)
+        parts.append("eq=saturation=0.45:contrast=1.30:gamma=0.95")
+    if "sepia" in mods:  # old photo / period flashback
+        parts.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131,eq=contrast=1.05")
+    if "night_vision" in mods:  # green NV, noise, vignette (spy, found footage)
+        parts.append("hue=s=0,colorchannelmixer=rr=0.15:gg=1.0:bb=0.15,eq=brightness=0.04:contrast=1.2,noise=alls=18:allf=t,vignette=PI/4")
+    if "neon" in mods:  # cyberpunk magenta/cyan push
+        parts.append("colorbalance=rs=0.10:bs=0.16:rh=0.06:gh=-0.06:bh=0.10,eq=saturation=1.35:contrast=1.08")
+    if "light_leak" in mods:  # warm film leak drifting across the frame
+        parts.append("geq=r='clip(r(X,Y)+70*exp(-pow((X-W*(0.15+0.5*sin(T*0.9)))/(W*0.35),2)),0,255)':"
+                     "g='clip(g(X,Y)+34*exp(-pow((X-W*(0.15+0.5*sin(T*0.9)))/(W*0.35),2)),0,255)':b='b(X,Y)'")
+    if "grain" in mods:  # 35 mm grain + gentle vignette (film look on clean digital)
+        parts.append("noise=c0s=10:c0f=t+u:c1s=4:c1f=t+u:c2s=4:c2f=t+u,vignette=PI/5")
     return ",".join(parts)

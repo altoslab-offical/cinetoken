@@ -210,7 +210,9 @@ def test_last_word_end_finds_the_tail():
 
 def test_mode_meta_routes_and_is_honest(ing):
     edit, _, issues = lint_text(rows("s01,f_film@10|still,dolly_3d_in,hard,_,_").replace("fps: 24", "fps: 24\nmode: shorts"), ing)
-    assert edit.mode == "shortform-viral" and any(i.code == "W199" and "partial" in i.msg for i in issues)
+    assert edit.mode == "shortform-viral" and not any(i.code == "W199" and i.field == "mode" for i in issues)  # ready since v1.5
+    edit, _, issues = lint_text(rows("s01,f_film@10|still,dolly_3d_in,hard,_,_").replace("fps: 24", "fps: 24\nmode: explainer"), ing)
+    assert edit.mode == "explainer-vlog" and any(i.code == "W199" and "planned" in i.msg for i in issues)
     edit, _, issues = lint_text(rows("s01,f_film@10|still,dolly_3d_in,hard,_,_").replace("fps: 24", "fps: 24\nmode: karaoke"), ing)
     assert any(i.code == "E001" and i.field == "mode" for i in issues)
     assert "mode: shortform-viral" in dsl.emit(lint_text(rows("s01,f_film@10|still,dolly_3d_in,hard,_,_").replace("fps: 24", "fps: 24\nmode: shorts"), ing)[0])

@@ -11,6 +11,14 @@ L1 length    long (16:9) videos run >= 10:00 (channel rule, 2026-12-06: 8+ minut
              owner publishes long-form at 10+ minutes); Shorts are judged by S1-S4 instead
 P1-P4        the upload package (title, description + chapters, tags, thumbnail)
 
+B1 benchmark this cut's measured edit grammar vs a reference profile (`bench: NAME`, ct bench --save; style)
+N1 variety   share of this cut's effects the channel's last 3 passing cuts already used (style: advises > 60%,
+             names unused catalog options)
+D1 defects   lint W114 (moves/transitions on a fixed cycle), W116 (the same footage twice), W117 (narration over a
+             film line): mechanical defects, so they block
+Defects block, style advises (owner decision 2026-12-09): G1, C1-C3, R1-R3, S1-S2 print ADVISE + the numbers and a
+`style x/y` score; they never fail the verdict. Everything else is a defect and fails it.
+
 Output is compact on purpose (token cost): one line per passing check, details only for failures and warnings.
 Writes renders/qa/<stem>.json for dashboards and batch runs.
 """
@@ -20,13 +28,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .critique import Check, critique, default_video
+from .critique import Check, check_json, critique, default_video, style_score, verdict
 from .issues import has_errors
 from .lint import lint_text
 from .publish import check_package
 
 
 LONG_MIN_S = 600.0
+MECHANICAL = {"W114", "W116", "W117"}
 
 
 def length(duration: float) -> Check:
@@ -52,6 +61,13 @@ def tech(video: Path, frames: int) -> Check:
 
 
 def run_qa(project, edit_file: Path, video: Path | None = None, pkg: Path | None = None, render: bool = False, log=print) -> tuple[list[Check], Path]:
+    from .jobs import heavy
+
+    with heavy(f"qa {edit_file.name}", log=log):
+        return _run_qa(project, edit_file, video, pkg, render, log)
+
+
+def _run_qa(project, edit_file: Path, video: Path | None, pkg: Path | None, render: bool, log) -> tuple[list[Check], Path]:
     text = edit_file.read_text()
     edit, tl, issues = lint_text(text, project.load_ingest())
     out_dir = project.renders / "qa"
@@ -61,6 +77,9 @@ def run_qa(project, edit_file: Path, video: Path | None = None, pkg: Path | None
         checks = [Check("G0", "lint", False, [i.render() for i in issues if i.level == "E"][:12])]
     else:
         checks = [Check("G0", "lint", True, [f"{sum(i.level == 'W' for i in issues)} warnings"])]
+        mech = [i for i in issues if i.code in MECHANICAL]
+        checks.append(Check("D1", "mechanical defects", not mech,
+                            [i.render() for i in mech][:12] or ["no rotation, reused footage or two voices at once"]))
         if render:
             from .build import build
 
@@ -88,18 +107,29 @@ def run_qa(project, edit_file: Path, video: Path | None = None, pkg: Path | None
             from .subsafe import c5_subs_clear
 
             checks.append(c5_subs_clear(edit, tl, project.load_ingest(), video, out_dir))
+        from .novelty import n1_variety
+
+        checks.append(n1_variety(edit, edit_file))
+        if edit.bench and video is not None:
+            from .bench import b1_bench
+
+            checks.append(b1_bench(video, edit.bench))
         short = edit.mode == "shortform-viral" or edit.aspect == "9:16"
         if not short:
             checks.append(length(tl.duration))
         checks += check_package(pkg or package_for(project, edit_file), tl.duration, short=short)
+    if edit is not None and verdict(checks) == "PASS":
+        from .novelty import record
+
+        record(edit, edit_file)
     report.write_text(json.dumps({"edit": str(edit_file), "video": str(video) if video else None,
-                                  "verdict": "PASS" if all(c.ok for c in checks) else "FAIL",
-                                  "checks": [{"code": c.code, "ok": bool(c.ok), "lines": c.lines} for c in checks]}, indent=1))
+                                  "verdict": verdict(checks), "style": style_score(checks),
+                                  "checks": [check_json(c) for c in checks]}, indent=1))
     return checks, report
 
 
 def compact(checks: list[Check]) -> str:
-    """PASS lines collapse to one line (warnings kept); FAIL lines keep every detail."""
+    """PASS lines collapse to one line (warnings kept); FAIL and ADVISE lines keep every detail."""
     out = []
     for c in checks:
         if c.ok:
@@ -107,5 +137,5 @@ def compact(checks: list[Check]) -> str:
             out.append(f"PASS {c.code} {c.name}: {c.lines[0] if c.lines else ''}" + "".join(f"\n  {w}" for w in warns))
         else:
             out.append(c.render())
-    out.append(f"verdict: {'PASS' if all(c.ok for c in checks) else 'FAIL'}")
+    out.append(f"verdict: {verdict(checks)}  style {style_score(checks)} (ADVISE = taste, never blocks)")
     return "\n".join(out)

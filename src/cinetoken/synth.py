@@ -435,6 +435,113 @@ def comedy_bounce(rng, dur=64.0):
     return _loopify(_reverb(np.stack([x, np.roll(x, 750)], 1), rng, 1.2, 0.16))
 
 
+# ---- short-form / streamer / product set (2026-12-09): synthesized here, so CC0 and Content-ID clean
+
+
+def bleep(rng):
+    """Broadcast censor bleep, 1 kHz, 0.5 s with soft edges."""
+    t = _t(0.5)
+    return _pan(np.sin(2 * np.pi * 1000.0 * t) * np.minimum(1.0, np.minimum(t, 0.5 - t) / 0.006) * 0.55, 0.0)
+
+
+def airhorn(rng):
+    """Stadium air horn: stacked detuned saws, three blasts."""
+    t = _t(1.1)
+    f = np.full_like(t, 440.0) * (1 + 0.004 * np.sin(2 * np.pi * 5 * t))
+    x = sum(_saw(f * m, 14) for m in (1.0, 1.006, 1.5, 0.5)) / 3
+    gate = sum(((t >= a) & (t < a + d)).astype(float) for a, d in ((0.0, 0.16), (0.22, 0.16), (0.44, 0.62)))
+    gate = _lowpass(gate, 60)
+    return _pan(np.tanh(_lowpass(x, 3800) * gate * 1.6) * 0.8, 0.0)
+
+
+def cash_register(rng):
+    """Ka-ching: drawer clack + two bright bell partials (deals, prices)."""
+    t = _t(0.9)
+    clack = _highpass(_noise(len(t), rng), 1500) * np.exp(-t / 0.02)
+    bell = sum(np.sin(2 * np.pi * f * t) * np.exp(-np.maximum(t - 0.08, 0) / 0.35) * (t >= 0.08) for f in (2637.0, 3520.0, 5274.0))
+    return _pan(clack * 0.8 + bell * 0.32, 0.1)
+
+
+def slide_whistle_up(rng):
+    """Comic rising slide whistle."""
+    t = _t(0.6)
+    f = 500.0 * 2 ** (2.2 * (t / 0.6) ** 1.4)
+    x = np.sin(2 * np.pi * np.cumsum(f) / SR) * np.minimum(1.0, t / 0.03) * np.exp(-np.maximum(t - 0.5, 0) / 0.05)
+    return _pan(x * 0.7, 0.0)
+
+
+def slide_whistle_down(rng):
+    """Comic falling slide whistle (fail, deflate)."""
+    return slide_whistle_up(rng)[::-1].copy()
+
+
+def dun_dun(rng):
+    """Two low dramatic stabs (reveal, 'uh oh')."""
+    t = _t(1.6)
+    def stab(f, at):
+        u = np.maximum(t - at, 0)
+        return (t >= at) * (_saw(np.full_like(t, f), 10) * 0.6 + np.sin(2 * np.pi * f / 2 * t)) * np.exp(-u / 0.45) * np.minimum(1.0, u / 0.01)
+    return _pan(_lowpass(stab(98.0, 0.0) + stab(92.5, 0.55), 1800) * 0.7, 0.0)
+
+
+def error_buzz(rng):
+    """Game-show wrong-answer buzzer."""
+    t = _t(0.7)
+    x = np.sign(np.sin(2 * np.pi * 110 * t)) * 0.5 + np.sign(np.sin(2 * np.pi * 116 * t)) * 0.5
+    return _pan(_lowpass(x, 2400) * np.minimum(1.0, t / 0.01) * np.exp(-np.maximum(t - 0.55, 0) / 0.04) * 0.5, 0.0)
+
+
+def level_up(rng):
+    """8-bit level-up arpeggio (win, upgrade, unlock)."""
+    t = _t(0.62)
+    notes = [523.25, 659.25, 783.99, 1046.5]
+    f = np.array([notes[min(3, int(x / 0.11))] for x in t])
+    x = np.sign(np.sin(2 * np.pi * np.cumsum(f) / SR)) * 0.35 * np.exp(-np.maximum(t - 0.44, 0) / 0.08)
+    return _pan(x, 0.0)
+
+
+def coin(rng):
+    """8-bit coin pickup."""
+    t = _t(0.35)
+    f = np.where(t < 0.06, 987.77, 1318.5)
+    return _pan(np.sign(np.sin(2 * np.pi * np.cumsum(f) / SR)) * 0.32 * np.exp(-np.maximum(t - 0.06, 0) / 0.12), 0.0)
+
+
+def notif_ping(rng):
+    """Phone notification ping (chat, DM, alert)."""
+    t = _t(0.5)
+    x = np.sin(2 * np.pi * 1760 * t) * np.exp(-t / 0.12) + 0.6 * np.sin(2 * np.pi * 2637 * t) * np.exp(-np.maximum(t - 0.09, 0) / 0.1) * (t >= 0.09)
+    return _pan(x * 0.5 * np.minimum(1.0, t / 0.003), 0.0)
+
+
+def heartbeat(rng):
+    """Two low thumps (tension, close call)."""
+    t = _t(0.9)
+    def th(at):
+        u = np.maximum(t - at, 0)
+        return (t >= at) * np.sin(2 * np.pi * (55 + 30 * np.exp(-u / 0.03)) * u) * np.exp(-u / 0.09)
+    return _pan(th(0.0) + 0.8 * th(0.24), 0.0)
+
+
+def typing(rng):
+    """Keyboard typing burst (chat, search, writing)."""
+    t = _t(1.2)
+    x = np.zeros_like(t)
+    at = 0.0
+    while at < 1.1:
+        i = int(at * SR)
+        n = min(len(t) - i, int(0.03 * SR))
+        x[i : i + n] += _highpass(_noise(n, rng), 2000) * np.exp(-np.arange(n) / (0.006 * SR)) * rng.uniform(0.5, 1.0)
+        at += rng.uniform(0.06, 0.14)
+    return _pan(x * 0.6, rng.uniform(-0.2, 0.2))
+
+
+def swish_up(rng):
+    """Short rising swish for vertical swipes (slide_up)."""
+    t = _t(0.35)
+    n = _band_sweep(_noise(len(t), rng, "pink"), np.linspace(600, 6000, 64), q=1.6)
+    return _pan(n * np.sin(np.pi * t / 0.35) ** 2 * 0.9, 0.0)
+
 SFX_GEN = {
     "whoosh_fast": lambda r: whoosh(r, False),
     "whoosh_heavy": lambda r: whoosh(r, True),
@@ -456,6 +563,19 @@ SFX_GEN = {
     "bruh_drop": bruh_drop,
     "amb_drone": lambda r: drone(r, 20.0, "dark"),
     "amb_rain": amb_rain,
+    "bleep": bleep,
+    "airhorn": airhorn,
+    "cash_register": cash_register,
+    "slide_whistle_up": slide_whistle_up,
+    "slide_whistle_down": slide_whistle_down,
+    "dun_dun": dun_dun,
+    "error_buzz": error_buzz,
+    "level_up": level_up,
+    "coin": coin,
+    "notif_ping": notif_ping,
+    "heartbeat": heartbeat,
+    "typing": typing,
+    "swish_up": swish_up,
 }
 
 MUSIC_GEN = {
