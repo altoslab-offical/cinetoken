@@ -10,6 +10,9 @@ No PASS, no upload, no "it's finished" message. If a check cannot pass, say whic
 | gate | what | checked by | fail means |
 |---|---|---|---|
 | G0 | lint has no `E` lines | `ct lint` | the edit does not compile |
+| G1 | with `gold: <profile>`: inside the bands of the owner-approved cut (ASL, VO share, line spacing, narration run, effect ratio and kinds, edit marks and cards per minute, no move/transition rotation, <= 3 s reused footage) | `ct qa` / `ct gold <cut> --check <profile>` | the cut drifted from the approved standard: fix the named metric, never edit the profile |
+| V1 | no flash frames: 1-6 frame logo/colour plates or unreadable micro-shots (effect transitions, designed b-roll and card intros excepted) | `ct qa` (render) | move the in/out point off the source cut |
+| C5 | burned subtitles (`burn_subs:`) never cover a face (each cue sampled, face detector) | `ct qa` (render) | a wider shot or another frame for that line |
 | T1 | frames exact, -14 ±0.5 LUFS, true peak <= -1 dBTP, audio = video length | `ct qa` | re-render (`ct render --verify`) |
 | C1 | essay: VO <= 80 %, a film line beat in every 30 s, narration run <= 25 s | `ct critique` | add a line beat / split the run |
 | C2 | 3D shots really move in depth (lift >= 1.5x over flat 2D) | `ct critique` + **look at `keyframes_3d.png`** | change the cam or the source |
@@ -29,7 +32,12 @@ No PASS, no upload, no "it's finished" message. If a check cannot pass, say whic
 | P3 | tags <= 500 chars | `ct qa` | trim |
 | P4 | thumbnail 16:9, >= 1280 wide, < 2 MB, JPG/PNG (long form) | `ct qa` | re-export |
 
-Warnings `(warn)` do not fail the gate but you must mention them to the user.
+Warnings `(warn)` do not fail the gate but you must mention them to the user. Treat these lint warnings as
+blocking before a render: W114 (camera moves or transitions on a fixed cycle), W116 (the same footage shown twice),
+W117 (narration over a film line: two voices at once).
+
+After PASS, `ct stage <video> --to <upload folder>` is the only way into an upload folder (fresh PASS required; writes
+the `<video>.qa.json` sidecar the upload scripts check).
 
 ## 2. What the numbers cannot see (the human-eye pass, 2 minutes)
 

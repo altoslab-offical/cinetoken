@@ -1,6 +1,7 @@
 # Making a full movie explainer with CineToken (agent handoff guide)
 
-**Spec version 1.1** (engine `v1.1.0` or later, git tag in the engine folder). Proven end to end on 2026-12-06: an 11-minute
+**Spec version 1.3** (engine `v1.3.0` or later, git tag in the engine folder). 1.3 adds the quality system
+below (owner decisions of 2026-12-09, `docs/QUALITY_SYSTEM.md`); read it before step 0. Proven end to end on 2026-12-06: an 11-minute
 explainer made with steps 1-8 and published with step 11 passed every gate and Studio's copyright check.
 If `ct --version`-style details differ, `git -C <engine> describe --tags` names the engine you are running.
 
@@ -27,14 +28,55 @@ Headless runs (`agy -p`) cannot ask for permissions: allow the `ct` binary, `ffm
 reads of the engine folder up front, or the run ends at the first denied tool.
 
 **Hard rules (the owner set these; breaking one ends the job).**
-1. Never upload, publish, or change a published video's title/thumbnail without the owner's explicit go-ahead in chat.
-2. Only public-domain or owner-licensed footage. Never use, suggest or build Content ID evasion (mirroring, pitch
-   shift, cropping to dodge matching, etc.). If Studio's copyright check shows a claim: stop and report.
-3. Never print or copy `.env` contents or API keys. Never put the owner's name or email into any external service.
+1. Upload only what the owner authorized (the owner's standing go-ahead covers the scheduled channel queues), and only
+   files staged by `ct stage` (rule 6). Never change an already published video's title or thumbnail without the
+   owner's go-ahead in chat.
+2. Footage: the owner allows YouTube-sourced trailers and clips (decision 2026-12-09). Keep `guard: strict` on film
+   cuts. Never use, suggest or build Content ID evasion (mirroring, pitch shift, cropping to dodge matching, etc.).
+   If Studio's copyright check shows a claim: stop and report.
+3. Never print or copy `.env` contents or API keys. Never put the owner's name or email into any external service,
+   report or file you write.
 4. Done = `ct qa <edit> --render` prints `verdict: PASS` **and** you looked at the keyframe sheet yourself.
-   Do not call a video finished on any other evidence.
+   Do not call a video finished on any other evidence. Every video, every channel, every Short: no exceptions.
 5. Never hand-write FFmpeg, and never edit files under `.cinetoken/` (cache) or the engine's `src/`.
-   If the engine is wrong, write the bug down (step 9) instead of working around it.
+   If the engine is wrong or missing something, append it to `<engine>/docs/REQUESTS.md` (step 9); Claude owns the
+   engine and picks requests up from there. Do not work around it with a new script.
+6. A video reaches an upload folder only through `ct stage <video> --to <folder>`: it refuses anything without a
+   fresh QA PASS and writes `<video>.qa.json`. The upload scripts refuse any file without that sidecar. Never copy
+   renders by hand, never upload a file from `renders/` directly, never upload in Studio a file that has no sidecar.
+
+## Quality system (owner decisions 2026-12-09; the reason: `docs/QUALITY_SYSTEM.md`)
+
+Quality was unstable because the approved Dune 2 preview was never made the standard: the full-length versions came
+out of a builder that picked footage by availability, rotated 6 camera moves and 5 transitions by index, and reused
+2-4 minutes of footage per film. These rules stop that.
+
+1. **Gold standard per channel.** Every edit names its channel's gold profile in the header: `gold: shade_on` (film).
+   `ct qa` G1 fails a cut that leaves the bands measured from the owner-approved cut (pace, narration share, line-beat
+   spacing, edit marks and cards per minute, no move/transition rotation, no reused footage). Ray and fitness get a
+   gold once the owner approves a 60 s sample from each (item 6); `ct gold <sample.cine> --name ray|ironframe`.
+   Only Claude writes or changes a profile (`~/.cinetoken/profiles/`).
+2. **Pictures follow the words.** Each narrated sentence's picture is chosen for what that sentence says: a script cue
+   `@time` found with `ct look` / `ct find`, then `ct draft`. A script may build the skeleton (timing, line beats,
+   chapter cards), never the picture choice, and never camera moves or transitions by rotation: choose them by the
+   beat (hook, reveal, line, breather). `shade_on_v5_builder.py` is retired for picture choice. Lint W114 (rotation),
+   W116 (footage shown twice) and W117 (narration over a film line) must be zero before a render.
+3. **Two owner checkpoints per long video**, both before the full render:
+   (a) the angle + script (`script/<name>.txt`, `ct script-check` PASS);
+   (b) the opening 60 s: copy the first rows (hook, brand intro, film setup) into `<name>_open.cine`, run `ct lint`,
+   paste the `drop:` line it suggests, `ct preview`, send the owner the preview and its sheets. Full render only after
+   the owner says yes. After that the owner sees one sign-off sheet + the QA verdict per video.
+4. **Cadence and buffer (film channel).** One long video + 2 Shorts per day. Keep a buffer of 3 days of staged,
+   QA-PASS videos. A video that FAILs is never uploaded: that day's slot comes from the buffer and the FAIL goes back
+   to be fixed. Shorts are new cuts, never a re-upload or near-duplicate of an earlier Short.
+5. **QA reads more now:** V1 flash frames (logo plates / sub-quarter-second shots leaking from source cuts),
+   C5 burned subtitles over a face, G1 gold bands, plus everything before. Read only the FAIL lines and fix in the
+   `.cine` (in/out points, a wider shot for a subtitled line).
+6. **All three channels are cut with `ct`** (film: cinema-essay; Ray: `mode: variety-streamer`, rig `streamer_comedy`;
+   fitness: `mode: explainer-vlog`). Ray long videos have no narration: their value is one story across streams plus
+   an edit layer (chapter cards, captions, sfx/meme punctuation, freeze jokes); G1's marks-per-minute floor holds it.
+   Until a channel's gold exists, that channel ships only Shorts that pass `ct qa`.
+7. **One conversation per channel.** Engine wishes go to `<engine>/docs/REQUESTS.md`, not into new scripts.
 
 Paths: `<engine>` is the folder holding this file's `docs/` (owner's Mac: `/Users/tommy/Desktop/測試專用/cinetoken`).
 CLI: `<engine>/.venv/bin/ct` on macOS, `<engine>\.venv\Scripts\ct.exe` on Windows (below just `ct`). One folder per
@@ -161,6 +203,8 @@ Renders the master (`renders/<name>.final.mp4`; `edit.cine` renders to `renders/
 T1 tech (frames, -14 LUFS, true peak, A/V length), C1-C4, P1-P4 (package, step 8). Report in `renders/qa/<name>.json`.
 
 Done when it prints `verdict: PASS`. On FAIL, read only the FAIL lines, fix, and run again.
+Then stage it: `ct stage renders/<name>.final.mp4 --to <channel>_READY_TO_UPLOAD/<folder>` (APFS clone, no extra disk;
+refused without a fresh PASS). Stage thumbnails and captions the same way.
 
 ## 8. Package (title, description, thumbnail)
 
@@ -196,7 +240,8 @@ going public).
 
 - A gate FAILs and the fix is in the `.cine` or script: fix it there.
 - The engine crashes, a gate is clearly wrong, or a feature is missing: do not patch around it. Append to
-  `<project>/ISSUES.md`: command, full error, what you expected, the row. Then continue with what works.
+  `<engine>/docs/REQUESTS.md`: date, project, command, full error, what you expected, the row. Then continue with
+  what works.
 - Renders are cached by content, so re-running a command is cheap; deleting `.cinetoken/` forces a full re-render
   (slow; only if a cache bug is suspected, and say so in ISSUES.md).
 

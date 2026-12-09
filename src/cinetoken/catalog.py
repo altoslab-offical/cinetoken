@@ -36,13 +36,14 @@ CAM: dict[str, tuple[str, str]] = {
     "dutch_creep_3d": ("ok", "slow Z push, roll creeps to 2.5 deg, vignette closes in"),
     # modifiers: chain with +, e.g. matte+push_slow, punch_115+shake_hit
     "matte": ("ok", "MOD 82% rounded frame over a blurred, darkened copy"),
+    "cinema_box": ("ok", "MOD full-width 16:9 widescreen cinema frame inside 9:16 Shorts canvas"),
     "shake_hit": ("ok", "MOD 0.4s damped impact shake at shot start"),
     "dutch_3deg": ("ok", "MOD 3-degree roll"),
     "rack_focus": ("plan", "depth-masked focus pull"),
     "freeze_2s": ("plan", "freeze frame with dimmed background"),
     "ramp_spike": ("plan", "speed ramp 100->320->45%"),
 }
-CAM_MODS = {"matte", "shake_hit", "dutch_3deg"}
+CAM_MODS = {"matte", "cinema_box", "shake_hit", "dutch_3deg"}
 CAM_SUBST = {"rack_focus": "push_slow", "freeze_2s": "static", "ramp_spike": "push_fast"}
 
 CUT: dict[str, tuple[str, str]] = {
@@ -59,11 +60,24 @@ CUT: dict[str, tuple[str, str]] = {
     "luma_fade": ("ok", "luminance-threshold melt 0.6s (dreams, eerie shifts)"),
     "burn_fade": ("ok", "35mm film-burn light leak 0.7s (act breaks only)"),
     "glitch_rgb": ("ok", "RGB split + slice tear 0.25s (twists)"),
+    "flash_cut": ("ok", "brief warm optical halation flash 0.22s (trailer hits & reveals)"),
+    "speed_whip": ("ok", "Marvel kinetic speed-ramp whip 0.26s (escalation & comedy punch)"),
+    "comic_wipe": ("ok", "Spider-Verse angled comic-gutter slash wipe 0.32s (contrast shift)"),
+    "luma_wipe": ("ok", "directional light-sweep wipe 0.38s (psychological shift)"),
+    "match_cut": ("ok", "geometric punch match-cut bridge 0.22s (clue -> payoff)"),
+    "trailer_slam": ("ok", "IMAX trailer impact slam: zoom blur -> blackout dip -> snap settle 0.34s"),
+    "trailer_zoom": ("ok", "14-tap optical zoom-blur punch through the cut with RGB dispersion 0.34s"),
+    "anamorphic_flash": ("ok", "35mm anamorphic lens flare streak + shutter swell + gate jolt 0.26s"),
+    "whip_streak": ("ok", "physical whip-pan streak blur + 1.14x optical squeeze 0.26s"),
+    "shadow_dissolve": ("ok", "optical shadow-first luminance dissolve with highlight linger 0.50s"),
     "whip_fly_3d": ("ok", "3D fly from screen to screen through the fog, real motion blur 0.6s"),
 }
 TRANSITIONS = {k for k in CUT if k not in ("hard", "jN", "lN", "smash")}
-TRANS_DUR = {"dissolve": 0.5, "dip_black": 0.6, "dip_white": 0.5, "whip_l": 0.3, "whip_r": 0.3,
-             "zoom_in": 0.4, "luma_fade": 0.6, "burn_fade": 0.7, "glitch_rgb": 0.25, "whip_fly_3d": 0.6}
+TRANS_DUR = {"dissolve": 0.5, "dip_black": 0.6, "dip_white": 0.5, "whip_l": 0.20, "whip_r": 0.20,
+             "zoom_in": 0.35, "luma_fade": 0.6, "burn_fade": 0.7, "glitch_rgb": 0.25, "flash_cut": 0.22,
+             "speed_whip": 0.26, "comic_wipe": 0.32, "luma_wipe": 0.38, "match_cut": 0.22,
+             "trailer_slam": 0.34, "trailer_zoom": 0.34, "anamorphic_flash": 0.26,
+             "whip_streak": 0.26, "shadow_dissolve": 0.50, "whip_fly_3d": 0.6}
 CAM_3D = {"dolly_3d_in", "dolly_3d_full", "pull_to_board", "orbit_parallax", "rack_3d_layers", "dutch_creep_3d"}
 TRANS_3D = {"whip_fly_3d"}
 STAGES_3D = {"darkroom_fog_v1": "near-black room, light haze, film strips, floating screens",
@@ -84,8 +98,14 @@ MG: dict[str, tuple[str, str]] = {
     "cta_minimal": ("ok", 'end-screen handoff  cta_minimal:"Next: the remake"'),
     "sub_clean": ("ok", 'clean burnt-in subtitle for a movie line  sub_clean:"The cellar is a death trap."'),
     "floating_tag": ("ok", 'in-scene timecode/character tag (3D cams)  floating_tag:"01:42:18 BEN"'),
+    "motif_compare": ("ok", 'setup-vs-payoff analytical frame  motif_compare:"ACT I KEY|ENDING LOCK|HIDDEN CALLBACK"'),
+    "rule_counter": ("ok", 'tactical rule/clue gauge slate  rule_counter:"CLUE 02/04|LOCKED DOOR RULE"'),
+    "comedy_pop": ("ok", 'bold tilted meme punchline pop-up  comedy_pop:"BRO REALLY SAID THAT"'),
+    "chat_toast": ("ok", 'Twitch-style live chat barrage  chat_toast:"W RAY|L KAI|CHAT IS COOKED"'),
     "red_thread": ("ok", 'label card on the evidence-board thread (pull_to_board)  red_thread:"one exit = no exit"'),
     "doc_3d_hl": ("ok", 'foreground script page, first line highlighted (rack_3d_layers)  doc_3d_hl:"LINE|other|other"'),
+    "location_slam": ("ok", 'Marvel location & physical-rule slam card  location_slam:"MILLER\'S PLANET|7 YEARS PER HOUR"'),
+    "freeze_callout": ("ok", 'graphic-novel freeze callout arrow  freeze_callout:"x:0.55,y:0.42|1 HOUR = 7 YEARS"'),
     "depth_title": ("plan", "title behind the foreground subject"),
     "char_web": ("plan", "character relationship web"),
 }
@@ -106,6 +126,11 @@ SFX: dict[str, tuple[str, str]] = {
     "tick_clock": ("ok", "clock ticks across the shot"),
     "foley_paper": ("ok", "paper handling (quote cards)"),
     "glitch_zap": ("ok", "digital zap (glitch cuts)"),
+    "vine_boom": ("ok", "comedic punchline sub impact thump"),
+    "record_scratch": ("ok", "vinyl record scratch needle stop"),
+    "boing_pop": ("ok", "playful cartoon spring boing"),
+    "ding_bell": ("ok", "game-show victory bell ding"),
+    "bruh_drop": ("ok", "comedic descending tuba/brass drop"),
     "amb_drone": ("ok", "dark drone under this shot only"),
     "amb_rain": ("ok", "rain bed under this shot only"),
 }
@@ -121,6 +146,7 @@ RIG: dict[str, tuple[str, str]] = {
     "print_warm": ("ok", "warm print film (talking head)"),
     "fin_contrast": ("ok", "finance high-contrast"),
     "cinemastix_3a_noir": ("ok", "3D essay noir: deep blacks, gentle halation, fine grain; ASL ~3.4s, line beats every 3-5 shots"),
+    "streamer_comedy": ("ok", "high-saturation punchy comedic streamer rig; fast ASL ~2.6s, yellow/indigo meme chrome"),
     "identity": ("ok", "no grade, no grain (tests)"),
 }
 
@@ -148,7 +174,7 @@ ALIASES: dict[str, dict[str, str]] = {
             "paper_flip": "foley_paper", "camera_shutter": "shutter", "impact": "hit_sub"},
 }
 
-MODES = {"cinema-essay": "ready", "shortform-viral": "partial", "variety-streamer": "planned", "highlight-edit": "planned",
+MODES = {"cinema-essay": "ready", "shortform-viral": "partial", "variety-streamer": "ready", "highlight-edit": "planned",
          "ai-gen-studio": "planned", "explainer-vlog": "planned"}
 MODE_ALIASES = {"cinema": "cinema-essay", "essay": "cinema-essay", "shorts": "shortform-viral", "shortform": "shortform-viral", "tiktok": "shortform-viral",
                 "variety": "variety-streamer", "streamer": "variety-streamer", "highlight": "highlight-edit", "ai-gen": "ai-gen-studio", "explainer": "explainer-vlog", "vlog": "explainer-vlog"}

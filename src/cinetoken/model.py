@@ -146,6 +146,8 @@ class Edit(BaseModel):
     aspect: str = "16:9"
     fps: int = 30
     pace: Literal["tight", "natural"] = "tight"
+    burn_subs: Literal["none", "cinema", "trailer"] = "none"
+    gold: str | None = None  # gold profile name (ct gold): ct qa G1 holds this cut to the approved cut's bands
     bgm: Bgm | None = None
     stage_3d: str = "darkroom_fog_v1"
     mode: str = "cinema-essay"

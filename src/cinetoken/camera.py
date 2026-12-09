@@ -35,7 +35,7 @@ def _inout(p: str) -> str:
 
 def split_chain(cam: str) -> tuple[str, set[str]]:
     parts = cam.split("+")
-    mods = {p for p in parts if p in ("matte", "shake_hit", "dutch_3deg")}
+    mods = {p for p in parts if p in ("matte", "cinema_box", "shake_hit", "dutch_3deg")}
     move = next((p for p in parts if p not in mods), "static")
     return move, mods
 

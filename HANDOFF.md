@@ -106,6 +106,30 @@
   Studio 頁面用「點擊開啟的彈出視窗」載入它，彈出頁把 File 用 postMessage 傳回 Studio（只收 127.0.0.1:8765 來源），
   再用 DataTransfer 塞進上傳框。直接 fetch localhost 會被 Studio 的 CSP 擋。腳本：session scratchpad 的 serve.py；現已產品化為 `ct relay`。
 
+## 品質穩定系統（2026-12-09，v1.3.0）
+
+起因：Tommy 在 Antigravity「電影解說」session 43 批訊息裡反覆抓同類問題（PPT 感 6 次、你沒自己看 5 次、字幕 4 次…）。
+根因已查證：核准的 `dune2_shade_on_v5` 從沒被定成標準；之後的完整版由 `shade_on_v5_builder.py` 依「片段可用性」配畫面、
+運鏡 6 種／轉場 5 種依序輪播，三部完整版各重複用了 178–250 秒畫面。決策與理由：`docs/QUALITY_SYSTEM.md`（/grill-me 八題）。
+
+做了什麼（全部有測試，`tests/test_quality_system.py`）：
+- 收下 Antigravity 的 22 檔引擎修改（f404db7，原樣），再修：限幅器固定 -3.6 dBFS → 從 -1.7 起、只依 AAC 實測過衝往下調（`audio.master`）。
+- `ct gold <cut> --name X` 把核准片量成帶寬，寫到 `~/.cinetoken/profiles/X.json`；`gold: X` 表頭 → `ct qa` G1。
+  已建 `shade_on`（來自 dune2_shade_on_v5）。金樣片本身旁白 92%、單段旁白 60 s，違反家規，所以帶寬上限被家規封頂（≤80%、≤30 s）。
+- QA 新閘：V1 閃幀（logo 色板／少於 7 幀的碎鏡；特效轉場、品牌片頭等非電影素材、字卡進場不算），C5 燒錄字幕壓臉（每句取樣＋臉偵測）。
+- Lint 新警告：W114 運鏡／轉場固定循環、W116 同段畫面重用、W117 旁白壓到電影台詞；W113 提示改成「依段落選」，不再叫人輪播。
+- C3 不再讓沒有台詞段的 9:16 預告式 Short 失敗。
+- `ct stage` 只收 QA PASS 且報告比影片新的影片，寫 `<video>.qa.json`；兩支上傳腳本（`cinetoken-interstellar/scripts/yt_api_upload.py`、
+  `~/gta6-shorts/scripts/studio_batch_uploader.py`）沒有 sidecar 就拒絕；`yt_api_upload.py` 預設改 private。原檔備份在 session scratchpad。
+- `docs/ANTIGRAVITY.md` 1.3：規則 1/2/5/6 改寫（YT 片源允許、引擎需求寫 `docs/REQUESTS.md`、只能 `ct stage` 進上傳夾）＋品質系統 7 條。
+
+實測（OBSERVED）：dune2_v5_full 跑完整 `ct qa`：G1 FAIL（ASL、旁白 88%、轉場比、重用 178 s）、C5 FAIL（3 句壓臉）、V1 PASS；
+注入 3 幀橘色板到真實 Short → V1 抓到；5 支真實成片 V1 無誤報。全套 255 passed（含慢測 8）。
+
+影響（要讓 Tommy 知道）：目前 READY 夾裡的影片都沒有 sidecar，Ray 與 Shade On 的排程上傳會全部被擋，直到重剪並 PASS。
+
+未做：Ray／健身的 60 秒金樣片（等 Antigravity 剪、Tommy 核准）；Ray 目前用 `~/gta6-shorts` 自己的腳本，還沒改用 `ct`。
+
 ## Windows 版（2026-12-06，v1.2.0）
 
 Tommy 要「讓 Windows 也能用」。打包結果：`dist/cinetoken-1.2.0-windows.zip`，內容是 `git archive` 匯出的 v1.2.0，加上
@@ -131,7 +155,8 @@ Tommy 要「讓 Windows 也能用」。打包結果：`dist/cinetoken-1.2.0-wind
 - 快速測試 188 passed、慢速測試 8 passed（Mac）。
 - 對照 `uv.lock` 逐套件檢查：每個依賴在 win_amd64 / cp312 都有 wheel，只有 demucs 是純 Python sdist。
 - OpenCV 和 Vision 對照：341 張畫格裡，兩邊都偵測到人臉的有 200 張，主臉中心差的中位數是 1.2%。
-- [未測] 還沒在真的 Windows 機器上跑過：本機沒有 Windows，也沒有 pwsh。`.github/workflows/windows.yml` 已寫好，要推到 GitHub 才會跑。
+- [實測] GitHub Actions windows-latest：uv sync、FFmpeg、Chrome、ct setup 都成功；測試 195 passed、1 skipped（e2e 需要 macOS `say` 產生測試語音）。
+- [未測] 一般使用者的 Windows 電腦，從雙擊 install-windows.cmd 開始跑完整流程（含模型下載與 winget）。
   推不推、用公開還是私人 repo，由 Tommy 決定。
 
 ## 剪片工具打磨（2026-12-06，v1.0.0 → v1.0.1 之後的 commit）

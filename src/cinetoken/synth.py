@@ -230,6 +230,47 @@ def glitch_zap(rng):
     return _pan(_lowpass(x, 7000), rng.uniform(-0.5, 0.5))
 
 
+def vine_boom(rng):
+    """Comedic sub-bass thump (punchline slam)."""
+    t = _t(0.9)
+    f = 48.0 - 16.0 * (1 - np.exp(-t / 0.18))
+    sub = np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t / 0.24)
+    snap = _lowpass(_noise(len(t), rng), 260) * np.exp(-t / 0.025) * 0.45
+    return _pan(np.tanh(1.6 * (sub + snap)), 0.0)
+
+
+def record_scratch(rng):
+    """Vinyl scratch needle-rip stop."""
+    t = _t(0.45)
+    chirp = 900.0 + 1800.0 * np.sin(2 * np.pi * 6.5 * t) * np.exp(-t / 0.18)
+    raw = _saw(np.maximum(120.0, chirp), 8) + _lowpass(_noise(len(t), rng), 3200) * 0.35
+    x = raw * np.exp(-t / 0.16) * np.minimum(1.0, t / 0.008)
+    return _pan(_lowpass(x, 4500), rng.uniform(-0.2, 0.2))
+
+
+def boing_pop(rng):
+    """Springy cartoon FM pitch-bend pop."""
+    t = _t(0.55)
+    f = 220.0 + 380.0 * np.exp(-t / 0.09) + 35.0 * np.sin(2 * np.pi * 24 * t) * np.exp(-t / 0.22)
+    x = np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t / 0.20)
+    return _pan(x * 0.85, rng.uniform(-0.25, 0.25))
+
+
+def ding_bell(rng):
+    """Bright game-show bell ding."""
+    t = _t(0.7)
+    x = sum((0.45 ** k) * np.sin(2 * np.pi * 1568.0 * (k + 1) * t) * np.exp(-t / (0.28 / (k + 1))) for k in range(4))
+    return _pan(x * np.minimum(1.0, t / 0.004) * 0.75, 0.0)
+
+
+def bruh_drop(rng):
+    """Comedic descending tuba/brass L-drop slide."""
+    t = _t(0.85)
+    f = np.linspace(130.0, 52.0, len(t)) + 4.0 * np.sin(2 * np.pi * 9 * t)
+    x = _lowpass(_saw(f, 10), 680) * np.exp(-t / 0.38) * np.minimum(1.0, t / 0.015)
+    return _pan(np.tanh(1.3 * x) * 0.85, 0.0)
+
+
 def amb_rain(rng, dur=20.0):
     t = _t(dur)
     bed = _lowpass(_noise(len(t), rng, "pink"), 5000) * 0.5
@@ -375,6 +416,25 @@ def strings_swell(rng, dur=64.0):
     return _loopify(_reverb(np.stack([x, np.roll(x, 2000)], 1), rng, 3.5, 0.5))
 
 
+def comedy_bounce(rng, dur=64.0):
+    """Upbeat bouncy major-key pizzicato comedy groove (112 bpm, loops cleanly)."""
+    n = int(dur * SR)
+    out = np.zeros(n)
+    bass_prog = [130.81, 196.00, 164.81, 146.83]  # C - G - E - D bouncy bass
+    lead = [523.25, 659.25, 783.99, 659.25, 587.33, 659.25, 523.25, 392.00]
+    step = dur / 128
+    for k in range(128):
+        at = int(k * step * SR)
+        if k % 2 == 0:
+            bf = bass_prog[(k // 8) % len(bass_prog)]
+            _place(out, _pluck(bf, int(0.38 * SR), 0.35, 0.25) * 0.65, at)
+        if k % 2 == 1 or k % 4 == 0:
+            lf = lead[k % len(lead)]
+            _place(out, _pluck(lf, int(0.28 * SR), 0.24, 0.50) * (0.45 if k % 2 else 0.32), at)
+    x = _lowpass(out, 2800)
+    return _loopify(_reverb(np.stack([x, np.roll(x, 750)], 1), rng, 1.2, 0.16))
+
+
 SFX_GEN = {
     "whoosh_fast": lambda r: whoosh(r, False),
     "whoosh_heavy": lambda r: whoosh(r, True),
@@ -389,6 +449,11 @@ SFX_GEN = {
     "tick_clock": tick_clock,
     "foley_paper": foley_paper,
     "glitch_zap": glitch_zap,
+    "vine_boom": vine_boom,
+    "record_scratch": record_scratch,
+    "boing_pop": boing_pop,
+    "ding_bell": ding_bell,
+    "bruh_drop": bruh_drop,
     "amb_drone": lambda r: drone(r, 20.0, "dark"),
     "amb_rain": amb_rain,
 }
@@ -402,4 +467,5 @@ MUSIC_GEN = {
     "tick_suspense": tick_suspense,
     "arp_mystery": arp_mystery,
     "strings_swell": strings_swell,
+    "comedy_bounce": comedy_bounce,
 }

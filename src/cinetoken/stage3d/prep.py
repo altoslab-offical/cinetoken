@@ -24,6 +24,7 @@ from ..timeline import Layer, Piece
 from . import HERE, Stage3D
 
 VERSION = "s3d-v1"
+_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 
 _MACRO_RE = re.compile(r"^MACROS\.(\w+) = .*?^};", re.M | re.S)
@@ -69,15 +70,18 @@ def _tex_w(s_w: int) -> int:
 def _frames_dir(cache: Path, path: str, t0: float, n: int, crop: str, fps: int, w: int, still: bool) -> Path:
     key = hashlib.sha256(repr((path, Path(path).stat().st_mtime_ns, round(t0, 4), n, crop, fps, w, still)).encode()).hexdigest()[:20]
     d = cache / "stage3d" / "frames" / key
-    if (d / ".ok").exists():
+    if (d / ".ok").exists() and (d / "f_00001.jpg").exists():
         return d
     d.mkdir(parents=True, exist_ok=True)
     vf = (f"crop={crop}," if crop else "") + f"scale={w}:-2:flags=bicubic+accurate_rnd+full_chroma_int"
     if still:
-        args = ["-ss", f"{max(t0, 0):.4f}", "-i", path, "-frames:v", "1", "-vf", vf, "-q:v", "2", str(d / "f_00001.jpg")]
+        seek = ["-ss", f"{t0:.4f}"] if t0 > 0 and Path(path).suffix.lower() not in _IMG_EXTS else []
+        args = [*seek, "-i", path, "-frames:v", "1", "-vf", vf, "-q:v", "2", str(d / "f_00001.jpg")]
     else:
         args = ["-ss", f"{max(t0, 0):.4f}", "-i", path, "-vf", vf + f",fps={fps}", "-frames:v", str(n), "-q:v", "2", str(d / "f_%05d.jpg")]
     ffmpeg.run(args)
+    if not (d / "f_00001.jpg").exists():
+        raise RuntimeError(f"stage3d extracted 0 frames from {path}")
     (d / ".ok").write_text("ok")
     return d
 

@@ -38,7 +38,7 @@ from .model import Edit, Ingest
 from .thumb import mono_font
 from .timeline import Timeline
 
-HITS = {"hit_sub", "braam", "riser_vacuum", "sub_drop"}
+HITS = {"hit_sub", "braam", "riser_vacuum", "sub_drop", "vine_boom", "record_scratch", "boing_pop", "ding_bell", "bruh_drop"}
 VO_MAX = 0.80
 WINDOW = 30.0
 SLAM_MS = 80.0
@@ -440,14 +440,25 @@ def critique(project, edit_file: Path, video: Path | None = None) -> tuple[list[
         checks = [s1_hook(edit, tl, video), s2_cadence(edit, tl), s3_length(edit, tl), s4_safe_zone(edit, tl, get_rig(edit.rig).theme)]
         if any(sh.cam in catalog.CAM_3D for sh in edit.shots):
             checks.append(c2_3d(edit, tl, video, out_dir) if video else Check("C2", "3D camera", False, ["no render found: ct render first"]))
+    elif edit.mode in ("explainer", "explainer-vlog") and not has_lines:
+        checks = []
+        if video is None:
+            checks.append(Check("C2", "3D camera", False, ["no render found: ct render first"]))
+        elif any(sh.cam in catalog.CAM_3D for sh in edit.shots):
+            checks.append(c2_3d(edit, tl, video, out_dir))
     else:
         checks = [c1_weave(edit, tl)]
         if video is None:
             checks.append(Check("C2", "3D camera", False, ["no render found: ct render first"]))
         else:
             checks.append(c2_3d(edit, tl, video, out_dir))
-    if has_lines or edit.mode != "shortform-viral":
+    # C3 judges line beats: a long essay must have them; a Short or explainer is judged only on the ones it has
+    # (a trailer-style 9:16 Short is all picture + VO and has none).
+    short = edit.mode == "shortform-viral" or edit.aspect == "9:16"
+    needs_lines = not short and edit.mode not in ("explainer", "explainer-vlog")
+    if has_lines or needs_lines:
         checks.append(c3_slam(edit, tl, ingest, project.cache))
+    if has_lines or needs_lines or tl.quotes:
         checks.append(c4_stems(edit, tl, ingest, project.cache, issues))
     if not (edit.mode == "shortform-viral" or edit.aspect == "9:16"):
         from .retention import retention

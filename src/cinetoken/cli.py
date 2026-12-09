@@ -159,7 +159,15 @@ def cmd_fetch(a) -> int:
     return 0
 
 
-def _build(file: Path, mode: str, encoder: str | None, verify: bool, otio: bool = False) -> int:
+def _build(
+    file: Path,
+    mode: str,
+    encoder: str | None,
+    verify: bool,
+    otio: bool = False,
+    stage_dir: str | None = None,
+    move: bool = False,
+) -> int:
     from .build import build
     from .build import verify as verify_fn
 
@@ -179,8 +187,20 @@ def _build(file: Path, mode: str, encoder: str | None, verify: bool, otio: bool 
     if verify:
         v = verify_fn(res.output, res.stats["frames"])
         print("verify: " + json.dumps({k: round(x, 3) if isinstance(x, float) else x for k, x in v.items()}))
-        ok = v["frames_ok"] and abs(v["I"] + 14) <= 0.5 and v["TP"] <= -1.0
-        return 0 if ok else 2
+        if not (v["frames_ok"] and abs(v["I"] + 14) <= 0.5 and v["TP"] <= -1.0):
+            return 2
+    if stage_dir:
+        from .stage import stage_file
+
+        dst = Path(stage_dir).resolve() / res.output.name
+        from .stage import QAGateError
+
+        try:
+            mode_used = stage_file(res.output, dst, move=move)
+        except QAGateError as e:
+            print(f"not staged: {e}")
+            return 1
+        print(f"staged ({mode_used}): {dst}")
     return 0
 
 
@@ -189,7 +209,26 @@ def cmd_preview(a) -> int:
 
 
 def cmd_render(a) -> int:
-    return _build(Path(a.file).resolve(), "final", a.encoder, a.verify, a.otio)
+    return _build(Path(a.file).resolve(), "final", a.encoder, a.verify, a.otio, a.stage, a.move)
+
+
+def cmd_stage(a) -> int:
+    """Stage rendered files to an upload folder via APFS CoW (cp -c) or mv; video only with a fresh QA PASS."""
+    from .stage import QAGateError, stage_file
+
+    to_dir = Path(a.to).resolve()
+    refused = 0
+    for raw in a.files:
+        src = Path(raw).resolve()
+        dst = to_dir / src.name
+        try:
+            mode_used = stage_file(src, dst, move=a.move)
+        except QAGateError as e:
+            print(f"refused: {e}")
+            refused += 1
+            continue
+        print(f"staged ({mode_used}): {dst}")
+    return 1 if refused else 0
 
 
 def cmd_critique(a) -> int:
@@ -259,6 +298,35 @@ def cmd_qa(a) -> int:
     print(compact(checks))
     print(f"report: {report}")
     return 0 if all(c.ok for c in checks) else 1
+
+
+def cmd_gold(a) -> int:
+    from .gold import load_profile, make_profile, save_profile
+    from .lint import lint_text
+
+    f = Path(a.file).resolve()
+    proj = Project(f.parent)
+    edit, tl, issues = lint_text(f.read_text(), proj.load_ingest())
+    if tl is None or edit is None:
+        _print_issues(issues)
+        return 1
+    if a.check:
+        from .gold import check
+
+        prof = load_profile(a.check, proj.root)
+        if prof is None:
+            print(f"no profile '{a.check}'")
+            return 1
+        c = check(edit, tl, prof)
+        print(("PASS " if c.ok else "FAIL ") + "\n  ".join(c.lines))
+        return 0 if c.ok else 1
+    if not a.name:
+        print("give --name <profile> to write a gold profile, or --check <profile>")
+        return 2
+    prof = make_profile(a.name, f, edit, tl)
+    print(json.dumps(prof["gold"]))
+    print(f"profile: {save_profile(prof)}")
+    return 0
 
 
 def cmd_chapters(a) -> int:
@@ -557,7 +625,15 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--verify", action="store_true", help="check frames, -14 LUFS, <= -1 dBTP")
         if name == "render":
             p.add_argument("--otio", action="store_true", help="also write an OpenTimelineIO timeline")
+            p.add_argument("--stage", metavar="DIR", default=None, help="stage output via APFS cp -c (or --move)")
+            p.add_argument("--move", action="store_true", help="move instead of APFS CoW clone when --stage is set")
         p.set_defaults(fn=fn)
+
+    p = sub.add_parser("stage", help="move or APFS CoW-clone renders to *_READY_TO_UPLOAD/ (video only with a fresh ct qa PASS; writes <file>.qa.json)")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--to", required=True, help="destination folder (e.g. ../FRAMEVAULT_READY_TO_UPLOAD/...)")
+    p.add_argument("--move", action="store_true", help="move instead of APFS cp -c clone")
+    p.set_defaults(fn=cmd_stage)
 
     p = sub.add_parser("critique", help="mandatory before calling a cut done: weave, 3D keyframes, line->slam sync, score bleed")
     p.add_argument("file")
@@ -586,6 +662,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--package", help="upload package .md (default renders/yt/<stem>.md, else renders/yt/metadata.md)")
     p.add_argument("--render", action="store_true", help="render the final master first")
     p.set_defaults(fn=cmd_qa)
+    p = sub.add_parser("gold", help="measure an owner-approved cut into a gold profile (bands for ct qa G1), or --check a cut against one")
+    p.add_argument("file")
+    p.add_argument("--name", help="profile name to write, e.g. shade_on")
+    p.add_argument("--check", metavar="PROFILE", help="check this cut against a profile instead of writing one")
+    p.set_defaults(fn=cmd_gold)
     p = sub.add_parser("chapters", help="YouTube chapter lines (0:00 Label) from the chapter cards, for the package description")
     p.add_argument("file")
     p.add_argument("--opening", help="label of the 0:00 chapter (default: the hook title)")

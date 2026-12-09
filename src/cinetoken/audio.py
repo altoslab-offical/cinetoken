@@ -33,7 +33,9 @@ from .timeline import Timeline
 SR = 48000
 FADE_S = 0.006
 TARGET_LUFS = -14.0
-LIMIT_DBFS = -1.7  # sample-peak ceiling at 4x oversampling; leaves room for AAC overshoot
+LIMIT_DBFS = -1.7  # first-pass sample-peak ceiling at 4x oversampling
+TP_MAX = -1.0  # delivered true peak, measured on the AAC the viewer gets
+AAC_ARGS = ["-c:a", "aac", "-b:a", "320k", "-ar", "48000"]
 
 SFX_GAIN_DB = {
     "whoosh_fast": -15, "whoosh_heavy": -14, "hit_sub": -9, "braam": -11, "riser_short": -16, "riser_vacuum": -15,
@@ -248,10 +250,9 @@ def mix_graph(duration: float, bgm: Bgm | None, rig_name: str, has_bgm_input: bo
     return f"{voice};{fx};[2:a]aformat=sample_rates=48000:channel_layouts=stereo,apad[key];{bed};{duck};[v][bed][fx]amix=inputs=3:normalize=0:duration=first[out]"
 
 
-def master(pre: Path, out: Path) -> dict[str, float]:
-    meas = ffmpeg.loudness(pre)
-    gain = TARGET_LUFS - meas["I"] if np.isfinite(meas["I"]) else 0.0
-    limit = 10 ** (LIMIT_DBFS / 20)
+def _limit_pass(pre: Path, out: Path, gain: float, ceiling_db: float) -> dict[str, float]:
+    """Gain + loudness correction passes under one limiter ceiling."""
+    limit = 10 ** (ceiling_db / 20)
     res: dict[str, float] = {}
     for _ in range(3):
         ffmpeg.run(["-i", str(pre), "-af",
@@ -262,6 +263,38 @@ def master(pre: Path, out: Path) -> dict[str, float]:
             break
         gain += TARGET_LUFS - res["I"]  # limiter ate some level: correction pass
     res["gain_db"] = round(gain, 2)
+    return res
+
+
+def aac_true_peak(wav: Path) -> float:
+    """True peak of the AAC encode the render will deliver (AAC overshoots the PCM peak)."""
+    probe = wav.with_name(wav.stem + ".tp.m4a")
+    try:
+        ffmpeg.run(["-i", str(wav), *AAC_ARGS, str(probe)])
+        return ffmpeg.loudness(probe)["TP"]
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def master(pre: Path, out: Path) -> dict[str, float]:
+    """-14 LUFS with the highest limiter ceiling whose AAC encode still lands <= -1 dBTP.
+
+    Starts at LIMIT_DBFS and lowers the ceiling only by the overshoot actually measured
+    on the AAC, so dense mixes are not squashed by a fixed worst-case ceiling.
+    """
+    meas = ffmpeg.loudness(pre)
+    gain = TARGET_LUFS - meas["I"] if np.isfinite(meas["I"]) else 0.0
+    ceiling = LIMIT_DBFS
+    res: dict[str, float] = {}
+    for _ in range(4):
+        res = _limit_pass(pre, out, gain, ceiling)
+        gain = res["gain_db"]
+        tp = aac_true_peak(out)
+        res["TP_aac"] = round(tp, 2)
+        if not np.isfinite(tp) or tp <= TP_MAX - 0.1:
+            break
+        ceiling -= (tp - TP_MAX) + 0.2
+    res["ceiling_db"] = round(ceiling, 2)
     return res
 
 
@@ -344,7 +377,7 @@ def audio_key(tl: Timeline, ingest: Ingest, bgm: Bgm | None, rig: str, events: l
         "frames": tl.total_frames, "fps": tl.fps,
         "bgm": bgm.model_dump() if bgm else None, "bgm_file": bgm_file,
         "bgm_fp": Path(bgm_file).stat().st_mtime_ns if bgm_file else None,
-        "rig": rig, "chain": VOICE_CHAIN, "lim": LIMIT_DBFS,
+        "rig": rig, "chain": VOICE_CHAIN, "lim": LIMIT_DBFS, "master": "aac-tp-v1",
         "events": [(e.sample, round(e.start, 5), round(e.length, 5), round(e.gain_db, 3), round(e.rate, 5)) for e in events],
         "mutes": mutes, "quotes": [(q.media, fps.get(q.media), round(q.src_in, 5), round(q.dur, 5), round(q.tl_start, 5), q.stem, q.line) for q in tl.quotes],
         "stems": "htdemucs+hp90+room0.38/0.12",

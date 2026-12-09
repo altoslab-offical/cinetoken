@@ -36,7 +36,7 @@ from .project import assets_dir
 from .rigs import Rig, get_rig
 from .timeline import Layer, Piece, Timeline, VSeg
 
-VERSION = "seg-v2"
+VERSION = "seg-v4"
 MATTE_FRAC = 0.86
 
 
@@ -52,10 +52,10 @@ class Settings:
     def encode_args(self) -> list[str]:
         g = str(self.fps * 2)
         if self.encoder == "vt":
-            rate = ["-b:v", "1800k"] if self.mode == "preview" else ["-b:v", "16M", "-maxrate", "24M", "-bufsize", "32M"]
+            rate = ["-b:v", "1800k"] if self.mode == "preview" else ["-q:v", "84"]
             codec = ["-c:v", "h264_videotoolbox", "-profile:v", "high", *rate]
         else:
-            codec = ["-c:v", "libx264", "-preset", "veryfast" if self.mode == "preview" else "medium", "-crf", "28" if self.mode == "preview" else "18", "-profile:v", "high"]
+            codec = ["-c:v", "libx264", "-preset", "veryfast" if self.mode == "preview" else "medium", "-crf", "28" if self.mode == "preview" else "16", "-profile:v", "high"]
         return [*codec, "-g", g, "-bf", "0", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-video_track_timescale", str(self.fps * 512)]
 
 
@@ -74,7 +74,8 @@ def settings_for(tl: Timeline, mode: str, encoder: str | None = None) -> Setting
 def lut_path(rig: Rig) -> Path | None:
     if rig.name == "identity":
         return None
-    p = assets_dir() / "luts" / f"{rig.name}.cube"
+    gh = hashlib.sha1(repr(rig.grade).encode()).hexdigest()[:8]
+    p = assets_dir() / "luts" / f"{rig.name}_{gh}.cube"
     if not p.exists():
         write_cube(p, rig.grade, rig.name)
     return p
@@ -105,34 +106,52 @@ def piece_frames(pieces: list[Piece], frames: int, fps: int) -> list[int]:
     return out
 
 
-def canvas(layer: Layer, s: Settings) -> tuple[int, int, bool, bool]:
-    """(content w, h, matte?, split?) for a layer at these settings."""
-    move, mods = camera.split_chain(layer.cam)
+def _box_layout(layer: Layer, s: Settings) -> tuple[int, int, int, int, str, bool]:
+    """(content w, h, x, y, box_kind, split) where box_kind is '', 'matte', or 'cinema_box'."""
+    _, mods = camera.split_chain(layer.cam)
     split = bool(layer.pieces2)
-    if "matte" in mods and not split:
+    if split:
+        return s.width, s.height, 0, 0, "", True
+    if "cinema_box" in mods and s.height > s.width:
+        a = min(max(layer.pieces[0].aspect or (16 / 9), 1.55), 1.85)
+        cw = _even(s.width * 0.84)
+        ch = _even(cw / a)
+        x = _even((s.width - cw) / 2)
+        y = _even(s.height * 0.18)
+        return cw, ch, x, y, "cinema_box", False
+    if "matte" in mods:
         a = layer.pieces[0].aspect or s.width / s.height
         fw = _even(min(s.width * MATTE_FRAC, s.height * MATTE_FRAC * a))
-        return fw, _even(fw / a), True, False
-    return s.width, s.height, False, split
+        fh = _even(fw / a)
+        return fw, fh, (s.width - fw) // 2, (s.height - fh) // 2, "matte", False
+    return s.width, s.height, 0, 0, "", False
 
 
-def _matte_assets(s: Settings, fw: int, fh: int) -> tuple[Path, Path]:
+def canvas(layer: Layer, s: Settings) -> tuple[int, int, bool, bool]:
+    """(content w, h, boxed?, split?) for a layer at these settings."""
+    cw, ch, _, _, box_kind, split = _box_layout(layer, s)
+    return cw, ch, bool(box_kind), split
+
+
+def _matte_assets(s: Settings, fw: int, fh: int, y: int | None = None, radius_frac: float = 0.014) -> tuple[Path, Path]:
     from PIL import Image, ImageDraw, ImageFilter
 
     d = assets_dir() / "matte"
     d.mkdir(parents=True, exist_ok=True)
-    r = max(2, round(s.height * 0.014))
+    r = max(2, round(s.height * radius_frac))
+    x = (s.width - fw) // 2
+    oy = ((s.height - fh) // 2) if y is None else y
     mask = d / f"mask_{fw}x{fh}_r{r}.png"
-    shadow = d / f"shadow_{s.width}x{s.height}_{fw}x{fh}.png"
+    shadow = d / f"shadow_{s.width}x{s.height}_{fw}x{fh}_y{oy}_r{r}.png"
     if not mask.exists():
         im = Image.new("L", (fw, fh), 0)
         ImageDraw.Draw(im).rounded_rectangle([0, 0, fw - 1, fh - 1], radius=r, fill=255)
         im.save(mask)
     if not shadow.exists():
         im = Image.new("RGBA", (s.width, s.height), (0, 0, 0, 0))
-        x, y = (s.width - fw) // 2, (s.height - fh) // 2 + round(s.height * 0.012)
-        ImageDraw.Draw(im).rounded_rectangle([x, y, x + fw, y + fh], radius=r, fill=(0, 0, 0, 170))
-        im.filter(ImageFilter.GaussianBlur(s.height * 0.022)).save(shadow)
+        sy = oy + round(s.height * 0.010)
+        ImageDraw.Draw(im).rounded_rectangle([x, sy, x + fw, sy + fh], radius=r, fill=(0, 0, 0, 185))
+        im.filter(ImageFilter.GaussianBlur(s.height * 0.020)).save(shadow)
     return mask, shadow
 
 
@@ -168,7 +187,7 @@ def _stream(g: _Graph, pieces: list[Piece], frames: int, cw: int, ch: int, s: Se
         bars = f"crop={p.crop}," if p.crop and p.kind != "color" else ""
         hold = f"tpad=start_mode=clone:start_duration={p.hold:.6f}," if p.hold > 0 else ""
         g.chains.append(
-            f"[{i}:v]{pre}{bars}scale={cw}:{ch}:force_original_aspect_ratio=increase:flags=bicubic+accurate_rnd+full_chroma_int"
+            f"[{i}:v]{pre}{bars}scale={cw}:{ch}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int"
             f":in_color_matrix={_matrix(p, ch)}:out_color_matrix=bt709:out_range=tv,"
             f"crop={cw}:{ch},setsar=1,fps={fps},format=yuv420p,{hold}"
             f"tpad=stop_mode=clone:stop_duration={max(2.0, p.span):.3f},trim=end_frame={n},setpts=PTS-STARTPTS[{lab}{k}]"
@@ -184,42 +203,45 @@ def _stream(g: _Graph, pieces: list[Piece], frames: int, cw: int, ch: int, s: Se
 def layer_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab: str) -> str:
     """Add one layer to the graph; returns the label of its graded RGB24 output."""
     W, H = s.width, s.height
-    cw, ch, matte, split = canvas(layer, s)
+    cw, ch, x, y, box_kind, split = _box_layout(layer, s)
     if split:
-        hw = _even((W - round(W * 0.006)) / 2)
+        hw = _even(W / 2)
         left = _stream(g, layer.pieces, frames, hw, H, s, f"{lab}l")
-        right = _stream(g, layer.pieces2, frames, hw, H, s, f"{lab}r")
-        g.chains.append(f"{left}pad=w={W - hw}:h={H}:x=0:y=0:color=black[{lab}lp];[{lab}lp]{right}hstack=2[{lab}raw]")
+        right = _stream(g, layer.pieces2, frames, W - hw, H, s, f"{lab}r")
+        g.chains.append(f"{left}{right}hstack=2,drawbox=x={hw - 1}:y=0:w=2:h={H}:color=black:t=fill[{lab}raw]")
         raw = f"[{lab}raw]"
     else:
         raw = _stream(g, layer.pieces, frames, cw, ch, s, f"{lab}s")
     cam = camera.filter_chain(layer.cam, layer.shot_dur, cw, ch, layer.t0) or "null"
-    if matte:
-        mask, shadow = _matte_assets(s, cw, ch)
+    if box_kind:
+        is_cbox = box_kind == "cinema_box"
+        mask, shadow = _matte_assets(s, cw, ch, y=y, radius_frac=0.003 if is_cbox else 0.014)
         mi = g.input(["-loop", "1", "-framerate", str(s.fps), "-t", f"{frames / s.fps + 1:.3f}", "-i", str(mask)])
         si = g.input(["-loop", "1", "-framerate", str(s.fps), "-t", f"{frames / s.fps + 1:.3f}", "-i", str(shadow)])
-        x, y = (W - cw) // 2, (H - ch) // 2
+        bg_fil = "colorchannelmixer=rr=0.26:gg=0.26:bb=0.26,eq=saturation=0.45:brightness=0.02" if is_cbox else "eq=brightness=-0.09:saturation=0.75"
+        bg_sig = H * (0.034 if is_cbox else 0.028)
+        border = f",drawbox=x={max(0, x - 1)}:y={max(0, y - 1)}:w={cw + 2}:h={ch + 2}:color=0xEFECE4@0.22:t=1" if is_cbox else ""
         g.chains.append(
             f"{raw}{cam},split=2[{lab}fg0][{lab}bg0];"
-            f"[{lab}bg0]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma={H * 0.028:.1f},eq=brightness=-0.09:saturation=0.75[{lab}bg1];"
+            f"[{lab}bg0]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma={bg_sig:.1f},{bg_fil}[{lab}bg1];"
             f"[{mi}:v]format=gray,fps={s.fps}[{lab}mk];[{lab}fg0][{lab}mk]alphamerge[{lab}fg];"
             f"[{si}:v]fps={s.fps}[{lab}sh];[{lab}bg1][{lab}sh]overlay=0:0:format=auto:shortest=1[{lab}bg2];"
-            f"[{lab}bg2][{lab}fg]overlay={x}:{y}:format=auto:shortest=1,format=yuv420p[{lab}c]"
+            f"[{lab}bg2][{lab}fg]overlay={x}:{y}:format=auto:shortest=1{border},format=yuv420p[{lab}c]"
         )
     else:
         g.chains.append(f"{raw}{cam}[{lab}c]")
     lp = lut_path(rig)
     if lp:
         lut_file = str(lp).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
-        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=rgb24,lut3d=file='{lut_file}':interp={s.lut_interp}[{lab}g]")
+        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24,lut3d=file='{lut_file}':interp={s.lut_interp}[{lab}g]")
     else:
-        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=rgb24[{lab}g]")
+        g.chains.append(f"[{lab}c]scale=in_color_matrix=bt709:in_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24[{lab}g]")
     return f"[{lab}g]"
 
 
 def _tail(rig: Rig) -> str:
     """Look applied after the grade, identical for body and transition segments."""
-    t = ["scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p"]
+    t = ["scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"]
     if rig.grain > 0:
         t.append(f"noise=c0s={max(1, round(rig.grain * 100))}:c0f=t")
     if rig.vignette > 0:
@@ -478,21 +500,34 @@ def render_video(tl: Timeline, ingest: Ingest, s: Settings, cache: Path, workers
             raise ffmpeg.FFmpegError(f"segment r{v.row} ({v.kind}): expected {v.frames} frames, got {got}")
         tmp.replace(p)
 
-    n = workers or max(1, min(4, (os.cpu_count() or 4) // 3))
+    n = workers or max(1, min(6, (os.cpu_count() or 6) // 2))
     with ThreadPoolExecutor(max_workers=n) as ex:
         list(ex.map(work, prepared))  # re-raises the first failure
     stats.seconds = time.time() - t0
     return paths, stats
 
 
-def concat(paths: list[Path], audio: Path, out: Path) -> None:
+def concat(paths: list[Path], audio: Path, out: Path, *, subs_overlay: tuple[Path, int] | None = None, s: Settings | None = None) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     lst = out.with_suffix(".concat.txt")
     lst.write_text("".join(f"file '{str(p).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n" for p in paths))
     tmp = out.with_name(out.stem + ".part" + out.suffix)
     try:
-        ffmpeg.run(["-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(audio), "-map", "0:v", "-map", "1:a",
-                    "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-movflags", "+faststart", str(tmp)])
+        if subs_overlay is not None:
+            sub_cat, band_y = subs_overlay
+            fps = s.fps if s is not None else 24
+            vcodec = s.encode_args() if s is not None else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"]
+            ffmpeg.run([
+                "-f", "concat", "-safe", "0", "-i", str(lst),
+                "-i", str(audio),
+                "-f", "concat", "-safe", "0", "-i", str(sub_cat),
+                "-filter_complex", f"[2:v]fps={fps},format=rgba[sub];[0:v][sub]overlay=0:{band_y}:eof_action=pass:shortest=1,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vout]",
+                "-map", "[vout]", "-map", "1:a",
+                *vcodec, "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-movflags", "+faststart", str(tmp),
+            ])
+        else:
+            ffmpeg.run(["-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(audio), "-map", "0:v", "-map", "1:a",
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-movflags", "+faststart", str(tmp)])
         tmp.replace(out)
     finally:
         lst.unlink(missing_ok=True)

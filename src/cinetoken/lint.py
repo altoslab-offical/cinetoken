@@ -24,7 +24,7 @@ from .timeline import Timeline, compile_timeline
 
 STILL_CAMS = {"static", "punch_115", "punch_130"}
 PLAIN_CUTS = {"hard", "j", "l", "smash"}
-ANALYSIS_MG = {"spotlight", "split_2x", "quote_card", "palette_bar", "plot_timeline", "chapter_card"}
+ANALYSIS_MG = {"spotlight", "split_2x", "quote_card", "palette_bar", "plot_timeline", "chapter_card", "motif_compare", "rule_counter"}
 CLEARED = {"public_domain", "cc0", "owned", "licensed"}
 CLIP_CAP = 4.5
 QUOTE_CAP = 2.5
@@ -50,6 +50,73 @@ def lint_text(text: str, ingest: Ingest | None) -> tuple[Edit | None, Timeline |
 def _sorted(issues: list[Issue]) -> list[Issue]:
     order = {"E": 0, "W": 1, "I": 2}
     return sorted(issues, key=lambda i: (order[i.level], i.row, i.code))
+
+
+def _check_transitions(edit: Edit, tl: Timeline, out: list[Issue]) -> None:
+    """Audit transition ratio, rig spacing, and Marvel consecutive-FX rotation."""
+    n = len(edit.shots)
+    fx = [s for s in edit.shots[1:] if s.cut.kind not in PLAIN_CUTS]
+    run_kind, run_len = None, 0
+    for s in edit.shots[1:]:
+        k = s.cut.kind
+        if k in PLAIN_CUTS:
+            run_kind, run_len = None, 0
+            continue
+        run_len = run_len + 1 if k == run_kind else 1
+        run_kind = k
+        if run_len == 3:
+            out.append(Issue("W103", "same transition 3x in a row", row=s.row, field="cut", value=k))
+    if n > 1 and len(fx) / (n - 1) > 0.3:
+        out.append(Issue("W103", f"{len(fx)}/{n - 1} cuts are effects (>30%)", hints=["prefer hard/j/l; save effects for section changes"]))
+
+    if edit.rig in ("shade_on_essay_v2", "framevault_essay_v2", "cinemastix_3a_noir") and edit.aspect != "9:16":
+        flashy = {"glitch_rgb", "whip_l", "whip_r", "zoom_in", "burn_fade", "flash_cut"}
+        last_fx_t = -999.0
+        for i, s in enumerate(edit.shots[1:], 1):
+            t_cut = tl.shot_frames[i][0] / max(tl.fps, 1)
+            if s.cut.kind == "glitch_rgb":
+                out.append(Issue("W112", "glitch_rgb jars immersion in a film-school essay", row=s.row, field="cut", value="glitch_rgb", hints=["hard", "j0.35", "dip_black"]))
+            elif s.cut.kind in flashy and (t_cut - last_fx_t) < 30.0:
+                out.append(Issue("W112", f"{s.cut.kind} too close to previous effect cut (<30s)", row=s.row, field="cut", value=s.cut.kind, hints=["use hard/j0.35/l0.30"]))
+            if s.cut.kind in flashy:
+                last_fx_t = t_cut
+
+    if edit.rig in ("shade_on_marvel_v3", "framevault_marvel_v3"):
+        prev_fx = None
+        for s in edit.shots[1:]:
+            k = s.cut.kind
+            if k in PLAIN_CUTS:
+                continue
+            if k == prev_fx:
+                out.append(Issue("W113", f"same effect transition '{k}' twice in a row", row=s.row, field="cut", value=k,
+                                 hints=["choose by the beat: trailer_slam = reveal, whip_streak = escalation, shadow_dissolve = time/mood shift; never by rotation"]))
+            prev_fx = k
+
+
+def _check_mechanical(edit: Edit, tl: Timeline, out: list[Issue]) -> None:
+    """W114 moves/transitions on a fixed cycle (a builder's x[i % n]); W116 the same footage shown twice."""
+    from .camera import split_chain
+    from .gold import period, reused_footage
+
+    cams = [split_chain(s.cam)[0] for s in edit.shots if not s.vis.line]
+    fx = [s.cut.kind for s in edit.shots[1:] if s.cut.kind not in PLAIN_CUTS]
+    for what, seq in (("camera moves", cams), ("effect transitions", fx)):
+        p = period(seq)
+        if p:
+            out.append(Issue("W114", f"{what} repeat on a fixed {p}-step cycle", field="cam" if what.startswith("camera") else "cut",
+                             hints=["pick each by what the shot does (hook, reveal, line, breather), not by rotation"]))
+    for q in tl.quotes:  # W117: the narrator talks over an actor (j/l cut or a quote laid on a VO shot)
+        for r in tl.voice:
+            if not r.src:
+                continue
+            ov = min(q.tl_start + q.dur, r.tl_start + r.dur) - max(q.tl_start, r.tl_start)
+            if ov > 0.15:
+                out.append(Issue("W117", f"narration overlaps the movie {'line' if q.line else 'quote'} by {ov:.2f}s: two voices at once",
+                                 row=q.row, field="at", hints=["end the VO before the line (hard cut, not j/l), or move the quote to a gap _~N row"]))
+                break
+    for first, row, media, ov in reused_footage(tl):
+        out.append(Issue("W116", f"{media} footage already shown at r{first} ({ov:.1f}s overlap)", row=row, field="vis",
+                         hints=["move the in-point past the earlier use, or pick another shot with ct find"]))
 
 
 def craft_checks(edit: Edit, tl: Timeline) -> list[Issue]:
@@ -90,20 +157,8 @@ def craft_checks(edit: Edit, tl: Timeline) -> list[Issue]:
     if len(hook) >= 2 and statistics.fmean(hook) > rig.hook_asl:
         out.append(Issue("W120", f"first 15s ASL {statistics.fmean(hook):.1f}s > {rig.hook_asl:g}s hook target", hints=["split the opening into 1.8-2.8s beats"]))
 
-    # W103: transition overuse
-    fx = [s for s in edit.shots[1:] if s.cut.kind not in PLAIN_CUTS]
-    run_kind, run_len = None, 0
-    for s in edit.shots[1:]:
-        k = s.cut.kind
-        if k in PLAIN_CUTS:
-            run_kind, run_len = None, 0
-            continue
-        run_len = run_len + 1 if k == run_kind else 1
-        run_kind = k
-        if run_len == 3:
-            out.append(Issue("W103", "same transition 3x in a row", row=s.row, field="cut", value=k))
-    if n > 1 and len(fx) / (n - 1) > 0.3:
-        out.append(Issue("W103", f"{len(fx)}/{n - 1} cuts are effects (>30%)", hints=["prefer hard/j/l; save effects for section changes"]))
+    _check_transitions(edit, tl, out)
+    _check_mechanical(edit, tl, out)
 
     # W104: sfx density (beds excluded)
     n_sfx = sum(1 for s in edit.shots for x in s.sfx if not x.name.startswith("amb_"))

@@ -21,7 +21,7 @@ from . import catalog
 from .issues import Issue
 from .model import Anchor, Bgm, Cut, Edit, Mg, Sfx, Shot, VisRef
 
-META_KEYS = {"v", "title", "rig", "aspect", "fps", "pace", "bgm", "drop", "guard", "look", "stage_3d", "mode", "vo", "score"}
+META_KEYS = {"v", "title", "rig", "aspect", "fps", "pace", "burn_subs", "gold", "bgm", "drop", "guard", "look", "stage_3d", "mode", "vo", "score"}
 META_ALIASES = {"fair_use_guard": "guard", "version": "v", "stage": "stage_3d", "stage3d": "stage_3d"}
 REQUIRED_FIELDS = ("at", "vis", "cam", "cut")
 OPTIONAL_FIELDS = ("mg", "sfx")
@@ -194,6 +194,16 @@ def parse(text: str) -> tuple[Edit | None, list[Issue]]:
                 edit.pace = val  # type: ignore[assignment]
             else:
                 issues.append(Issue("E001", "unknown pace", field="pace", value=val, hints=["tight", "natural"]))
+        elif k == "gold":
+            if re.fullmatch(r"[A-Za-z0-9_\-]+", val or ""):
+                edit.gold = val
+            else:
+                issues.append(Issue("E001", "gold must be a profile name (letters, digits, _ -)", field="gold", value=val))
+        elif k == "burn_subs":
+            if val in ("none", "cinema", "trailer"):
+                edit.burn_subs = val  # type: ignore[assignment]
+            else:
+                issues.append(Issue("E001", "unknown burn_subs", field="burn_subs", value=val, hints=["none", "cinema", "trailer"]))
         elif k == "guard":
             if val in ("strict", "rights", "off"):
                 edit.guard = val  # type: ignore[assignment]
@@ -358,7 +368,8 @@ def parse_cam(s: str) -> tuple[str | None, list[Issue]]:
     if issues:
         return None, issues
     move = moves[0] if moves else "static"
-    chain = (["matte"] if "matte" in mods else []) + [move] + [m for m in ("dutch_3deg", "shake_hit") if m in mods]
+    prefix = [m for m in ("cinema_box", "matte") if m in mods]
+    chain = prefix + [move] + [m for m in ("dutch_3deg", "shake_hit") if m in mods]
     return "+".join(chain), []
 
 
@@ -531,6 +542,10 @@ def emit(edit: Edit) -> str:
     if edit.title:
         lines.append(f"title: {_q(edit.title)}")
     lines += [f"rig: {edit.rig}", f'aspect: "{edit.aspect}"', f"fps: {edit.fps}", f"pace: {edit.pace}", f"guard: {edit.guard}"]
+    if edit.burn_subs != "none":
+        lines.append(f"burn_subs: {edit.burn_subs}")
+    if edit.gold:
+        lines.append(f"gold: {edit.gold}")
     if edit.mode != "cinema-essay":
         lines.append(f"mode: {edit.mode}")
     if edit.stage_3d != "darkroom_fog_v1":

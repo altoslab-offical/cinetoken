@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import ffmpeg
+from . import captions, ffmpeg
 from .audio import render_audio
 from .issues import Issue, has_errors
 from .lint import lint_text
@@ -43,7 +43,10 @@ def build(project: Project, text: str, mode: str, *, encoder: str | None = None,
     audio, astats = render_audio(tl, ingest, edit, project.cache)
     log(f"  audio: {'cached' if astats['cached'] else 'mixed'} sfx={astats.get('sfx', 0)} quotes={astats.get('quotes', 0)} I={astats['I']:.1f} LUFS TP={astats['TP']:.1f} dBFS ({time.time() - t1:.1f}s)")
     out = project.renders / (out_name or f"{mode}.mp4")
-    concat(paths, audio, out)
+    subs_overlay = None
+    if edit.burn_subs != "none":
+        subs_overlay = captions.render_overlay(edit, tl, ingest, edit.burn_subs, s.width, s.height, project.cache / f"subs_{out.stem}_{edit.burn_subs}")
+    concat(paths, audio, out, subs_overlay=subs_overlay, s=s)
     sheets: list[Path] = []
     if mode == "preview":
         sheets = contact_sheets(out, tl, edit, project.renders / "sheets")

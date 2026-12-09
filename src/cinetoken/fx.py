@@ -40,36 +40,51 @@ def dip(A, B, p, rng, color=0.0):
     return color * (1 - e) + B * e
 
 
-def whip(A, B, p, rng, direction=-1, taps=12):
-    """Both frames slide as one strip; blur = average over the frame's shutter interval."""
+def whip(A, B, p, rng, direction=-1, taps=14):
+    """Both frames slide as one strip with high-velocity shutter blur and subtle seam dip."""
     H, W, _ = A.shape
     strip = np.concatenate([A, B], axis=1) if direction < 0 else np.concatenate([B, A], axis=1)
     acc = np.zeros_like(A)
-    dp = 0.5 / 10  # shutter: half of a frame interval at ~10 frames per whip
+    dp = 0.65 / 8  # wide motion-blur shutter window
     for k in range(taps):
         q = min(max(p + (k / (taps - 1) - 0.5) * dp * 2, 0.0), 1.0)
         o = int(round(ease_inout_quint(q) * W))
         if direction > 0:
             o = W - o
         acc += strip[:, o : o + W]
-    return acc / taps
+    seam_dip = 1.0 - 0.16 * np.exp(-((p - 0.5) / 0.14) ** 2)
+    return np.clip((acc / taps) * seam_dip, 0.0, 1.0)
 
 
-def zoom_in(A, B, p, rng, taps=8):
+def zoom_in(A, B, p, rng, taps=10):
     import cv2
 
     H, W, _ = A.shape
     e = ease_inout_quint(p)
-    src, s0 = (A, 1 + 0.6 * e) if e < 0.5 else (B, 1.6 - 0.6 * e)
-    strength = np.sin(np.pi * e) * 0.18
+    # Always scale >= 1.0 with BORDER_REPLICATE so edges never reflect/tile into the frame
+    if e < 0.5:
+        src = A
+        s0 = 1.0 + 0.36 * (e * 2.0)
+    else:
+        src = B
+        s0 = 1.0 + 0.36 * ((1.0 - e) * 2.0)
+    spread = (s0 - 1.0) * 0.28
     acc = np.zeros_like(A)
     for k in range(taps):
-        s = s0 * (1 + strength * k / taps)
+        s = max(1.0, s0 + spread * (k / max(taps - 1, 1) - 0.5))
         M = np.float32([[s, 0, (1 - s) * W / 2], [0, s, (1 - s) * H / 2]])
-        acc += cv2.warpAffine(src, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        acc += cv2.warpAffine(src, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     out = acc / taps
-    flash = np.exp(-((e - 0.5) / 0.08) ** 2) * 0.25
+    flash = np.exp(-((e - 0.5) / 0.07) ** 2) * 0.18
     return np.clip(out + flash, 0, 1)
+
+
+def flash_cut(A, B, p, rng):
+    """Brief warm optical halation flash for trailer hits and reveal beats."""
+    base = A if p < 0.42 else B
+    flash = np.exp(-((p - 0.42) / 0.14) ** 2) * 0.65
+    tint = np.float32([1.0, 0.94, 0.84])
+    return np.clip(base + flash * tint * (1.0 - base * 0.45), 0.0, 1.0)
 
 
 def luma_fade(A, B, p, rng):
@@ -115,6 +130,253 @@ def glitch_rgb(A, B, p, rng):
     return out
 
 
+def speed_whip(A, B, p, rng, direction=-1, taps=16):
+    """Marvel kinetic speed-ramp whip with directional motion-streak blur and micro-chroma punch."""
+    import cv2
+
+    H, W, _ = A.shape
+    strip = np.concatenate([A, B], axis=1) if direction < 0 else np.concatenate([B, A], axis=1)
+    acc = np.zeros_like(A)
+    dp = 0.72 / 8
+    for k in range(taps):
+        q = min(max(p + (k / (taps - 1) - 0.5) * dp * 2, 0.0), 1.0)
+        ramp = 4 * q**3 if q < 0.5 else 1 - (-2 * q + 2) ** 3 / 2
+        o = int(round(ramp * W))
+        if direction > 0:
+            o = W - o
+        acc += strip[:, o : o + W]
+    out = acc / taps
+    vel = float(np.sin(np.pi * min(max(p, 0.0), 1.0)) ** 2)
+    kx = max(1, int(round(W * 0.06 * vel)) | 1)
+    if kx > 1:
+        out = cv2.blur(out, (kx, 1), borderType=cv2.BORDER_REPLICATE)
+    sz = 1.0 + 0.08 * vel
+    if sz > 1.001:
+        M = np.float32([[sz, 0, (1 - sz) * W / 2], [0, sz, (1 - sz) * H / 2]])
+        out = cv2.warpAffine(out, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    shift = int(round(max(1, W * 0.0025) * vel))
+    if shift > 0 and shift < W:
+        r = out[..., 0].copy()
+        b = out[..., 2].copy()
+        out[:, shift:, 0] = r[:, :-shift]
+        out[:, :shift, 0] = r[:, :1]
+        out[:, :-shift, 2] = b[:, shift:]
+        out[:, -shift:, 2] = b[:, -1:]
+    pop = 1.0 + 0.14 * np.exp(-((p - 0.5) / 0.16) ** 2)
+    return np.clip(out * pop, 0.0, 1.0)
+
+
+def comic_wipe(A, B, p, rng):
+    """Spider-Verse diagonal comic-gutter slash wipe with gold trailing ink accent."""
+    if p <= 0.0:
+        return A
+    if p >= 1.0:
+        return B
+    H, W, _ = A.shape
+    e = ease_inout_quint(p)
+    x = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :]
+    y = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None]
+    diag = x * 0.72 + y * 0.28
+    front = 1.24 * e - 0.12
+    mask_b = (1.0 - _smooth(front - 0.012, front + 0.012, diag))[..., None]
+    base = A * (1.0 - mask_b) + B * mask_b
+    # Crisp charcoal comic gutter + warm gold leading highlight faded cleanly at endpoints
+    edge_env = float(np.sin(np.pi * min(max(p, 0.0), 1.0)))
+    gutter = (np.exp(-(((diag - front) / 0.016) ** 2)) * edge_env)[..., None]
+    gold_edge = (np.exp(-(((diag - (front - 0.022)) / 0.008) ** 2)) * edge_env)[..., None]
+    gold = np.float32([0.90, 0.66, 0.24])
+    return np.clip(base * (1.0 - gutter * 0.92) + gold_edge * gold * 0.95, 0.0, 1.0)
+
+
+def luma_wipe(A, B, p, rng):
+    """Directional feathered light-sweep wipe for psychological shifts."""
+    if p <= 0.0:
+        return A
+    if p >= 1.0:
+        return B
+    H, W, _ = A.shape
+    e = ease_inout(p)
+    x = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :]
+    y = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None]
+    sweep = x * 0.80 + y * 0.20
+    front = 1.28 * e - 0.14
+    mask_b = (1.0 - _smooth(front - 0.11, front + 0.11, sweep))[..., None]
+    crest = np.exp(-(((sweep - front) / 0.065) ** 2))[..., None]
+    warm = np.float32([1.0, 0.91, 0.72])
+    return np.clip(A * (1.0 - mask_b) + B * mask_b + crest * warm * 0.28 * np.sin(np.pi * p), 0.0, 1.0)
+
+
+def match_cut(A, B, p, rng, taps=8):
+    """Fast optical match-cut bridge: 8-tap radial zoom-blur punch into brief warm crest."""
+    import cv2
+
+    H, W, _ = A.shape
+    e = ease_inout(p)
+    src = A if e < 0.5 else B
+    s0 = 1.0 + 0.24 * (e * 2.0 if e < 0.5 else (1.0 - e) * 2.0)
+    spread = (s0 - 1.0) * 0.26
+    acc = np.zeros_like(A)
+    for k in range(taps):
+        s = max(1.0, s0 + spread * (k / max(taps - 1, 1) - 0.5))
+        M = np.float32([[s, 0, (1 - s) * W / 2], [0, s, (1 - s) * H / 2]])
+        acc += cv2.warpAffine(src, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    warped = acc / taps
+    bridge = np.exp(-((p - 0.5) / 0.11) ** 2) * 0.42
+    tint = np.float32([1.0, 0.95, 0.86])
+    return np.clip(warped + bridge * tint * (1.0 - warped * 0.4), 0.0, 1.0)
+
+
+def trailer_slam(A, B, p, rng, taps=8):
+    """IMAX trailer impact slam: outgoing zoom blur -> deep blackout dip -> snapping settle."""
+    import cv2
+
+    H, W, _ = A.shape
+    p = min(max(float(p), 0.0), 1.0)
+    if p < 0.46:
+        t = ease_inout_quint(p / 0.46)
+        s0 = 1.0 + 0.18 * t
+        src = A
+        dy = 0.0
+    else:
+        t = 1.0 - (1.0 - min(max((p - 0.46) / 0.54, 0.0), 1.0)) ** 4
+        s0 = 1.0 + 0.15 * (1.0 - t)
+        src = B
+        u = (p - 0.46) / 0.54
+        dy = float(np.sin(np.pi * u) * np.exp(-5.0 * u) * max(1, H // 180))
+
+    spread = (s0 - 1.0) * 0.24
+    acc = np.zeros_like(A)
+    for k in range(taps):
+        s = max(1.0, s0 + spread * (k / max(taps - 1, 1) - 0.5))
+        M = np.float32([[s, 0, (1 - s) * W / 2], [0, s, (1 - s) * H / 2 + dy]])
+        acc += cv2.warpAffine(src, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    out = acc / taps
+    black_dip = 1.0 - 0.97 * float(np.exp(-((p - 0.46) / 0.11) ** 4))
+    kick = float(np.exp(-((p - 0.59) / 0.08) ** 2)) * 0.18
+    tint = np.float32([1.0, 0.92, 0.78])
+    return np.clip(out * black_dip + kick * tint * (1.0 - out * 0.4), 0.0, 1.0)
+
+
+def trailer_zoom(A, B, p, rng, taps=14):
+    """Aggressive 14-tap optical zoom-blur punch through the cut with radial RGB dispersion."""
+    import cv2
+
+    H, W, _ = A.shape
+    p = min(max(float(p), 0.0), 1.0)
+    e = ease_inout_quint(p)
+    if e < 0.5:
+        src = A
+        s0 = 1.0 + 0.72 * (e * 2.0)
+    else:
+        src = B
+        s0 = 1.0 + 0.62 * ((1.0 - e) * 2.0)
+    spread = (s0 - 1.0) * 0.30
+    acc = np.zeros_like(A)
+    for k in range(taps):
+        s = max(1.0, s0 + spread * (k / max(taps - 1, 1) - 0.5))
+        M = np.float32([[s, 0, (1 - s) * W / 2], [0, s, (1 - s) * H / 2]])
+        acc += cv2.warpAffine(src, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    out = acc / taps
+
+    vel = float(np.sin(np.pi * p) ** 2)
+    disp = 0.028 * vel
+    if disp > 0.002:
+        sr, sb = 1.0 + disp, 1.0 / (1.0 + disp)
+        Mr = np.float32([[sr, 0, (1 - sr) * W / 2], [0, sr, (1 - sr) * H / 2]])
+        Mb = np.float32([[sb, 0, (1 - sb) * W / 2], [0, sb, (1 - sb) * H / 2]])
+        out[..., 0] = cv2.warpAffine(out[..., 0], Mr, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        out[..., 2] = cv2.warpAffine(out[..., 2], Mb, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    bloom = float(np.exp(-((p - 0.5) / 0.09) ** 2)) * 0.28
+    tint = np.float32([1.0, 0.90, 0.70]) * bloom
+    return np.clip(1.0 - (1.0 - out) * (1.0 - tint), 0.0, 1.0)
+
+
+def anamorphic_flash(A, B, p, rng):
+    """35mm optical anamorphic lens-flare streak + 2-frame exposure swell + film-gate jolt."""
+    import cv2
+
+    H, W, _ = A.shape
+    p = min(max(float(p), 0.0), 1.0)
+    base = A if p < 0.46 else B
+    if 0.41 <= p <= 0.52:
+        jolt = float(np.sin(p * 75.0) * max(1, H // 240))
+        M = np.float32([[1.0, 0.0, 0.0], [0.0, 1.0, jolt]])
+        base = cv2.warpAffine(base, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    env = float(np.exp(-((p - 0.46) / 0.11) ** 2))
+    if env < 0.002:
+        return base
+    yn = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None]
+    xn = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :]
+    vy = np.exp(-((yn - 0.48) / 0.032) ** 2) + 0.35 * np.exp(-((yn - 0.48) / 0.13) ** 2)
+    hx = np.exp(-((xn - 0.50) / 0.58) ** 2)
+    streak = (vy * hx)[..., None] * (0.85 * env) + 0.28 * env
+    glow = np.clip(streak * np.float32([1.0, 0.84, 0.56]), 0.0, 0.96)
+    return np.clip(1.0 - (1.0 - base) * (1.0 - glow), 0.0, 1.0)
+
+
+def whip_streak(A, B, p, rng, direction=-1, taps=14):
+    """Physical camera whip-pan with velocity-coupled horizontal streak blur and 1.14x optical squeeze."""
+    import cv2
+
+    H, W, _ = A.shape
+    p = min(max(float(p), 0.0), 1.0)
+    strip = np.concatenate([A, B], axis=1) if direction < 0 else np.concatenate([B, A], axis=1)
+    acc = np.zeros_like(A)
+    dp = 0.68 / 8
+    for k in range(taps):
+        q = min(max(p + (k / (taps - 1) - 0.5) * dp * 2, 0.0), 1.0)
+        o = int(round(ease_inout_quint(q) * W))
+        if direction > 0:
+            o = W - o
+        acc += strip[:, o : o + W]
+    out = acc / taps
+
+    vel = float(np.sin(np.pi * p) ** 2)
+    kx = max(1, int(round(W * 0.12 * vel)) | 1)
+    if kx > 1:
+        out = cv2.blur(out, (kx, 1), borderType=cv2.BORDER_REPLICATE)
+    sz = 1.0 + 0.14 * vel
+    if sz > 1.001:
+        M = np.float32([[sz, 0, (1 - sz) * W / 2], [0, sz, (1 - sz) * H / 2]])
+        out = cv2.warpAffine(out, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    shift = int(round(max(1, W * 0.004) * vel))
+    if shift > 0 and shift < W:
+        r = out[..., 0].copy()
+        b = out[..., 2].copy()
+        out[:, shift:, 0] = r[:, :-shift]
+        out[:, :shift, 0] = r[:, :1]
+        out[:, :-shift, 2] = b[:, shift:]
+        out[:, -shift:, 2] = b[:, -1:]
+    seam_dip = 1.0 - 0.18 * float(np.exp(-((p - 0.5) / 0.14) ** 2))
+    return np.clip(out * seam_dip, 0.0, 1.0)
+
+
+def shadow_dissolve(A, B, p, rng):
+    """Optical luminance shadow-melt: shadows transition first while highlights linger briefly."""
+    import cv2
+
+    H, W, _ = A.shape
+    p = min(max(float(p), 0.0), 1.0)
+    lum = A @ np.float32([0.2126, 0.7152, 0.0722])
+    lum_blur = cv2.GaussianBlur(lum, (0, 0), sigmaX=max(1.0, W * 0.008))
+    e = ease_inout(p)
+    edge = 1.24 * e - 0.12
+    m = (1.0 - _smooth(edge - 0.12, edge + 0.12, lum_blur))[..., None]
+    mixed = A * (1.0 - m) + B * m
+
+    vel = float(np.sin(np.pi * p))
+    s = 1.0 + 0.04 * vel
+    if s > 1.001:
+        M = np.float32([[s, 0, (1 - s) * W / 2], [0, s, (1 - s) * H / 2]])
+        mixed = cv2.warpAffine(mixed, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    crest = (np.exp(-((lum_blur - edge) / 0.09) ** 2) * (0.18 * vel))[..., None]
+    tint = np.float32([1.0, 0.88, 0.68])
+    return np.clip(mixed + crest * tint * (1.0 - mixed * 0.45), 0.0, 1.0)
+
+
 TRANSITIONS = {
     "dissolve": dissolve,
     "dip_black": lambda A, B, p, r: dip(A, B, p, r, 0.0),
@@ -125,6 +387,16 @@ TRANSITIONS = {
     "luma_fade": luma_fade,
     "burn_fade": burn_fade,
     "glitch_rgb": glitch_rgb,
+    "flash_cut": flash_cut,
+    "speed_whip": speed_whip,
+    "comic_wipe": comic_wipe,
+    "luma_wipe": luma_wipe,
+    "match_cut": match_cut,
+    "trailer_slam": trailer_slam,
+    "trailer_zoom": trailer_zoom,
+    "anamorphic_flash": anamorphic_flash,
+    "whip_streak": whip_streak,
+    "shadow_dissolve": shadow_dissolve,
     # 2D stand-in, used only if a 3D transition reaches the numpy path (Stage3D renders it normally)
     "whip_fly_3d": lambda A, B, p, r: whip(A, B, p, r, -1),
 }

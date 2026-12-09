@@ -54,9 +54,12 @@ Never tell the user a planned effect was rendered. `ct catalog <cat>` is the sou
 | captions (.srt for upload) | `ct captions x.cine` | (CLI) |
 | upload files > 10 MB to Studio | `ct relay renders/x.final.mp4 --thumb renders/yt/x_thumb.jpg` | (CLI) |
 | timeline for Resolve/Premiere | `ct export edit.cine` | `ct_render mode=otio` |
+| stage to `*_READY_TO_UPLOAD/` (zero-copy APFS CoW; video only after `ct qa` PASS, writes `<video>.qa.json` for the upload scripts) | `ct stage renders/<name>.final.mp4 --to ../X_READY_TO_UPLOAD/ [--move]` | (CLI) |
+| hold a cut to the owner-approved standard | header `gold: shade_on`; `ct gold <cut> --check shade_on` | `ct_qa` (G1) |
 
 Never report a video as done, or upload it, while `ct qa` says FAIL; look at the keyframe sheet yourself.
 Each edit renders to its own file: `edit.cine` -> `renders/final.mp4`, `short_01.cine` -> `renders/short_01.final.mp4`.
+整理 `renders/*.final.mp4` 至 `*_READY_TO_UPLOAD/` 時**嚴禁使用一般 `cp` 或 `shutil.copy2`**，一律使用 `ct stage`（macOS APFS `cp -c` CoW clone）或 `mv` 避免重複佔用磁碟。
 
 ## CineDSL core (shared by every mode)
 
@@ -87,3 +90,7 @@ shots[N]{at,vis,cam,cut,mg,sfx}:
 - Publishing: write title, description and thumbnail text with `contrarian-angle-lab`, then run `humanizer-en-us`.
   Uploading or publishing on the user's channel needs their explicit go-ahead.
 - Real human narration beats synthetic voice for YPP; say so when the user is choosing.
+- Channel production (any agent): follow `docs/ANTIGRAVITY.md` "Hard rules" and "Quality system": every edit names
+  its channel's `gold:` profile, pictures are chosen per sentence (`ct look` / `ct find` cues, `ct draft`), never by a
+  builder's rotation; W114/W116/W117 are zero before a render; video reaches an upload folder only via `ct stage`
+  after `ct qa` PASS. Engine wishes go to `docs/REQUESTS.md`.

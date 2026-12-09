@@ -644,13 +644,13 @@ MACROS.pull_to_board = (S, R, scene, ctx) => {
   const pins = [];
   const pinFor = (g, color) => { const p = makePin(color); p.position.set(g.position.x + (R() - .5) * 0.04, g.position.y + g.userData.h / 2 + 0.005, 0); scene.add(p); pins.push(p); return p; };
   // the shot we just watched, printed and pinned
-  const mainPos = V(-0.78, 0.22, 0.02);
+  const mainPos = V(-0.70, 0.24, 0.02);
   const main = makePhoto(ctx.a.tex, sa.aspect, ph, R); main.rotation.z = -0.012; main.position.copy(mainPos); scene.add(main);
   const mm = main.userData.img.material; mm.emissiveMap = ctx.a.tex; mm.emissive = new THREE.Color(1, 1, 1);
   const pMain = pinFor(main);
   // earlier evidence (previous payoff stills), clustered so the end frame is full
   const others = ctx.board || [];
-  const slots = [[0.98, -0.34, 0.92], [-2.15, -0.62, 0.7], [2.3, 0.58, 0.68], [-2.2, 0.85, 0.62], [0.22, 1.02, 0.6], [0.12, -1.25, 0.62], [2.45, -1.0, 0.6]];
+  const slots = [[0.72, -0.02, 0.78]];
   let pNext = null, nextPos = null; const placed = [];
   slots.forEach((sl, i) => {
     const o = others.length ? others[i % others.length] : null;
@@ -694,8 +694,8 @@ MACROS.pull_to_board = (S, R, scene, ctx) => {
     const lt = ctx.spec.thread_label;
     if (lt) {
       const mid = a.clone().lerp(b, 0.5);
-      label = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.35), new THREE.MeshStandardMaterial({ map: cardTexture(lt, '700 56px "Bradley Hand", "Marker Felt", cursive', '#8a0d08'), roughness: 0.9, transparent: true }));
-      label.position.set(mid.x + 0.02, mid.y - 0.48, 0.03); label.rotation.z = 0.04; label.castShadow = true; scene.add(label);
+      label = new THREE.Mesh(new THREE.PlaneGeometry(0.50, 0.28), new THREE.MeshStandardMaterial({ map: cardTexture(lt, '700 56px "Bradley Hand", "Marker Felt", cursive', '#8a0d08'), roughness: 0.9, transparent: true }));
+      label.position.set(mid.x, mid.y - 0.56, 0.03); label.rotation.z = 0.04; label.castShadow = true; scene.add(label);
       label.material.opacity = 0;
     }
   }
@@ -706,14 +706,14 @@ MACROS.pull_to_board = (S, R, scene, ctx) => {
   const fill = new THREE.SpotLight(0x9ab0d0, 9, 0, 0.8, 1.0, 2); fill.position.set(3.2, -1.6, 2.8); fill.target.position.set(-0.4, 0.2, 0); scene.add(fill, fill.target);
   // camera: open on the print filling the frame width (it cuts from the full-screen line), then a fast pull back
   const dF = fillDist(main.userData.w, fov, aspect, main.userData.h);
-  const endT = nextPos ? V((mainPos.x + nextPos.x) / 2, (mainPos.y + nextPos.y) / 2 - 0.08, 0) : V(0, 0, 0);
+  const endT = nextPos ? V((mainPos.x + nextPos.x) / 2, (mainPos.y + nextPos.y) / 2 - 0.14, 0) : V(0, 0, 0);
   const fast = Math.min(1.0, S.dur * 0.4);
   return {
     anchors: [mainPos, endT, ...(nextPos ? [nextPos] : [])], lights: [mainPos.clone().setZ(0.6), endT.clone().setZ(0.8), V(0, 0, 1.5)],
     cam(t) {
       const e = E.outExpo(t / fast) * 0.85 + 0.15 * E.sine(t / S.dur);
       const tgt = mainPos.clone().lerp(endT, E.cubic(t / (S.dur * 0.85)));
-      const dist = lerp(dF, 2.55, e);
+      const dist = lerp(dF, 3.25, e);
       const yaw = lerp(0, -10, e) * D2R, pitch = lerp(0, 3.5, e) * D2R;
       const pos = V(tgt.x + Math.sin(yaw) * dist, tgt.y + Math.sin(pitch) * dist, Math.cos(yaw) * dist);
       const roll = (Math.sin(Math.PI * clamp(t / (fast * 1.3), 0, 1)) * 2.6 + 0.5 * E.sine(t / S.dur)) * D2R;

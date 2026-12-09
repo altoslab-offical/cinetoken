@@ -2,6 +2,10 @@
 
 G0 lint      no errors
 T1 tech      frames exact, -14 +/- 0.5 LUFS, true peak <= -1 dBTP, audio and video the same length
+G1 gold      with `gold: <profile>` in the edit: the cut stays inside the bands measured from the owner-approved
+             cut (`ct gold`): pace, narration share, line-beat spacing, edit marks, cards, no rotation, no reused footage
+C5 subs      burned subtitles never sit on a face (sampled at each cue)
+V1 flash     no 1-6 frame logo/color plates or unreadable micro-shots (designed strobes and effect cuts excepted)
 C*/S*/R*     `ct critique` for the edit's mode (cinema-essay: C1-C4 + R1-R4 retention; 9:16: S1-S4 (+C2-C4 when used))
 L1 length    long (16:9) videos run >= 10:00 (channel rule, 2026-12-06: 8+ minutes unlocks mid-rolls, and the
              owner publishes long-form at 10+ minutes); Shorts are judged by S1-S4 instead
@@ -69,6 +73,21 @@ def run_qa(project, edit_file: Path, video: Path | None = None, pkg: Path | None
             checks.append(tech(video, tl.total_frames))
         crit, _ = critique(project, edit_file, video)
         checks += crit
+        if edit.gold:
+            from .gold import check as gold_check
+            from .gold import load_profile
+
+            prof = load_profile(edit.gold, project.root)
+            checks.append(gold_check(edit, tl, prof) if prof else
+                          Check("G1", "gold bands", False, [f"no profile '{edit.gold}': ct gold <approved.cine> --name {edit.gold}"]))
+        if video is not None:
+            from .flash import v1_flash
+
+            checks.append(v1_flash(tl, video, project.load_ingest(), edit))
+        if edit.burn_subs != "none" and video is not None:
+            from .subsafe import c5_subs_clear
+
+            checks.append(c5_subs_clear(edit, tl, project.load_ingest(), video, out_dir))
         short = edit.mode == "shortform-viral" or edit.aspect == "9:16"
         if not short:
             checks.append(length(tl.duration))

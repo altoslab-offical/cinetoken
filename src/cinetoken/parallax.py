@@ -26,10 +26,14 @@ MODEL_URL = "https://huggingface.co/onnx-community/depth-anything-v2-small/resol
 _session = None
 
 
+_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+
 def grab_rgb(path: str, t: float, crop: str = "") -> np.ndarray:
     """One frame (or an image) as RGB uint8, black bars cropped."""
     vf = (f"crop={crop}," if crop else "") + "scale=in_color_matrix=bt709:in_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=rgb24"
-    args = ["-nostdin", "-v", "error"] + (["-ss", f"{t:.4f}"] if t >= 0 else []) + ["-i", path, "-frames:v", "1", "-vf", vf, "-f", "rawvideo", "-"]
+    seek = ["-ss", f"{t:.4f}"] if t > 0 and Path(path).suffix.lower() not in _IMG_EXTS else []
+    args = ["-nostdin", "-v", "error", *seek, "-i", path, "-frames:v", "1", "-vf", vf, "-f", "rawvideo", "-"]
     info = ffmpeg.media_info(path)
     p = subprocess.run([ffmpeg._bin("ffmpeg"), *args], capture_output=True)
     if p.returncode != 0:

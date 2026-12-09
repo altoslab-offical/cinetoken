@@ -234,59 +234,10 @@ def _auto_cam(dur: float, prev: str | None, index: int) -> str:
     return pool[0]
 
 
-def compile_timeline(edit: Edit, ingest: Ingest) -> tuple[Timeline | None, list[Issue]]:
-    issues: list[Issue] = []
-    media = ingest.media_by_id()
-    ingest, vo_issue = select_vo(ingest, edit.vo)
-    if vo_issue:
-        return None, [vo_issue]
-    sents = ingest.sentences
-    by_num: dict[int, int] = {}
-    for k, s in enumerate(sents):
-        n = sid_num(s.id)
-        if n is not None:
-            by_num.setdefault(n, k)
-
-    def sidx(sid: str | None) -> int | None:
-        n = sid_num(sid or "")
-        return by_num.get(n) if n is not None else None
-
-    pace = PACE[edit.pace]
-    bounds = _padded_bounds(ingest, pace["pad_pre"], pace["pad_post"])
-    width, height = catalog.ASPECTS[edit.aspect]
-    drop_ids = set()
-    for d in edit.drop:
-        k = sidx(d)
-        if k is None:
-            issues.append(Issue("E002", "drop names unknown sentence", field="drop", value=d))
-        else:
-            drop_ids.add(sents[k].id)
-    if edit.bgm:
-        from .assets import music_path
-
-        bm = media.get(edit.bgm.id)
-        if (bm is None or not bm.has_audio) and music_path(edit.bgm.id) is None:
-            from .assets import music_ids
-
-            pool = [k for k, v in media.items() if v.kind == "music"] + music_ids()
-            issues.append(Issue("E002", "bgm is neither an audio file in the manifest nor a library bed", field="bgm", value=edit.bgm.id, hints=catalog.suggest(edit.bgm.id, pool) or pool[:4]))
-        elif edit.bgm.snap == "beat":
-            issues.append(Issue("W199", "beat snap is planned; ignored", field="bgm"))
-    if edit.score:
-        from .assets import music_ids, music_path
-
-        if not edit.bgm:
-            issues.append(Issue("E002", "score needs a bgm: header (the bed before the first change)", field="score"))
-        anchored = {sid_num(sh.at.first or "") for sh in edit.shots if sh.at.first}
-        for sid, mid in edit.score:
-            if sid_num(sid) not in anchored:
-                issues.append(Issue("E002", "score names a sentence no shot is anchored to", field="score", value=sid))
-            bm = media.get(mid)
-            if (bm is None or not bm.has_audio) and music_path(mid) is None:
-                issues.append(Issue("E002", "score music is not a library bed or manifest audio", field="score", value=mid,
-                                    hints=catalog.suggest(mid, music_ids()) or music_ids()[:4]))
-
-    # ---- 1. audio ranges per shot ------------------------------------------------
+def _compile_audio_ranges(
+    edit: Edit, sents: list, sidx, pace: dict, bounds: dict, drop_ids: set[str], media: dict[str, Media], issues: list[Issue]
+) -> tuple[list[AudioRange], list[str | None]]:
+    """Resolve voiceover ranges and gaps across timeline shots."""
     used: dict[str, int] = {}
     parts_seen: dict[str, dict[int, tuple[int, int]]] = {}
     ranges: list[AudioRange] = []
@@ -363,6 +314,114 @@ def compile_timeline(edit: Edit, ingest: Ingest) -> tuple[Timeline | None, list[
     if unused and edit.shots:
         shown = ",".join(unused[:6]) + ("…" if len(unused) > 6 else "")
         issues.append(Issue("E003", f"{len(unused)} sentences unused; cut them explicitly", field="drop", value=shown, hints=[f"drop[{len(unused)}]: {','.join(unused)}" if len(unused) <= 12 else f"drop[{len(unused)}]: …"]))
+    return ranges, shot_src
+
+
+def _resolve_contents(edit: Edit, media: dict[str, Media], shot_src: list[str | None], F: list[int], fps: int, issues: list[Issue]):
+    """Resolve visual Content, dual layer, camera move, sync state, and source quote audio per shot."""
+    contents: list[Content] = []
+    contents2: list[Content | None] = []
+    cams: list[str] = []
+    syncs: list[bool] = []
+    quotes: list[QuoteClip] = []
+    cursor: dict[str, float] = {}
+    prev_cam: str | None = None
+    for i, shot in enumerate(edit.shots):
+        a_t, b_t = F[i] / fps, F[i + 1] / fps
+        dur = b_t - a_t
+        c, err, sync = _content(shot, shot.vis, media, shot_src, i, a_t, dur, cursor, fps, issues)
+        if err:
+            issues.append(err)
+            contents.append(Content("color", None, a_t, color=COLORS["black"]))
+        else:
+            contents.append(c)  # type: ignore[arg-type]
+        c2 = None
+        if shot.vis.id2 is not None:
+            c2, err2, _ = _content(shot, shot.vis.id2, media, shot_src, i, a_t, dur, cursor, fps, issues)
+            if err2:
+                issues.append(err2)
+        contents2.append(c2)
+        syncs.append(sync)
+        cam = shot.cam
+        move = cam.split("+")
+        if "auto" in move:
+            cam = cam.replace("auto", _auto_cam(dur, prev_cam, i))
+        if cam in catalog.CAM_3D and cam in ("orbit_parallax", "pull_to_board") and contents[-1].kind not in ("still", "image"):
+            issues.append(Issue("E002", f"{cam} needs a still: add |still to a film/b-roll vis, or use an image", row=shot.row, field="cam", hints=[f"{shot.vis.id}@{fmt_time(shot.vis.in_s or 0)}|still"]))
+        if cam in catalog.CAM_3D and contents[-1].kind == "color":
+            issues.append(Issue("E002", f"{cam} needs a picture (film, b-roll or image)", row=shot.row, field="vis"))
+        if "parallax_3d" in cam and contents[-1].kind not in ("still", "image", "parallax"):
+            issues.append(Issue("E002", "parallax_3d needs a still: add |still to a film/b-roll vis, or use an image", row=shot.row, field="cam", hints=[f"{shot.vis.id}@{fmt_time(shot.vis.in_s or 0)}|still"]))
+        elif "parallax_3d" in cam:
+            contents[-1].kind = "parallax"
+        prev_cam = cam
+        cams.append(cam)
+        q = shot.vis.quote
+        cc = contents[-1]
+        q_media = media.get(shot.at.line_media) if (shot.vis.line and shot.at.line_media) else cc.media
+        if q and q_media is not None and q_media.has_audio and cc.kind in ("video", "still", "parallax"):
+            q_in = shot.at.line_in if shot.vis.line and shot.at.line_in is not None else cc.src_at_a
+            q_dur = min(q, dur, max(0.2, q_media.dur - q_in - 0.05))
+            quotes.append(QuoteClip(shot.row, q_media.id, q_media.path, q_in, q_dur, a_t, shot.vis.stem, shot.vis.line))
+        elif q:
+            issues.append(Issue("E002", "quote needs a film/b-roll picture with an audio track", row=shot.row, field="vis"))
+    return contents, contents2, cams, syncs, quotes
+
+
+def compile_timeline(edit: Edit, ingest: Ingest) -> tuple[Timeline | None, list[Issue]]:
+    issues: list[Issue] = []
+    media = ingest.media_by_id()
+    ingest, vo_issue = select_vo(ingest, edit.vo)
+    if vo_issue:
+        return None, [vo_issue]
+    sents = ingest.sentences
+    by_num: dict[int, int] = {}
+    for k, s in enumerate(sents):
+        n = sid_num(s.id)
+        if n is not None:
+            by_num.setdefault(n, k)
+
+    def sidx(sid: str | None) -> int | None:
+        n = sid_num(sid or "")
+        return by_num.get(n) if n is not None else None
+
+    pace = PACE[edit.pace]
+    bounds = _padded_bounds(ingest, pace["pad_pre"], pace["pad_post"])
+    width, height = catalog.ASPECTS[edit.aspect]
+    drop_ids = set()
+    for d in edit.drop:
+        k = sidx(d)
+        if k is None:
+            issues.append(Issue("E002", "drop names unknown sentence", field="drop", value=d))
+        else:
+            drop_ids.add(sents[k].id)
+    if edit.bgm:
+        from .assets import music_path
+
+        bm = media.get(edit.bgm.id)
+        if (bm is None or not bm.has_audio) and music_path(edit.bgm.id) is None:
+            from .assets import music_ids
+
+            pool = [k for k, v in media.items() if v.kind == "music"] + music_ids()
+            issues.append(Issue("E002", "bgm is neither an audio file in the manifest nor a library bed", field="bgm", value=edit.bgm.id, hints=catalog.suggest(edit.bgm.id, pool) or pool[:4]))
+        elif edit.bgm.snap == "beat":
+            issues.append(Issue("W199", "beat snap is planned; ignored", field="bgm"))
+    if edit.score:
+        from .assets import music_ids, music_path
+
+        if not edit.bgm:
+            issues.append(Issue("E002", "score needs a bgm: header (the bed before the first change)", field="score"))
+        anchored = {sid_num(sh.at.first or "") for sh in edit.shots if sh.at.first}
+        for sid, mid in edit.score:
+            if sid_num(sid) not in anchored:
+                issues.append(Issue("E002", "score names a sentence no shot is anchored to", field="score", value=sid))
+            bm = media.get(mid)
+            if (bm is None or not bm.has_audio) and music_path(mid) is None:
+                issues.append(Issue("E002", "score music is not a library bed or manifest audio", field="score", value=mid,
+                                    hints=catalog.suggest(mid, music_ids()) or music_ids()[:4]))
+
+    # ---- 1. audio ranges per shot ------------------------------------------------
+    ranges, shot_src = _compile_audio_ranges(edit, sents, sidx, pace, bounds, drop_ids, media, issues)
 
     if any(i.level == "E" for i in issues) or not edit.shots:
         if not edit.shots:
@@ -422,51 +481,7 @@ def compile_timeline(edit: Edit, ingest: Ingest) -> tuple[Timeline | None, list[
         return None, issues
 
     # ---- 4. content resolver per shot -------------------------------------------------
-    contents: list[Content] = []
-    contents2: list[Content | None] = []
-    cams: list[str] = []
-    syncs: list[bool] = []
-    quotes: list[QuoteClip] = []
-    cursor: dict[str, float] = {}
-    prev_cam: str | None = None
-    for i, shot in enumerate(edit.shots):
-        a_t, b_t = F[i] / fps, F[i + 1] / fps
-        dur = b_t - a_t
-        c, err, sync = _content(shot, shot.vis, media, shot_src, i, a_t, dur, cursor, fps, issues)
-        if err:
-            issues.append(err)
-            contents.append(Content("color", None, a_t, color=COLORS["black"]))
-        else:
-            contents.append(c)  # type: ignore[arg-type]
-        c2 = None
-        if shot.vis.id2 is not None:
-            c2, err2, _ = _content(shot, shot.vis.id2, media, shot_src, i, a_t, dur, cursor, fps, issues)
-            if err2:
-                issues.append(err2)
-        contents2.append(c2)
-        syncs.append(sync)
-        cam = shot.cam
-        move = cam.split("+")
-        if "auto" in move:
-            cam = cam.replace("auto", _auto_cam(dur, prev_cam, i))
-        if cam in catalog.CAM_3D and cam in ("orbit_parallax", "pull_to_board") and contents[-1].kind not in ("still", "image"):
-            issues.append(Issue("E002", f"{cam} needs a still: add |still to a film/b-roll vis, or use an image", row=shot.row, field="cam", hints=[f"{shot.vis.id}@{fmt_time(shot.vis.in_s or 0)}|still"]))
-        if cam in catalog.CAM_3D and contents[-1].kind == "color":
-            issues.append(Issue("E002", f"{cam} needs a picture (film, b-roll or image)", row=shot.row, field="vis"))
-        if "parallax_3d" in cam and contents[-1].kind not in ("still", "image", "parallax"):
-            issues.append(Issue("E002", "parallax_3d needs a still: add |still to a film/b-roll vis, or use an image", row=shot.row, field="cam", hints=[f"{shot.vis.id}@{fmt_time(shot.vis.in_s or 0)}|still"]))
-        elif "parallax_3d" in cam:
-            contents[-1].kind = "parallax"
-        prev_cam = cam
-        cams.append(cam)
-        # source audio ("quote") of a film/b-roll shot
-        q = shot.vis.quote
-        cc = contents[-1]
-        if q and cc.media is not None and cc.media.has_audio and cc.kind in ("video", "still", "parallax"):
-            q_in = shot.at.line_in if shot.vis.line and shot.at.line_in is not None else cc.src_at_a
-            quotes.append(QuoteClip(shot.row, cc.media.id, cc.media.path, q_in, min(q, dur), a_t, shot.vis.stem, shot.vis.line))
-        elif q:
-            issues.append(Issue("E002", "quote needs a film/b-roll picture with an audio track", row=shot.row, field="vis"))
+    contents, contents2, cams, syncs, quotes = _resolve_contents(edit, media, shot_src, F, fps, issues)
     if any(i.level == "E" for i in issues):
         return None, issues
 

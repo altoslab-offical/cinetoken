@@ -167,7 +167,7 @@ def build_server():
 
         return await anyio.to_thread.run_sync(run)
 
-    @srv.tool(name="ct_qa", description="The publish gate. Run it last; never call a video done or upload it while the verdict is FAIL. G0 lint, T1 tech master (frames, -14 LUFS, <= -1 dBTP), the mode's critique (essay C1-C4; Shorts S1 hook frame, S2 cadence, S3 length + loop), P1-P4 upload package (renders/yt/<stem>.md: title, description + chapters, tags, thumbnail). render=true renders the final master first. Compact output.")
+    @srv.tool(name="ct_qa", description="The publish gate. Run it last; never call a video done or upload it while the verdict is FAIL. G0 lint, T1 tech master (frames, -14 LUFS, <= -1 dBTP), the mode's critique (essay C1-C4; Shorts S1 hook frame, S2 cadence, S3 length + loop), P1-P4 upload package (renders/yt/<stem>.md: title, description + chapters, tags, thumbnail); G1 gold bands when the edit has `gold: <profile>`; V1 flash frames; C5 burned subtitles over faces. render=true renders the final master first. After PASS, only `ct stage` puts the video in an upload folder. Compact output.")
     async def ct_qa(project: str, file: str = "edit.cine", video: str = "", package: str = "", render: bool = False) -> str:
         def run() -> str:
             from .qa import compact, run_qa

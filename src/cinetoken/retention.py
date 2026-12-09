@@ -34,7 +34,7 @@ HOLD_MAX = 8.0
 FROZEN_MAX = 3.0
 SILENCE_DB = -50.0
 SILENCE_S = 1.5
-REHOOK_MG = {"chapter_card", "kw_pop", "quote_card", "stamp", "spotlight", "plot_timeline", "red_thread"}
+REHOOK_MG = {"chapter_card", "kw_pop", "quote_card", "stamp", "spotlight", "plot_timeline", "red_thread", "motif_compare", "rule_counter"}
 
 
 def _start(tl: Timeline, i: int) -> float:
