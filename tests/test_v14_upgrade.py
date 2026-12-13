@@ -71,7 +71,9 @@ def test_heavy_queues_a_second_process_and_is_reentrant(tmp_path, monkeypatch):
         with jobs.heavy("nested", log=msgs.append):  # same process: no second wait
             pass
     child.wait()
-    assert time.time() - t0 >= 0.8 and any("waiting for another ct job" in m for m in msgs)
+    assert time.time() - t0 >= 0.8
+    # the waiting message names the holder (on Windows this read used to fail on the locked file)
+    assert any("waiting for another ct job" in m and " child " in m for m in msgs), msgs
 
 
 # ---------------------------------------------------------------- time effects

@@ -126,6 +126,19 @@ def _unlock(fh) -> None:
         pass
 
 
+def _holders(d: Path) -> str:
+    """Who holds the heavy slots, for the waiting message; a sidecar being rewritten right now is skipped."""
+    out = []
+    for p in sorted(d.glob("heavy.*.who")):
+        try:
+            t = p.read_text().strip()
+        except OSError:
+            continue
+        if t:
+            out.append(t)
+    return "; ".join(out)
+
+
 @contextmanager
 def heavy(what: str, log=print, poll: float = 2.0):
     """Hold one of the machine's heavy-job slots for the duration of the block (FIFO-ish, polls)."""
@@ -143,16 +156,16 @@ def heavy(what: str, log=print, poll: float = 2.0):
         for i in range(slots):
             f = open(d / f"heavy.{i}.lock", "a+")
             if _try_lock(f):
-                f.seek(0)
-                f.truncate()
-                f.write(f"{os.getpid()} {what} {time.strftime('%H:%M:%S')}\n")
-                f.flush()
+                # who holds the slot goes in a sidecar file: Windows locks are mandatory, so other
+                # processes cannot read the locked .lock file itself
+                who = d / f"heavy.{i}.who"
+                who.write_text(f"{os.getpid()} {what} {time.strftime('%H:%M:%S')}\n")
                 fh = f
                 break
             f.close()
         if fh is None:
             if not told:
-                holders = "; ".join(p.read_text().strip() for p in sorted(d.glob("heavy.*.lock")) if p.read_text().strip())
+                holders = _holders(d)
                 log(f"waiting for another ct job to finish ({holders or 'busy'}); CINETOKEN_JOBS={slots}")
                 told = True
             time.sleep(poll)
@@ -163,5 +176,6 @@ def heavy(what: str, log=print, poll: float = 2.0):
         yield
     finally:
         _held.depth = 0
+        (Path(fh.name).with_suffix(".who")).unlink(missing_ok=True)
         _unlock(fh)
         fh.close()
