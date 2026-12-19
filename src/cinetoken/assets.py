@@ -165,31 +165,54 @@ def guess_cat(name: str, dur_s: float) -> str | None:
     return None
 
 
-def import_pack(src: Path, pack: str | None = None, cat: str | None = None, log=print) -> dict:
+def import_pack(src: Path, pack: str | None = None, cat: str | None = None, log=print, license: str = "local-pro (no redistribution)") -> dict:
     """Copy a royalty-free pack into assets/pro/<pack>, normalised, with anchors.
 
     The originals stay where they are; the processed copies stay local (assets/pro is
     never part of the open pack), which keeps "no redistribution" licenses honest.
     """
+    from .catalog import SFX
+
     root = assets_dir()
     pack = pack or re.sub(r"[^a-z0-9]+", "_", src.name.lower()).strip("_") or "pack"
     files = sorted(p for p in src.rglob("*") if p.suffix.lower() in (".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg") and not p.name.startswith("."))
-    rows = [r for r in _load_rows(root) if r.get("pack") != pack]
+
+    def folder_cat(f: Path) -> str | None:  # pack/fahhh/take_1.wav -> fahhh
+        for d in f.relative_to(src).parents:
+            name = re.sub(r"[^a-z0-9]+", "_", d.name.lower()).strip("_")
+            if name in SFX:
+                return name
+        return None
+
+    plan: list[tuple[Path, str | None]] = [(f, cat or folder_cat(f)) for f in files]
+    # Additive by category: re-importing a pack replaces only the categories this import brings, so
+    # `--name memes --cat fahhh` then `--name memes --cat metal_pipe` keeps both. A plain re-import of the
+    # whole folder (no --cat, no category folders) replaces the pack as before.
+    whole = cat is None and not any(c for _, c in plan)
+    replaced = None if whole else {c or guess_cat(f.stem, 0.5) for f, c in plan} - {None}
+    if replaced and "whoosh_fast" in replaced:
+        replaced.add("whoosh_heavy")  # the guess depends on length, known only after decoding
+    rows = [r for r in _load_rows(root) if r.get("pack") != pack or (replaced is not None and r.get("cat") not in replaced)]
+    if whole:
+        shutil.rmtree(root / "pro" / pack, ignore_errors=True)
+    else:
+        for c in replaced:
+            shutil.rmtree(root / "pro" / pack / c, ignore_errors=True)
     added, skipped = 0, []
-    for k, f in enumerate(files, start=1):
+    for k, (f, c) in enumerate(plan, start=1):
         try:
             x = ffmpeg.decode_audio(f, sr=SR, mono=False)
         except ffmpeg.FFmpegError:
             skipped.append(f.name)
             continue
-        c = cat or guess_cat(f.stem, len(x) / SR)
-        if c is None:
+        c = c or guess_cat(f.stem, len(x) / SR)
+        if c is None or (replaced is not None and c not in replaced):
             skipped.append(f.name)
             continue
         y, anchor = normalize_and_anchor(x, c, c in LOOP_CATS)
         rel = f"pro/{pack}/{c}/{k:04d}_{re.sub(r'[^A-Za-z0-9]+', '_', f.stem)[:40]}.wav"
         _write(root / rel, y)
-        rows.append({"id": f"{pack}_{k:04d}", "cat": c, "file": rel, "anchor_ms": anchor, "dur_ms": round(len(y) * 1000 / SR), "pack": pack, "license": "local-pro (no redistribution)"})
+        rows.append({"id": f"{pack}_{c}_{k:04d}", "cat": c, "file": rel, "anchor_ms": anchor, "dur_ms": round(len(y) * 1000 / SR), "pack": pack, "license": license})
         added += 1
     _save_rows(root, rows)
     registry.cache_clear()
@@ -203,6 +226,10 @@ def registry() -> dict:
     if not (root / "registry.toon").exists():
         init_assets()
     doc = toon_format.decode((root / "registry.toon").read_text())
+    core = {r["cat"] for r in doc.get("sfx", []) if r.get("pack") == "core"}
+    if set(SFX_GEN) - core:  # an upgrade added sound codes: synthesize just those (existing files are reused)
+        init_assets()
+        doc = toon_format.decode((root / "registry.toon").read_text())
     by_cat: dict[str, list[dict]] = {}
     for r in doc.get("sfx", []):
         by_cat.setdefault(r["cat"], []).append(r)

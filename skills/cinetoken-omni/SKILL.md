@@ -39,7 +39,8 @@ Never tell the user a planned effect was rendered. `ct catalog <cat>` is the sou
 | step | CLI | MCP |
 |---|---|---|
 | new project | `ct init <dir>` | (CLI) |
-| analyse media | `ct ingest media` | `ct_ingest` |
+| analyse media | `ct ingest media [--clean]` | `ct_ingest` |
+| remove watermarks (Video 12 v3 invisible-grade ProPainter/LaMa + boundary harmonization + OCR/residual QA) | `ct clean video.mp4 [--quality invisible\|fast] [--json] [--doctor]` | `ct_clean` |
 | contact sheet + dialogue of a range | `ct look f_x 1:20:00-1:25:00` | `ct_look` |
 | look at any finished video (text + 1 sheet) | `ct review renders/x.mp4` | `ct_review` |
 | score a video's edit grammar vs top creators | `ct bench renders/x.mp4 --vs mrbeast_shorts` (`--save NAME` makes a profile from reference videos) | `ct_bench` |
@@ -104,3 +105,10 @@ shots[N]{at,vis,cam,cut,mg,sfx}:
   its channel's `gold:` profile, pictures are chosen per sentence (`ct look` / `ct find` cues, `ct draft`), never by a
   builder's rotation; W114/W116/W117 are zero before a render; video reaches an upload folder only via `ct stage`
   after `ct qa` PASS. Engine wishes go to `docs/REQUESTS.md`.
+
+## Picking moments (measured 2026-12-16)
+Use `ct hype <media> --yt <id>` first. Evidence order: viewers' replay curve, then laughter, then shouting. Loudness, speech rate and words like "bro" or "no way" do not predict what people replay. On the 24 Ray videos it was tuned on: 42 % hits, old score 30 %, guessing 17 %. On 17 videos of other streamers it had never seen: 29 %, guessing 15 %. So treat the list as a map and look at each moment. Each line shows why: `[replays top 4%, laugh 0.31]`. A new upload has no curve yet, so run it again after some days before cutting a long video. Read the transcript around each pick for a setup and a payoff before you cut; the score finds the spot, not the story. After changing the scorer run `scripts/pickbench.py`.
+
+## How hired editors of famous streamers cut (measured 2026-12-16)
+  - `burn_subs: pop|pop:bold|pop:clean|pop:neon|pop:cinema|tag|zh` (named word-by-word presets; 9:16 smooth subject-following auto-reframe; `C6` layout overlap gate).
+- Long cuts: read the `clipcraft` skill's `references/moves.md` and `references/evidence.md` (17 finished videos taken apart). Short version: open on the most striking picture with a voice on it and one line that says where we are (if one picture only, <= 9 s); play a later scene before the title; first minute at least 1.2 times as dense; go between whole picture, face and detail; in long edits caption chosen lines only, in 2 to 4 minute highlights for strangers write out most speech (blind tests), one colour per speaker; the title card says what the video is about, not only the time jump; label skipped time; two to five faces after a payoff; first payoff by 65 %; end on a finished sentence; fix the top 3 issues in one pass.

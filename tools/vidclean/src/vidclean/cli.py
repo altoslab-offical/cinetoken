@@ -1,0 +1,407 @@
+"""Command-line interface for vidclean."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.45")
+os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.25")
+
+import cv2
+import numpy as np
+
+from vidclean.detect import detect_watermarks
+from vidclean.engines.ffmpeg_fast import run_ffmpeg_crop, run_ffmpeg_delogo
+from vidclean.engines.passthrough import run_passthrough
+from vidclean.engines.roi_inpaint import run_roi_inpaint, setup_ai
+from vidclean.engines.tracked_dual import run_tracked_dual
+from vidclean.engines.unblend import run_unblend
+from vidclean.grab import AccessBlockedError, download_stream, intercept_stream
+from vidclean.probe import VideoInfo, probe_video
+from vidclean.profile import ROIBox, SiteProfile, domain_from_url, load_profile, save_profile
+
+
+def _safe_slug(name: str) -> str:
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff.-]+", "_", name.strip()).strip("._")
+    return cleaned[:80] or "video"
+
+
+def _parse_roi(spec: str) -> ROIBox:
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) not in (4, 5):
+        raise argparse.ArgumentTypeError(f"ROI must be x,y,w,h[,quarter]: got {spec!r}")
+    vals = [int(p) for p in parts]
+    return ROIBox(vals[0], vals[1], vals[2], vals[3], quarter=vals[4] if len(vals) == 5 else None)
+
+
+def _build_compare_image(
+    raw_video: Path,
+    clean_video: Path,
+    rois: list[ROIBox],
+    start_time: float,
+    out_png: Path,
+) -> Path:
+    cap_a = cv2.VideoCapture(str(raw_video))
+    fps = cap_a.get(cv2.CAP_PROP_FPS) or 30.0
+    cap_a.set(cv2.CAP_PROP_POS_FRAMES, int((start_time + 2.0) * fps))
+    ok_a, frame_a = cap_a.read()
+    cap_a.release()
+
+    cap_b = cv2.VideoCapture(str(clean_video))
+    cap_b.set(cv2.CAP_PROP_POS_FRAMES, int(2.0 * fps))
+    ok_b, frame_b = cap_b.read()
+    cap_b.release()
+
+    if not ok_a or not ok_b or frame_a is None or frame_b is None:
+        return out_png
+
+    # Side-by-side full frames
+    h, w = frame_a.shape[:2]
+    scale = min(1.0, 720.0 / w)
+    tw, th = int(w * scale), int(h * scale)
+    vis_a = cv2.resize(frame_a, (tw, th))
+    vis_b = cv2.resize(frame_b, (tw, th))
+    cv2.putText(vis_a, "ORIGINAL", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+    cv2.putText(vis_b, "CLEANED", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 0), 2)
+    top_row = np.hstack([vis_a, vis_b])
+
+    rows = [top_row]
+    if rois:
+        r = rois[0]
+        pad = 24
+        x1, y1 = max(0, r.x - pad), max(0, r.y - pad)
+        x2, y2 = min(w, r.x + r.w + pad), min(h, r.y + r.h + pad)
+        crop_a = cv2.resize(frame_a[y1:y2, x1:x2], (tw, max(120, th // 2)), interpolation=cv2.INTER_CUBIC)
+        crop_b = cv2.resize(frame_b[y1:y2, x1:x2], (tw, max(120, th // 2)), interpolation=cv2.INTER_CUBIC)
+        cv2.putText(crop_a, "ROI BEFORE", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+        cv2.putText(crop_b, "ROI AFTER", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 0), 2)
+        rows.append(np.hstack([crop_a, crop_b]))
+
+    comp = np.vstack(rows)
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_png), comp)
+    return out_png
+
+
+def _run_engine_on_video(
+    engine: str,
+    src: Path,
+    dst: Path,
+    info: VideoInfo,
+    rois: list[ROIBox],
+    padding: int,
+    crop_rect: ROIBox | None,
+    hw: bool,
+    start_time: float = 0.0,
+    duration_limit: float | None = None,
+) -> tuple[Path, str]:
+    if engine == "passthrough":
+        return run_passthrough(src, dst), "passthrough"
+    if engine == "unblend":
+        out, score = run_unblend(
+            src, dst, info, rois, hw=hw, start_time=start_time, duration_limit=duration_limit
+        )
+        print(f"[vidclean] unblend edge-reduction score: {score:.3f}")
+        return out, "unblend"
+    if engine in ("propainter", "lama"):
+        out = run_roi_inpaint(
+            src,
+            dst,
+            info,
+            rois,
+            backend=engine,
+            padding=padding,
+            hw=hw,
+            start_time=start_time,
+            duration_limit=duration_limit,
+        )
+        return out, engine
+    if engine == "tracked_dual":
+        return (
+            run_tracked_dual(
+                src, dst, info, hw=hw, start_time=start_time, duration_limit=duration_limit
+            ),
+            "tracked_dual",
+        )
+    if engine == "delogo":
+        return (
+            run_ffmpeg_delogo(
+                src, dst, info, rois, hw=hw, start_time=start_time, duration_limit=duration_limit
+            ),
+            "delogo",
+        )
+    if engine == "crop":
+        if not crop_rect:
+            raise ValueError("--engine crop requires a crop_rect in profile")
+        return (
+            run_ffmpeg_crop(
+                src, dst, info, crop_rect, hw=hw, start_time=start_time, duration_limit=duration_limit
+            ),
+            "crop",
+        )
+    raise ValueError(f"Unknown engine: {engine}")
+
+
+def _resolve_run_rois(
+    args: argparse.Namespace,
+    raw_path: Path,
+    work_dir: Path,
+    domain: str,
+) -> tuple[str, list[ROIBox], int, ROIBox | None]:
+    saved_profile = load_profile(domain)
+    manual_rois = [_parse_roi(r) for r in (args.roi or [])]
+    selected_engine = args.engine
+    if args.auto and saved_profile and not manual_rois:
+        print(f"[vidclean] Loaded profile for {domain}: engine={saved_profile.engine}, rois={len(saved_profile.rois)}")
+        if selected_engine == "auto":
+            selected_engine = saved_profile.engine
+        return selected_engine, saved_profile.rois, saved_profile.padding, saved_profile.crop_rect
+    print("[vidclean] Running subtitle-safe watermark detection ...")
+    det = detect_watermarks(raw_path, work_dir=work_dir, exclude_subtitles=not args.include_subtitles)
+    print(
+        f"[vidclean] Detection: has_watermark={det.has_watermark} type={det.watermark_type} "
+        f"conf={det.confidence:.2f} sheet={det.contact_sheet_path}"
+    )
+    for r in det.rois:
+        print(f"  - ROI x={r.x}, y={r.y}, w={r.w}, h={r.h}, quarter={r.quarter}")
+    rois = manual_rois if manual_rois else det.rois
+    if selected_engine == "auto":
+        if not rois:
+            selected_engine = "passthrough"
+        elif args.fast or det.is_semi_transparent:
+            selected_engine = "unblend" if det.is_semi_transparent else "delogo"
+        else:
+            selected_engine = "propainter"
+    return selected_engine, rois, args.padding, None
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir).expanduser().resolve()
+    work_dir = out_dir / "_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cookies_path = Path(args.cookies).expanduser().resolve() if args.cookies else None
+
+    if args.input:
+        raw_path = Path(args.input).expanduser().resolve()
+        domain = args.domain or "local"
+        base_name = _safe_slug(raw_path.stem)
+        expected_dur = None
+    else:
+        if not args.target:
+            print("Provide either a URL or --input <file>.", file=sys.stderr)
+            return 2
+        domain = args.domain or domain_from_url(args.target)
+        print(f"[vidclean] Intercepting stream from {args.target} ...")
+        try:
+            capture = intercept_stream(args.target, cookies_path=cookies_path)
+        except AccessBlockedError as exc:
+            print(f"[vidclean] ACCESS_BLOCKED: {exc}", file=sys.stderr)
+            return 3
+
+        print(f"[vidclean] Title: {capture.title}")
+        print(f"[vidclean] Expected duration: {capture.expected_duration_s}s")
+        print(f"[vidclean] Stream ({capture.stream_type}): {capture.stream_url}")
+        if capture.variants:
+            print(f"[vidclean] Found {len(capture.variants)} quality variants:")
+            for v in capture.variants:
+                print(f"  - {v.width}x{v.height} @ {v.bandwidth} bps | {v.url}")
+        if capture.dom_watermark_hints:
+            print(f"[vidclean] DOM watermark/logo hints: {capture.dom_watermark_hints}")
+
+        base_name = _safe_slug(capture.title)
+        raw_path = work_dir / f"{base_name}_raw.mp4"
+        if raw_path.exists() and raw_path.stat().st_size > 100_000 and not args.redownload:
+            print(f"[vidclean] Reusing cached raw download: {raw_path}")
+        else:
+            print(f"[vidclean] Downloading raw stream -> {raw_path} ...")
+            download_stream(capture, raw_path, cookies_path=cookies_path)
+        expected_dur = capture.expected_duration_s
+
+    info = probe_video(raw_path)
+    print(
+        f"[vidclean] VideoInfo: {info.width}x{info.height} {info.codec_name} "
+        f"fps={info.fps:.3f} dur={info.duration:.2f}s pix={info.pix_fmt} "
+        f"bitrate={info.bit_rate} audio={info.audio_codec}"
+    )
+
+    if expected_dur and expected_dur > 30 and info.duration < expected_dur * 0.7:
+        print(
+            f"[vidclean] ACCESS_BLOCKED: Downloaded duration ({info.duration:.1f}s) is much shorter "
+            f"than metadata duration ({expected_dur:.1f}s). Likely trial/preview behind login.",
+            file=sys.stderr,
+        )
+        return 3
+
+    selected_engine, rois, padding, crop_rect = _resolve_run_rois(args, raw_path, work_dir, domain)
+    if args.fast and selected_engine == "propainter":
+        selected_engine = "delogo"
+
+    print(f"[vidclean] Selected engine: {selected_engine}")
+
+    if selected_engine == "passthrough":
+        if args.preview_only:
+            print("[vidclean] Preview-only: no watermark detected, ready for lossless passthrough (-c copy).")
+            return 0
+        final_path = out_dir / f"{base_name}_clean.mp4"
+        run_passthrough(raw_path, final_path)
+        save_profile(SiteProfile(domain=domain, engine="passthrough", rois=[]))
+        print(f"[vidclean] Done (lossless passthrough): {final_path}")
+        return 0
+
+    if not rois and selected_engine not in ("crop", "tracked_dual"):
+        print("[vidclean] No ROIs available; pass --roi x,y,w,h or use --engine passthrough.", file=sys.stderr)
+        return 2
+
+    # 5-second preview sample unless --auto or --yes
+    preview_start = max(0.0, min(info.duration * 0.25, max(0.0, info.duration - 5.0)))
+    if args.preview_only or (not args.yes and not args.auto):
+        prev_mp4 = work_dir / f"{base_name}_preview_5s.mp4"
+        prev_png = work_dir / f"{base_name}_preview_compare.png"
+        print(f"[vidclean] Rendering 5s preview at t={preview_start:.1f}s using {selected_engine} ...")
+        _run_engine_on_video(
+            selected_engine,
+            raw_path,
+            prev_mp4,
+            info,
+            rois,
+            padding,
+            crop_rect,
+            hw=args.hw,
+            start_time=preview_start,
+            duration_limit=min(5.0, max(1.0, info.duration)),
+        )
+        _build_compare_image(raw_path, prev_mp4, rois, preview_start, prev_png)
+        print(f"[vidclean] Preview ready:\n  video: {prev_mp4}\n  compare: {prev_png}")
+        if args.preview_only or not args.yes:
+            print("[vidclean] Stopping at preview gate. Re-run with --yes (or --auto) to process full video.")
+            return 0
+
+    final_path = out_dir / f"{base_name}_clean.mp4"
+    print(f"[vidclean] Rendering full video with {selected_engine} -> {final_path} ...")
+    _run_engine_on_video(
+        selected_engine,
+        raw_path,
+        final_path,
+        info,
+        rois,
+        padding,
+        crop_rect,
+        hw=args.hw,
+    )
+    save_profile(SiteProfile(domain=domain, engine=selected_engine, rois=rois, padding=padding, crop_rect=crop_rect))
+    out_info = probe_video(final_path)
+    print(
+        f"[vidclean] Done: {final_path} ({out_info.width}x{out_info.height}, "
+        f"{out_info.codec_name}, dur={out_info.duration:.2f}s)"
+    )
+    return 0
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    from vidclean.pipeline import clean_video_invisible
+
+    src = Path(args.input).expanduser().resolve()
+    dst = Path(args.out).expanduser().resolve() if args.out else src.with_name(f"{src.stem}_clean.mp4")
+    rois = [_parse_roi(r) for r in (args.roi or [])]
+    brands = [b.strip() for b in args.brands.split(",") if b.strip()] if args.brands else None
+    wdir = Path(args.work_dir).expanduser().resolve() if args.work_dir else None
+    sheet = Path(args.sheet).expanduser().resolve() if args.sheet else None
+    report = Path(args.report).expanduser().resolve() if args.report else None
+
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = clean_video_invisible(
+            src,
+            dst,
+            mode=args.mode,
+            quality=args.quality,
+            rois=rois or None,
+            brands=brands,
+            work_dir=wdir,
+            verify=not args.no_verify,
+            verify_sheet=sheet,
+            report_json=report,
+            start_time=args.start,
+            duration_limit=args.duration,
+            hw=args.hw,
+        )
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(
+            f"[vidclean] verdict={res['verdict']} engine={res['engine']} logo_mode={res['logo_mode']} "
+            f"elapsed={res['elapsed_s']}s output={res['output']}"
+        )
+    return 0 if res["verdict"] in ("PASS", "WARN") else 1
+
+
+def cmd_setup_ai(_: argparse.Namespace) -> int:
+    res = setup_ai()
+    print("[vidclean] AI environment ready:", res)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="vidclean", description="0-token local video downloader & watermark remover")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    run_p = sub.add_parser("run", help="Download/load a video, inspect watermark, and clean it")
+    run_p.add_argument("target", nargs="?", help="Video page URL")
+    run_p.add_argument("--input", help="Local video file path (skips download)")
+    run_p.add_argument("--out-dir", default="~/Downloads/vidclean", help="Output directory")
+    run_p.add_argument("--cookies", help="Path to Netscape cookies.txt")
+    run_p.add_argument("--domain", help="Override profile domain key")
+    run_p.add_argument("--roi", action="append", help="Manual ROI x,y,w,h[,quarter] (repeatable)")
+    run_p.add_argument(
+        "--engine",
+        default="auto",
+        choices=["auto", "passthrough", "unblend", "propainter", "lama", "tracked_dual", "delogo", "crop"],
+    )
+    run_p.add_argument("--padding", type=int, default=48, help="ROI context padding in pixels")
+    run_p.add_argument("--fast", action="store_true", help="Prefer fast delogo/unblend over ProPainter")
+    run_p.add_argument("--hw", action="store_true", help="Use Apple VideoToolbox hardware encoder")
+    run_p.add_argument("--preview-only", action="store_true", help="Only inspect and build 5s preview")
+    run_p.add_argument("--auto", action="store_true", help="Reuse saved site profile without stopping")
+    run_p.add_argument("--yes", action="store_true", help="Proceed directly to full render")
+    run_p.add_argument("--include-subtitles", action="store_true", help="Do not exclude bottom-center subtitle band")
+    run_p.add_argument("--redownload", action="store_true", help="Force re-download even if raw cache exists")
+    run_p.set_defaults(func=cmd_run)
+
+    clean_p = sub.add_parser("clean", help="Single-shot Video 12 v3 invisible-grade watermark removal + QA")
+    clean_p.add_argument("input", help="Input video file path")
+    clean_p.add_argument("--out", help="Output cleaned MP4 path")
+    clean_p.add_argument("--work-dir", help="Working/cache directory (reuses *_sprites.npz & *_traj.npz)")
+    clean_p.add_argument("--mode", default="auto", choices=["auto", "dual", "roi", "fast"])
+    clean_p.add_argument("--quality", default="invisible", choices=["invisible", "fast"])
+    clean_p.add_argument("--roi", action="append", help="Manual ROI x,y,w,h[,quarter] (repeatable)")
+    clean_p.add_argument("--brands", help="Optional comma-separated brand keywords")
+    clean_p.add_argument("--start", type=float, default=0.0, help="Start offset seconds")
+    clean_p.add_argument("--duration", type=float, help="Optional duration limit seconds")
+    clean_p.add_argument("--no-verify", action="store_true", help="Skip QA verification & montage sheet")
+    clean_p.add_argument("--sheet", help="Verification montage JPEG path")
+    clean_p.add_argument("--report", help="JSON report output path")
+    clean_p.add_argument("--hw", action="store_true", help="Use Apple VideoToolbox hardware encoder")
+    clean_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    clean_p.set_defaults(func=cmd_clean)
+
+    ai_p = sub.add_parser("setup-ai", help="Download ProPainter & LaMa weights after uv sync --extra ai")
+    ai_p.set_defaults(func=cmd_setup_ai)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

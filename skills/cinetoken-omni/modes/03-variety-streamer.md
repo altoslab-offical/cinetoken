@@ -9,7 +9,32 @@ Cut stream VODs as footage (`ingest` transcribes them; `ct find` finds lines), `
 2. Line beats on those moments (`@vod@3:23.2~2.5,line`), narration between them, `burn_subs: pop` (the streamer's own
    lines get word captions too). `+facecam` stacks the face on top of the gameplay; `punch_face` / `push_face` frame
    the reaction with headroom.
-3. `bench: mrbeast_shorts` (or `ref_streamer`, Kai Cenat compilation measured 2026-12-09) in the header: QA B1 shows
+3. A highlight cut made only of line beats (`@vod@tc~dur,line`) and gaps needs no `vo:` and no `drop:` list (v1.5.1).
+   Open with `meme_hook:"RAY GOT *DENIED*|STREAMER U"`; mark chapters with `chapter_pill:"PART 2|THE SNITCH"` (stays on
+   the footage, counts for R2); punchlines `comedy_pop:"BRO *REALLY* SAID THAT"`; meme sounds `vine_boom` `fahhh`
+   `metal_pipe` `boowomp` `bruh_real` `cartoon_slip` `record_scratch` `error_buzz`. Gold samples: `ct qa x.cine --sample`.
+   **Gold standard (Ray / Kai clips)**: `docs/GOLD_STANDARD_RAY.md`; `ct daily short|top <moments.json>` writes
+   the edit (hook_pop rows 1-2, silence + react_stamp on the punch word, Top-N countdown with replays).
+   **US streamer-clip Shorts (the default; reference Zylok.clipss, `bench: ref_zylok`)**: 15-24 s, first cut by
+   1.4 s, ~36 cuts/min (median shot 1.7 s), `burn_subs: pop` (1-2 white caps words, on screen ~97%), bright picture
+   (no dark rigs or looks), stream audio never drops out, about one vine_boom per Short. Lint W341-W343 hold these.
+   Cover the Kai Cenat circle (Kai, Ray, Rakai, Reggie, Agent) and cut yesterday's stream, not old moments.
+   **Chinese-caption highlight Shorts (reference @glazemydaddy, `bench: ref_glaze`)**: 12-33 s, ~53 cuts/min
+   (1.4-1.7 s shots), captions on screen ~75% of the time, almost no meme graphics, 1-2 meme sounds per Short.
+   Set `burn_subs: zh` and add a `zh` column: one caption per row in Taiwanese spoken Mandarin, speaker-keyed
+   (`ray:不行|kai:你才不是`, each speaker keeps one colour), stage directions in stars (`*笑瘋*`, `*找Ray出氣*`) on
+   reaction rows. Translate meaning and tone, short (<= 11 characters a line), never word for word.
+   Keep the stream's sound everywhere: line beats default to the full mix in this mode, and a reaction row on stream
+   footage needs `|quote:<seconds>` (lint W340 gives the exact cell). Score with `ct bench x.mp4 --vs ref_glaze`.
+   **Meme sounds: run `ct sfx x.cine --apply` after the rows are cut, then adjust by hand.** It reads each line beat
+   (words + loudness), picks the moment, keeps ~16/min, 1.5 s apart, no sound twice in a row, and lands line sounds
+   `@punch` (just after the last word). Do not put vine_boom on every card.
+   Comedy kit by moment (all synthesized, CC0): fail/L `sad_trombone` `game_over` `wrong_chord`; bad joke `rimshot`;
+   awkward silence `crickets`; goofy `clown_honk` `squeak` `fart`; hit/roast `bonk` `slap` `punch_cartoon` `whip_crack`;
+   W/reveal `tada` `fanfare` `victory_jingle` `applause`; smooth line `rizz_shimmer` `sparkle` `harp_heaven`;
+   busted `alert_bang` `siren`; chaos `alarm_nuke` `explosion` `glass_break`; drama stop `deep_bong` `gong` `drumroll`;
+   bass hit `bass_boost`. One meme sound per punchline, never two back to back; let silence sit before the sound.
+4. `bench: mrbeast_shorts` (or `ref_streamer`, Kai Cenat compilation measured 2026-12-09) in the header: QA B1 shows
    which edit numbers are off. Measured 2026-12-09: the sample Ray Short made with v1.5 was on par for 16/17
    metrics against the MrBeast Shorts average, with verdict PASS.
 

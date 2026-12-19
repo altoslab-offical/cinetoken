@@ -71,6 +71,24 @@ def test_static_is_a_no_op_filter():
     assert camera.filter_chain("static", 3.0, 1920, 1080) == ""
 
 
+def test_animated_camera_is_subpixel_smooth():
+    import subprocess
+
+    fc = camera.filter_chain("push_slow", 2.0, 1080, 730)
+    assert "format=yuv444p" in fc and "exact=1" in fc and "format=yuv420p" in fc
+    edge_fc = camera.filter_chain("push_fast", 0.9, 600, 200)
+    cmd = [
+        "ffmpeg", "-v", "error", "-f", "lavfi",
+        "-i", "color=black:s=600x200:r=60:d=0.4,drawbox=x=360:y=0:w=240:h=200:c=white:t=fill",
+        "-vf", edge_fc, "-frames:v", "15", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+    ]
+    raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+    arr = np.frombuffer(raw, np.uint8).reshape(15, 200, 600).astype(float)
+    xs = np.array([arr[k, 100].sum() / 255.0 for k in range(15)])
+    deltas = np.abs(np.diff(xs))
+    assert (deltas < 0.05).sum() == 0, deltas
+
+
 def test_identity_rig_is_exact():
     lat = lattice(9)
     assert np.allclose(apply_grade(lat, Grade()), lat)

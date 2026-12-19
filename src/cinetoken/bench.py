@@ -26,6 +26,7 @@ import numpy as np
 
 from . import ffmpeg
 from .critique import Check
+from .filememo import memo
 from .flash import GH, GW
 
 SWIFT_SRC = Path(__file__).with_name("vision.swift")
@@ -51,6 +52,9 @@ METRICS: dict[str, tuple[str, str, str]] = {
     "speech_share": ("speech share", "%", "floor"),
     "silent_share": ("silent share", "%", "ceil"),
     "sound_events_per_min": ("sound events per minute", "/min", "floor"),
+    "dropouts_per_min": ("punchline drop-outs per minute", "/min", "floor"),
+    "bass_hits_per_min": ("bass hits per minute", "/min", "floor"),
+    "level_contrast": ("loud/quiet contrast", "dB", "both"),
     "lufs": ("loudness", "LUFS", "both"),
 }
 PCT = {"short_share", "face_share", "text_share", "speech_share", "silent_share"}
@@ -72,6 +76,10 @@ def vision_bin() -> Path | None:
 def _frames(video: Path, dur: float | None) -> tuple[np.ndarray, float]:
     info = ffmpeg.media_info(video)
     fps = float(info.get("fps") or 30.0)
+    if not dur:  # the whole file: the same decode V1 makes (shared inside a `ct qa` run)
+        from .flash import thumbs_u8
+
+        return thumbs_u8(video), fps
     rng = ["-t", f"{dur:.3f}"] if dur else []
     p = subprocess.run([ffmpeg._bin("ffmpeg"), "-nostdin", "-v", "error", *rng, "-i", str(video), "-an", "-vf",
                         f"scale={GW}:{GH}:flags=area,format=rgb24", "-f", "rawvideo", "-"], capture_output=True)
@@ -128,6 +136,13 @@ def _shots_from(d: np.ndarray, n: int, struct: np.ndarray | None = None) -> list
     return out
 
 
+@memo
+def vision_full(video: Path) -> list[dict] | None:
+    """_vision over the whole file in its own temp dir: what `ct qa` prefetches while the stems run."""
+    with tempfile.TemporaryDirectory(prefix="ctbench_") as td:
+        return _vision(video, None, Path(td))
+
+
 def _vision(video: Path, dur: float | None, tmp: Path) -> list[dict] | None:
     b = vision_bin()
     if b is None:
@@ -169,10 +184,18 @@ def onset_flux(x: np.ndarray, sr: int, hop: int = 256, win: int = 1024) -> np.nd
     return np.concatenate(out) if out else np.zeros(0, np.float32)
 
 
+@memo
+def pcm16k(video: Path) -> np.ndarray:
+    """The whole soundtrack, mono 16 kHz (read-only): prefetched by `ct qa`."""
+    x = ffmpeg.decode_audio(video, sr=16000, mono=True)
+    x.flags.writeable = False
+    return x
+
+
 def _audio(video: Path, dur: float | None) -> dict[str, float]:
     sr = 16000
     try:
-        x = ffmpeg.decode_audio(video, sr=sr, mono=True, dur=dur)
+        x = ffmpeg.decode_audio(video, sr=sr, mono=True, dur=dur) if dur else pcm16k(video)
     except Exception:
         return {}
     if x is None or len(x) < sr:
@@ -205,10 +228,58 @@ def _audio(video: Path, dur: float | None) -> dict[str, float]:
     except Exception:
         pass
     out = {"silent_share": silent, "sound_events_per_min": peaks / (secs / 60), "speech_share": speech}
+    out.update(_sound_design(x, sr, db))
     try:
         out["lufs"] = ffmpeg.loudness(video)["I"] if not dur else float("nan")
     except ffmpeg.FFmpegError:
         pass
+    return out
+
+
+def _sound_design(x: np.ndarray, sr: int, db: np.ndarray) -> dict[str, float]:
+    """How a video uses sound beyond 'how many hits' (Antigravity request 2026-12-09):
+    dropouts_per_min  a sudden 0.2-1.5 s cut to near-silence and back (the punchline audio blackout)
+    bass_hits_per_min sub/low thumps (20-150 Hz) 9 dB above the last 2 s (vine booms, bass-boosted hits, drops)
+    level_contrast    p95 - p10 of the 400 ms level, silence excluded (ducked beds vs drops, quiet vs loud)
+    Sound-effect *kinds* (which meme sound) are not recognised: that needs a trained classifier."""
+    secs = len(x) / sr
+    out: dict[str, float] = {}
+    # drop-outs, on the 100 ms level track
+    n = len(db)
+    drops, k = 0, 10
+    while k < n - 2:
+        base = float(np.median(db[k - 10:k]))
+        if db[k] < base - 18 and base > np.percentile(db, 40):
+            j = k
+            while j < n and db[j] < base - 12 and j - k < 16:
+                j += 1
+            if 2 <= j - k <= 15 and j < n and db[j] > base - 8:
+                drops += 1
+                k = j + 5
+                continue
+        k += 1
+    out["dropouts_per_min"] = drops / (secs / 60)
+    # bass hits: low-band energy per 50 ms
+    w = sr // 20
+    m = len(x) // w
+    if m > 40:
+        frames = x[: m * w].reshape(m, w) * np.hanning(w)
+        spec = np.abs(np.fft.rfft(frames, axis=1)) ** 2
+        f = np.fft.rfftfreq(w, 1 / sr)
+        low = 10 * np.log10(spec[:, (f >= 20) & (f <= 150)].sum(axis=1) + 1e-12)
+        hits, last = 0, -100
+        for i in range(40, m - 1):
+            if low[i] >= low[i - 1] and low[i] >= low[i + 1] and low[i] > np.median(low[i - 40:i]) + 9 and i - last >= 5:
+                hits += 1
+                last = i
+        out["bass_hits_per_min"] = hits / (secs / 60)
+    # contrast over 400 ms windows, silence excluded
+    q = len(db) // 4
+    if q > 10:
+        st = db[: q * 4].reshape(q, 4).mean(axis=1)
+        st = st[st > np.percentile(db, 90) - 30]
+        if len(st) > 10:
+            out["level_contrast"] = float(np.percentile(st, 95) - np.percentile(st, 10))
     return out
 
 
@@ -253,8 +324,11 @@ def _measure(video: Path, dur: float | None = None) -> dict[str, float]:
         "saturation": float(hsv_s.mean()),
         "brightness": float(sub.mean() / 255),
     }
-    with tempfile.TemporaryDirectory(prefix="ctbench_") as td:
-        vis = _vision(video, dur, Path(td))
+    if dur:
+        with tempfile.TemporaryDirectory(prefix="ctbench_") as td:
+            vis = _vision(video, dur, Path(td))
+    else:
+        vis = vision_full(video)
     if vis:
         n = len(vis)
         m["face_share"] = sum(bool(v["faces"]) for v in vis) / n
@@ -273,7 +347,7 @@ def save_profile(name: str, measures: list[dict[str, float]], sources: list[str]
     for k in METRICS:
         vals = [mm[k] for mm in measures if k in mm]
         if vals:
-            prof["metrics"][k] = {"min": min(vals), "max": max(vals), "mean": float(np.mean(vals))}
+            prof["metrics"][k] = {"min": min(vals), "max": max(vals), "mean": float(np.mean(vals)), "p50": float(np.median(vals))}
     d = home() / "bench"
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{name}.json"
@@ -308,10 +382,16 @@ SLACK = {"silent_share": 0.03, "short_share": 0.05, "first_cut": 0.5, "text_firs
 INFO_ONLY = {"lufs"}  # masters differ (MrBeast files sit near -7 LUFS; YouTube turns them down to ~-14): shown, not scored
 
 
+def center(r: dict) -> float:
+    """A metric's typical reference value: the median when the profile has one (market samples have outliers: one
+    hit whose first cut is at 24 s pulls the mean of 20 to 4.6 s while the median is 2.7 s), else the mean."""
+    return r.get("p50", r["mean"])
+
+
 def target(k: str, r: dict) -> tuple[float, float]:
-    """(low, high) a cut must stay within to be on par with the references' AVERAGE (not their weakest video)."""
+    """(low, high) a cut must stay within to be on par with the references' typical video (not their weakest)."""
     how = METRICS[k][2]
-    mean = r["mean"]
+    mean = center(r)
     slack = SLACK.get(k, 0.0)
     if how == "floor":
         return min(mean * FLOOR_K, mean - slack), float("inf")

@@ -16,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .filememo import memo
+
 
 class FFmpegError(RuntimeError):
     pass
@@ -130,7 +132,13 @@ def has_working_videotoolbox() -> bool:
 
 
 def loudness(path: str | Path) -> dict[str, float]:
-    """Integrated loudness (LUFS) and true peak (dBTP) via the EBU R128 scanner."""
+    """Integrated loudness (LUFS) and true peak (dBTP) via the EBU R128 scanner (one scan per file in a `ct qa` run:
+    T1 and B1 share it)."""
+    return dict(_loudness(path))
+
+
+@memo
+def _loudness(path: str | Path) -> dict[str, float]:
     p = subprocess.run(
         [_bin("ffmpeg"), "-nostdin", "-hide_banner", "-i", str(path), "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-"],
         capture_output=True,
@@ -145,6 +153,7 @@ def loudness(path: str | Path) -> dict[str, float]:
     return {"I": f(i[1]), "TP": f(tp[1])}
 
 
+@memo
 def count_frames(path: str | Path) -> int:
     p = subprocess.run(
         [_bin("ffprobe"), "-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],

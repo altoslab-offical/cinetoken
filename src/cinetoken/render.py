@@ -35,7 +35,7 @@ from .project import assets_dir
 from .rigs import Rig, get_rig
 from .timeline import Layer, Piece, Timeline, VSeg
 
-VERSION = "seg-v6"  # v1.5: scroll, facecam, look mods in the DSL, face moves aim the eyes at 40 %
+VERSION = "seg-v8"  # v1.6: 2x yuv444p sub-pixel smooth camera crop + 60fps defaults
 MATTE_FRAC = 0.86
 
 
@@ -48,13 +48,22 @@ class Settings:
     encoder: str  # vt | x264
     lut_interp: str
 
+    def final_kbps(self) -> int:
+        """Upload master bitrate: 16 Mbps for 1080p30 (2x YouTube's recommended 8 Mbps, so its re-encode has headroom),
+        scaled by pixels and sqrt(fps). VideoToolbox's quality mode (-q:v) had no ceiling: 130-540 Mbps on grain."""
+        px = self.width * self.height / (1920 * 1080)
+        return int(16000 * px * (self.fps / 30) ** 0.5)
+
     def encode_args(self) -> list[str]:
         g = str(self.fps * 2)
+        k = self.final_kbps()
+        cap = ["-maxrate", f"{int(k * 1.5)}k", "-bufsize", f"{k * 2}k"]
         if self.encoder == "vt":
-            rate = ["-b:v", "1800k"] if self.mode == "preview" else ["-q:v", "84"]
+            rate = ["-b:v", "1800k"] if self.mode == "preview" else ["-b:v", f"{k}k", *cap]
             codec = ["-c:v", "h264_videotoolbox", "-profile:v", "high", *rate]
         else:
-            codec = ["-c:v", "libx264", "-preset", "veryfast" if self.mode == "preview" else "medium", "-crf", "28" if self.mode == "preview" else "16", "-profile:v", "high"]
+            codec = ["-c:v", "libx264", "-preset", "veryfast" if self.mode == "preview" else "medium", "-crf", "28" if self.mode == "preview" else "16",
+                     *([] if self.mode == "preview" else cap), "-profile:v", "high"]
         return [*codec, "-g", g, "-bf", "0", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-video_track_timescale", str(self.fps * 512)]
 
 
@@ -208,6 +217,26 @@ FACECAM_TOP = 0.38  # share of the 9:16 frame for the streamer's face
 FACECAM_W = 0.30    # face window width as a share of the 16:9 source
 
 
+def _facecam_crop(layer: Layer, sw: int, sh: int, W: int, top: int) -> tuple[int, int, int, int]:
+    """The (w, h, x, y) window of the sw x sh source shown in the W x top band. With a webcam inset (focus.aim_faces)
+    the window is the largest one of the band's aspect inside the inset, centred on the face; else a FACECAM_W
+    window around the face (or the lower-right corner when there is none)."""
+    fx, fy = layer.face or (0.84, 0.78)  # no face found: lower-right, the usual facecam corner
+    if layer.facebox:
+        bx, by, bw, bh = (v * d for v, d in zip(layer.facebox, (sw, sh, sw, sh)))
+        fw = _even(min(bw, bh * W / top))
+        fh = _even(min(bh, fw * top / W))
+        x = min(max(fx * sw - fw / 2, bx), bx + bw - fw)
+        y = min(max(fy * sh - fh * 0.42, by), by + bh - fh)  # eyes a little above the band centre
+    else:
+        fw = _even(sw * FACECAM_W)
+        fh = _even(fw * top / W)
+        x, y = fx * sw - fw / 2, fy * sh - fh / 2
+    x = int(min(max(x, 0), sw - fw)) // 2 * 2
+    y = int(min(max(y, 0), sh - fh)) // 2 * 2
+    return fw, fh, x, y
+
+
 def _facecam_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab: str) -> str:
     """Streamer Shorts stack: face window on top, gameplay centre below, a thin bar between."""
     W, H = s.width, s.height
@@ -215,18 +244,41 @@ def _facecam_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, 
     raw = _stream(g, layer.pieces, frames, sw, sh, s, f"{lab}s")
     top = _even(H * FACECAM_TOP)
     bot = H - top
-    fx, fy = layer.face or (0.84, 0.78)  # no face found: lower-right, the usual facecam corner
-    fw = _even(sw * FACECAM_W)
-    fh = _even(fw * top / W)
-    x = int(min(max(fx * sw - fw / 2, 0), sw - fw)) // 2 * 2
-    y = int(min(max(fy * sh - fh / 2, 0), sh - fh)) // 2 * 2
+    fw, fh, x, y = _facecam_crop(layer, sw, sh, W, top)
     gw = _even(min(sw, sh * W / bot))
-    cam = camera.filter_chain(layer.cam, layer.shot_dur, W, bot, layer.t0) or "null"
+    on_face = "face_move" in layer.cam.split("+")  # story Shorts: the move follows the streamer, the game holds
+    cam = camera.filter_chain(layer.cam, layer.shot_dur, W, top if on_face else bot, layer.t0) or "null"
+    fcam, gcam = (cam, "null") if on_face else ("null", cam)
     g.chains.append(
         f"{raw}split=2[{lab}fa][{lab}ga];"
-        f"[{lab}fa]crop={fw}:{fh}:{x}:{y},scale={W}:{top}:flags=lanczos[{lab}ft];"
-        f"[{lab}ga]crop={gw}:{sh}:{(sw - gw) // 2 // 2 * 2}:0,scale={W}:{bot}:flags=lanczos,{cam}[{lab}gb];"
+        f"[{lab}fa]crop={fw}:{fh}:{x}:{y},scale={W}:{top}:flags=lanczos,{fcam}[{lab}ft];"
+        f"[{lab}ga]crop={gw}:{sh}:{(sw - gw) // 2 // 2 * 2}:0,scale={W}:{bot}:flags=lanczos,{gcam}[{lab}gb];"
         f"[{lab}ft][{lab}gb]vstack=2,drawbox=x=0:y={top - 3}:w={W}:h=6:color=black:t=fill[{lab}c]"
+    )
+    return _finish(g, layer, s, rig, lab)
+
+
+GAMEBOX_X = (0.25, 0.82)  # game area of a 16:9 stream: right of the webcam inset (left edge), left of the chat (right edge)
+
+
+def _gamebox_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab: str) -> str:
+    """Game-only 9:16 (no streamer): the game area between the webcam inset and the chat overlay, full height, fit to
+    the frame width (a ~1.07x downscale, so it stays sharp; a 9:16 centre crop would upscale 1.8x) over a blurred,
+    darker copy of itself, centred. The camera move runs inside the box. Five Star Files, owner 2026-12-12: the GTA
+    channel shows the game, Ray's channel shows Ray."""
+    W, H = s.width, s.height
+    sw, sh = _even(W * 16 / 9), W
+    raw = _stream(g, layer.pieces, frames, sw, sh, s, f"{lab}s")
+    gx, gw = _even(sw * GAMEBOX_X[0]), _even(sw * (GAMEBOX_X[1] - GAMEBOX_X[0]))
+    bh = _even(W * sh / gw)
+    y = _even((H - bh) / 2)
+    cam = camera.filter_chain(layer.cam, layer.shot_dur, W, bh, layer.t0) or "null"
+    g.chains.append(
+        f"{raw}crop={gw}:{sh}:{gx}:0,split=2[{lab}fg0][{lab}bg0];"
+        f"[{lab}bg0]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma={H * 0.03:.1f},"
+        f"eq=brightness=-0.16:saturation=0.8[{lab}bg1];"
+        f"[{lab}fg0]scale={W}:{bh}:flags=lanczos,{cam}[{lab}fg1];"
+        f"[{lab}bg1][{lab}fg1]overlay=0:{y}:format=auto,format=yuv420p[{lab}c]"
     )
     return _finish(g, layer, s, rig, lab)
 
@@ -273,6 +325,8 @@ def layer_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab
         return _scroll_graph(g, layer, frames, s, rig, lab, up=move0 == "scroll_up")
     if "facecam" in mods0 and H > W and not split:
         return _facecam_graph(g, layer, frames, s, rig, lab)
+    if "gamebox" in mods0 and H > W and not split:
+        return _gamebox_graph(g, layer, frames, s, rig, lab)
     if split:
         hw = _even(W / 2)
         left = _stream(g, layer.pieces, frames, hw, H, s, f"{lab}l")
@@ -281,7 +335,7 @@ def layer_graph(g: _Graph, layer: Layer, frames: int, s: Settings, rig: Rig, lab
         raw = f"[{lab}raw]"
     else:
         raw = _stream(g, layer.pieces, frames, cw, ch, s, f"{lab}s")
-    cam = camera.filter_chain(layer.cam, layer.shot_dur, cw, ch, layer.t0) or "null"
+    cam = camera.filter_chain(layer.cam, layer.shot_dur, cw, ch, layer.t0, track_x=layer.track_x) or "null"
     if box_kind:
         is_cbox = box_kind == "cinema_box"
         mask, shadow = _matte_assets(s, cw, ch, y=y, radius_frac=0.003 if is_cbox else 0.014)
@@ -331,7 +385,8 @@ def body_command(v: VSeg, s: Settings, rig: Rig, out: Path, mg_dir: Path | None)
     graded = layer_graph(g, v.layer, v.frames, s, rig, "b")
     tail = _tail(rig)
     if mg_dir is not None:
-        mi = g.input(["-framerate", str(s.fps), "-start_number", "1", "-i", str(mg_dir / "f_%05d.png")])
+        start = 1 + (v.mg_run[0] if v.mg_run else 0)  # a held card picks up where the previous row left it
+        mi = g.input(["-framerate", str(s.fps), "-start_number", str(start), "-i", str(mg_dir / "f_%05d.png")])
         g.chains.append(f"{graded}{tail}[pre];[{mi}:v]format=rgba[mg];[pre][mg]overlay=0:0:format=auto:eof_action=pass,format=yuv420p[out]")
     else:
         g.chains.append(f"{graded}{tail},format=yuv420p[out]")
@@ -362,6 +417,30 @@ def render_trans(v: VSeg, s: Settings, rig: Rig, out: Path) -> None:
 
 # ---------------------------------------------------------------- keys + prep
 
+def card_runs(vsegs: list[VSeg]) -> list[VSeg]:
+    """Hold one text card across consecutive rows instead of replaying its entrance on every cut (the timeline
+    model of Kanvis Studio: a card has its own start and length, 2026-12-12). Rows touching end to end whose card
+    says the same thing (style flags like 'hold' aside) become one run: the first row's card renders once for the
+    whole run and each row shows its slice of it."""
+    from .lint import TEXT_MG, _card_text
+
+    def sig(v):
+        return (v.mg.type, _card_text(v.mg.args)) if v.kind == "body" and v.mg is not None and v.mg.type in TEXT_MG else None
+
+    out, k = list(vsegs), 0
+    while k < len(out):
+        j = k
+        while (j + 1 < len(out) and sig(out[k]) is not None and sig(out[j + 1]) == sig(out[k])
+               and out[j].frame_start + out[j].frames == out[j + 1].frame_start):
+            j += 1
+        if j > k:
+            total, off, first = sum(v.frames for v in out[k:j + 1]), 0, out[k].mg
+            for i in range(k, j + 1):
+                out[i] = replace(out[i], mg=first, mg_run=(off, total))
+                off += out[i].frames
+        k = j + 1
+    return out
+
 def seg_key(v: VSeg, s: Settings, rig: Rig, fingerprints: dict[str, str]) -> str:
     lp = lut_path(rig)
 
@@ -369,6 +448,10 @@ def seg_key(v: VSeg, s: Settings, rig: Rig, fingerprints: dict[str, str]) -> str
         if layer is None:
             return None
         d = asdict(layer)
+        if d["facebox"] is None:
+            del d["facebox"]  # keys of shots without a webcam box stay as they were before the field existed
+        if d.get("track_x") is None:
+            d.pop("track_x", None)  # keep existing cache keys unchanged for untracked shots
         for p in d["pieces"] + d["pieces2"]:
             p["fp"] = fingerprints.get(p["media"], "")
         return d
@@ -381,6 +464,8 @@ def seg_key(v: VSeg, s: Settings, rig: Rig, fingerprints: dict[str, str]) -> str
         "settings": asdict(s), "rig": rig.name, "lut": hashlib.sha1(lp.read_bytes()).hexdigest() if lp else None,
         "tail": _tail(rig), "theme": rig.theme, "x3d": v.x3d, "s3d": _s3d_code(v) if _uses_3d(v) else None,
     }
+    if v.mg_run:  # only held cards get the field: every other segment keeps the key it had before
+        blob["mgrun"] = list(v.mg_run)
     return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:24]
 
 
@@ -535,7 +620,7 @@ def render_video(tl: Timeline, ingest: Ingest, s: Settings, cache: Path, workers
     segdir.mkdir(parents=True, exist_ok=True)
     fps_map = {m.id: m.fingerprint for m in ingest.media}
     jobs, paths, stats = [], [], VideoStats(rendered_rows=[])
-    for v in tl.vsegs:
+    for v in card_runs(tl.vsegs):
         key = seg_key(v, s, rig, fps_map)
         p = segdir / f"{key}.mp4"
         paths.append(p)
@@ -560,7 +645,8 @@ def render_video(tl: Timeline, ingest: Ingest, s: Settings, cache: Path, workers
             if v.mg is not None and v.mg.type in COMPONENTS:
                 pal = _palette(v.layer, s) if v.mg.type == "palette_bar" else None
                 tm = time.time()
-                mg_dir = mgr.render(MgJob(v.mg, v.frames, s.width, s.height, s.fps, rig.theme, pal), cache)
+                frames = v.mg_run[1] if v.mg_run else v.frames  # a held card renders once for its whole run
+                mg_dir = mgr.render(MgJob(v.mg, frames, s.width, s.height, s.fps, rig.theme, pal), cache)
                 stats.mg_seconds += time.time() - tm
             prepared.append((replace(v, layer=layer, layer_a=layer_a), p, mg_dir))
 

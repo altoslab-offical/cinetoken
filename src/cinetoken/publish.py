@@ -188,15 +188,24 @@ def chapters(edit, tl, opening: str = "") -> list[str]:
     out = []
     for i, s in enumerate(edit.shots):
         mgs = ([s.mg] if s.mg else []) + list(s.mg3)
-        card = next((m for m in mgs if m.type in ("chapter_card", "hook_title")), None)
+        card = next((m for m in mgs if m.type in ("chapter_card", "chapter_pill", "hook_title", "meme_hook", "hook_pop")), None)
+        if card is not None and card.type == "hook_pop" and (len(card.args) > 2 and card.args[2] == "hold"):
+            card = None if i else card
         if card is None and i:
             continue
         t = tl.shot_frames[i][0] / tl.fps
-        if card is not None and card.type == "chapter_card":
+        if card is not None and card.type in ("chapter_card", "chapter_pill"):
             label = card.args[-1] if card.args else "Chapter"
+        elif card is not None and card.type == "hook_pop" and out and card.args and card.args[0].startswith("#"):
+            label = " ".join(card.args[:2]).strip()
         elif not out:
             label = opening or (card.args[0] if card is not None and card.args else "Intro")
         else:
             continue
-        out.append(f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{int(t % 60):02d} {label}" if t >= 3600 else f"{int(t // 60)}:{int(t % 60):02d} {label}")
-    return out
+        if out and t - out[-1][0] < 10:  # YouTube: chapters >= 10 s; a short cold open folds into the first chapter
+            if len(out) == 1:
+                out[0] = (0.0, label)
+            continue
+        out.append((t, label))
+    return [f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{int(t % 60):02d} {label}" if t >= 3600 else f"{int(t // 60)}:{int(t % 60):02d} {label}"
+            for t, label in out]

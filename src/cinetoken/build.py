@@ -59,7 +59,7 @@ def _build(project: Project, text: str, mode: str, *, encoder: str | None = None
     subs_overlay = None
     if edit.burn_subs != "none":
         slots = None
-        if edit.burn_subs == "pop":
+        if captions.is_pop_style(edit.burn_subs):
             from .subsafe import pop_slots
 
             slots = pop_slots(edit, tl, ingest, paths, s.width, s.height, project.cache / "subpos", project.renders / f"{out.stem}.subpos.json")

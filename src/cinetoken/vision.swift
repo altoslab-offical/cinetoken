@@ -22,7 +22,16 @@ for path in CommandLine.arguments.dropFirst() {
             let b = f.boundingBox
             faces.append([Double(b.minX), Double(1 - b.maxY), Double(b.width), Double(b.height)])
         }
-        for t in tr.results ?? [] {
+        var found = tr.results ?? []
+        if found.isEmpty {  // the fast reader is Latin-only: Chinese/Japanese captions need the accurate one
+            let cjk = VNRecognizeTextRequest()
+            cjk.recognitionLevel = .accurate
+            cjk.recognitionLanguages = ["zh-Hant", "zh-Hans", "ja-JP"]
+            cjk.usesLanguageCorrection = false
+            try? VNImageRequestHandler(cgImage: img, options: [:]).perform([cjk])
+            found = cjk.results ?? []
+        }
+        for t in found {
             guard let c = t.topCandidates(1).first, c.confidence >= 0.3 else { continue }
             let b = t.boundingBox
             text.append([Double(b.minX), Double(1 - b.maxY), Double(b.width), Double(b.height), c.string])

@@ -24,8 +24,8 @@ from .model import Anchor, Bgm, Cut, Edit, Mg, Sfx, Shot, VisRef
 META_KEYS = {"v", "title", "rig", "aspect", "fps", "pace", "burn_subs", "bench", "denoise", "gold", "bgm", "drop", "guard", "look", "stage_3d", "mode", "vo", "score"}
 META_ALIASES = {"fair_use_guard": "guard", "version": "v", "stage": "stage_3d", "stage3d": "stage_3d"}
 REQUIRED_FIELDS = ("at", "vis", "cam", "cut")
-OPTIONAL_FIELDS = ("mg", "sfx")
-FIELD_ALIASES = {"talk": "at", "anchor": "at", "audio": "at", "visual": "vis", "camera": "cam", "cam_3d": "cam", "transition": "cut",
+OPTIONAL_FIELDS = ("mg", "sfx", "zh")
+FIELD_ALIASES = {"sub": "zh", "cap": "zh", "zh_sub": "zh", "talk": "at", "anchor": "at", "audio": "at", "visual": "vis", "camera": "cam", "cam_3d": "cam", "transition": "cut",
                  "mg_3d": "mg", "fx_mg": "mg", "fx": "sfx"}
 NULL = {"_", "", "-", "none"}
 BUILTIN_VIS = {"talk", "black", "paper"}
@@ -210,10 +210,11 @@ def parse(text: str) -> tuple[Edit | None, list[Issue]]:
             else:
                 issues.append(Issue("E001", "gold must be a profile name (letters, digits, _ -)", field="gold", value=val))
         elif k == "burn_subs":
-            if val in ("none", "cinema", "trailer", "pop"):
+            valid_subs = ("none", "cinema", "trailer", "pop", "pop:bold", "pop:clean", "pop:neon", "pop:cinema", "tag", "zh")
+            if val in valid_subs:
                 edit.burn_subs = val  # type: ignore[assignment]
             else:
-                issues.append(Issue("E001", "unknown burn_subs", field="burn_subs", value=val, hints=["none", "cinema", "trailer", "pop"]))
+                issues.append(Issue("E001", "unknown burn_subs", field="burn_subs", value=val, hints=list(valid_subs)))
         elif k == "guard":
             if val in ("strict", "rights", "off"):
                 edit.guard = val  # type: ignore[assignment]
@@ -232,7 +233,7 @@ def parse(text: str) -> tuple[Edit | None, list[Issue]]:
                 else:
                     edit.score.append((sid.strip().lstrip("#"), mid.strip().lstrip("#")))
         elif k == "drop":
-            edit.drop = [_norm_sid(x.strip().lstrip("#")) for x in val.split(",") if x.strip()]
+            edit.drop = [sid for x in val.split(",") if x.strip() for sid in _sid_range(x.strip().lstrip("#"))]
         elif k == "look":
             issues.append(Issue("I203", "look is set by the rig; ignored", field="look", value=val))
         elif k == "mode":
@@ -271,11 +272,53 @@ def parse(text: str) -> tuple[Edit | None, list[Issue]]:
         issues += si
         if shot is not None:
             edit.shots.append(shot)
+    if edit.mode == "variety-streamer":  # a stream's crowd, game and room sound is the show: keep the full mix
+        for sh in edit.shots:
+            if sh.at.line_media and not sh.at.stem_set:
+                sh.at.stem = "full"
+                if sh.vis is not None and sh.vis.line:
+                    sh.vis.stem = "full"
     return edit, issues
 
 
 def _norm_sid(s: str) -> str:
     return s
+
+
+def _sid_range(s: str) -> list[str]:
+    """`s136-s289` (or `s136-289`) -> every id in between, zero-padded like the first one."""
+    m = re.fullmatch(r"s(\d+)-s?(\d+)", s)
+    if not m or int(m.group(2)) < int(m.group(1)):
+        return [_norm_sid(s)]
+    w = len(m.group(1))
+    return [f"s{i:0{w}d}" for i in range(int(m.group(1)), int(m.group(2)) + 1)]
+
+
+def _sid_runs(ids: list[str]) -> list[str]:
+    """Inverse of _sid_range for the formatter: consecutive ids collapse to `a-b`."""
+    out: list[str] = []
+    run: list[str] = []
+
+    def flush():
+        if len(run) >= 3:
+            out.append(f"{run[0]}-{run[-1]}")
+        else:
+            out.extend(run)
+        run.clear()
+
+    for sid in ids:
+        m = re.fullmatch(r"s(\d+)", sid)
+        prev = re.fullmatch(r"s(\d+)", run[-1]) if run else None
+        if m and prev and int(m.group(1)) == int(prev.group(1)) + 1 and len(m.group(1)) == len(prev.group(1)):
+            run.append(sid)
+            continue
+        flush()
+        if m:
+            run.append(sid)
+        else:
+            out.append(sid)
+    flush()
+    return out
 
 
 def _parse_bgm(s: str) -> tuple[Bgm | None, list[Issue]]:
@@ -322,7 +365,7 @@ def parse_anchor(s: str) -> tuple[Anchor | None, Issue | None]:
         stem = STEMS.get(m[4] or "vocals")
         if t is None or stem is None:
             return None, Issue("E001", "bad line anchor", field="at", value=s, hints=["@f_film@44:03.92~1.66", "@f_film@44:03.92~1.66|stem:full"])
-        return Anchor(kind="gap", seconds=float(m[3]), line_media=m[1], line_in=t, stem=stem), None
+        return Anchor(kind="gap", seconds=float(m[3]), line_media=m[1], line_in=t, stem=stem, stem_set=m[4] is not None), None
     if s in NULL:
         return Anchor(kind="gap", seconds=DEFAULT_GAP), Issue("W110", f"no anchor: {DEFAULT_GAP:g}s gap assumed", field="at", hints=["_~2.5"])
     return None, Issue("E001", "bad anchor", field="at", value=s, hints=["s05", "s05-s07", "s05:1/2", "_~2.5", "@f_film@44:03.92~1.66"])
@@ -479,8 +522,8 @@ def parse_sfx(s: str) -> tuple[list[Sfx], list[Issue]]:
         name = catalog.canon("sfx", name)
         if name not in catalog.SFX:
             issues.append(Issue("E001", "unknown sfx", field="sfx", value=name, hints=catalog.suggest(name, list(catalog.SFX))))
-        elif at and at not in ("cut", "mid", "end"):
-            issues.append(Issue("E001", "bad sfx anchor", field="sfx", value=item, hints=[f"{name}@cut", f"{name}@mid", f"{name}@end"]))
+        elif at and at not in ("cut", "mid", "end", "punch"):
+            issues.append(Issue("E001", "bad sfx anchor", field="sfx", value=item, hints=[f"{name}@cut", f"{name}@mid", f"{name}@end", f"{name}@punch"]))
         else:
             out.append(Sfx(name=name, at=at or catalog.SFX_DEFAULT_AT.get(name, "cut")))  # type: ignore[arg-type]
     return out, issues
@@ -513,6 +556,8 @@ def parse_row(n: int, row: dict[str, str]) -> tuple[Shot | None, list[Issue]]:
     sfx, sis = parse_sfx(unquote(row.get("sfx", "")))
     for i in sis:
         tag(i)
+    zh = unquote(row.get("zh", "")).strip()
+    zh = "" if zh in NULL else zh
     if anchor is not None and anchor.line_media and vis is not None:
         # a movie-line beat: the picture is the line itself unless the row says otherwise
         if vis.id in ("line", "_", "talk"):
@@ -524,7 +569,7 @@ def parse_row(n: int, row: dict[str, str]) -> tuple[Shot | None, list[Issue]]:
         vis.quote, vis.line, vis.stem = anchor.seconds, True, anchor.stem
     if anchor is None or vis is None or cam is None or cut is None or any(i.level == "E" for i in issues):
         return None, issues
-    return Shot(row=n, at=anchor, vis=vis, cam=cam, cut=cut, mg=mg, mg3=mg3, sfx=sfx), issues
+    return Shot(row=n, at=anchor, vis=vis, cam=cam, cut=cut, mg=mg, mg3=mg3, sfx=sfx, zh=zh), issues
 
 
 # ---------------------------------------------------------------- emit (fmt)
@@ -544,7 +589,7 @@ def emit_vis(v: VisRef) -> str:
     return s
 
 
-def emit_row(s: Shot) -> str:
+def emit_row(s: Shot, zh_col: bool = False) -> str:
     a = s.at
     if a.line_media:
         at = f"@{a.line_media}@{fmt_time(a.line_in or 0)}~{a.seconds:g}" + ("|stem:full" if a.stem == "full" else "")
@@ -566,7 +611,7 @@ def emit_row(s: Shot) -> str:
     if s.mg3:
         mg = "+".join(([mg] if s.mg else []) + [m.type + (":" + _q("|".join(m.args)) if m.args else "") for m in s.mg3])
     sfx = "+".join(x.name + ("" if x.at == catalog.SFX_DEFAULT_AT.get(x.name, "cut") else f"@{x.at}") for x in s.sfx) or "_"
-    return ",".join([at, vis, s.cam, cut, mg, sfx])
+    return ",".join([at, vis, s.cam, cut, mg, sfx] + ([_q(s.zh) if s.zh else "_"] if zh_col else []))
 
 
 def emit(edit: Edit) -> str:
@@ -595,9 +640,11 @@ def emit(edit: Edit) -> str:
         opts = [f"duck={b.duck}"] + ([f"gain={b.gain_db:g}"] if b.gain_db is not None else [])
         lines.append(f"bgm: {b.id}|{'|'.join(opts)}")
     if edit.drop:
-        lines.append(f"drop[{len(edit.drop)}]: {','.join(edit.drop)}")
-    lines.append(f"shots[{len(edit.shots)}]{{at,vis,cam,cut,mg,sfx}}:")
-    lines += ["  " + emit_row(s) for s in edit.shots]
+        runs = _sid_runs(edit.drop)
+        lines.append(f"drop[{len(runs)}]: {','.join(runs)}")
+    zh_col = any(s.zh for s in edit.shots)
+    lines.append(f"shots[{len(edit.shots)}]{{at,vis,cam,cut,mg,sfx{',zh' if zh_col else ''}}}:")
+    lines += ["  " + emit_row(s, zh_col) for s in edit.shots]
     return "\n".join(lines) + "\n"
 
 

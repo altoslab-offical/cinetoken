@@ -30,6 +30,13 @@ def _range(spec: str | None, m: Media) -> tuple[float, float]:
     return max(0.0, lo), min(m.dur, hi)
 
 
+def media_lines(ing: Ingest, m: Media) -> list[tuple[float, float, str]]:
+    """Dialogue of a media file: film/video lines, or for a talk source (VOD, podcast, voice-over) its sentences."""
+    if m.lines:
+        return list(m.lines)
+    return [(s.start, s.end, s.text) for s in ing.sentences if s.src == m.id]
+
+
 def scenes_in(m: Media, lo: float, hi: float) -> list[tuple[int, float, float]]:
     sc = m.scenes or [(0.0, m.dur)]
     return [(k, a, b) for k, (a, b) in enumerate(sc, start=1) if b > lo and a < hi]
@@ -45,6 +52,10 @@ def look(ing: Ingest, media_id: str, spec: str | None, out_dir: Path, n: int = 2
         raise ValueError(f"unknown media {media_id}")
     lo, hi = _range(spec, m)
     picks = scenes_in(m, lo, hi)
+    if len(picks) < min(n, 4) and m.kind != "image" and hi - lo > 2.0 * n:
+        # one long scene (a stream VOD, a podcast): n evenly spaced tiles instead of one
+        edges = np.linspace(lo, hi, n + 1)
+        picks = [(k, float(a), float(b)) for k, (a, b) in enumerate(zip(edges[:-1], edges[1:]), start=1)]
     if len(picks) > n:  # evenly spread over the range
         idx = np.linspace(0, len(picks) - 1, n).round().astype(int)
         picks = [picks[i] for i in sorted(set(idx))]
@@ -65,7 +76,7 @@ def look(ing: Ingest, media_id: str, spec: str | None, out_dir: Path, n: int = 2
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"look_{m.id}_{int(lo)}_{int(hi)}.jpg"
     sheet.save(out, quality=82)
-    lines = [f"{fmt_time(s)} {t}" for s, e, t in m.lines if e > lo and s < hi]
+    lines = [f"{fmt_time(s)} {t}" for s, e, t in media_lines(ing, m) if e > lo and s < hi]
     return out, lines
 
 
@@ -76,7 +87,7 @@ def find(ing: Ingest, media_id: str, query: str, limit: int = 12) -> list[str]:
     q = query.lower()
     qw = set(re.findall(r"[a-z']+", q))
     scored = []
-    for s, e, t in m.lines:
+    for s, e, t in media_lines(ing, m):
         tl = t.lower()
         if q in tl:
             score = 2.0

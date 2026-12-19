@@ -49,6 +49,10 @@ def _get_model():
 
         _model = get_model(MODEL)
         _model.eval()
+        try:  # keep the weights on the device: apply_model otherwise copies them there and back on every call
+            _model.to(_device())
+        except Exception:
+            pass
     return _model
 
 
@@ -73,6 +77,27 @@ def separate(x: np.ndarray, sr: int = SR_MODEL, shifts: int = 1) -> dict[str, np
                     raise
     out = out * sd + mu
     return {name: out[i].cpu().numpy().T.astype(np.float32) for i, name in enumerate(m.sources)}
+
+
+def rest_db(x: np.ndarray, cache: Path) -> float:
+    """Non-vocal (drums + bass + other) RMS in dBFS of a mono 44.1 kHz clip re-separated with shifts=0 (C4's
+    measurement). Deterministic, so the number is cached under a hash of the model and the exact samples: a cut
+    re-checked after a patch only separates the lines whose audio changed."""
+    import json
+
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    key = hashlib.sha256(f"{MODEL}|rest_db|shifts=0|{x.shape}|".encode() + x.tobytes()).hexdigest()[:24]
+    f = cache / "stems" / f"rest_{key}.json"
+    try:
+        return float(json.loads(f.read_text())["rest_db"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    src = separate(np.stack([x, x], 1), shifts=0)
+    rest = sum(v for k, v in src.items() if k != "vocals").mean(1)
+    db = 20 * np.log10(float(np.sqrt(np.mean(rest.astype(np.float64) ** 2))) + 1e-12)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"rest_db": db}))
+    return db
 
 
 def _resample(x: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:

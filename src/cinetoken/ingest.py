@@ -96,6 +96,16 @@ def split_sentences(words: list[Word], *, max_s: float = 7.0) -> list[list[Word]
     return out
 
 
+def spread_words(text: str, start: float, end: float) -> list[Word]:
+    """A segment's words timed evenly across it: the fallback when word alignment fails."""
+    toks = text.split() if not _is_cjk(text) else list(text.replace(" ", ""))
+    if not toks:
+        return []
+    step = (end - start) / len(toks)
+    return [Word(w=(" " + t) if not _is_cjk(t) else t, start=round(start + k * step, 3), end=round(start + (k + 1) * step, 3))
+            for k, t in enumerate(toks)]
+
+
 def transcribe(path: Path, model_name: str, language: str | None, log: Log) -> list[tuple[float, float, str, list[Word]]]:
     from faster_whisper import WhisperModel
 
@@ -105,20 +115,25 @@ def transcribe(path: Path, model_name: str, language: str | None, log: Log) -> l
     # Decode with our ffmpeg, not faster-whisper's PyAV path: PyAV releases have broken
     # its decode_audio() (unexpected `metadata_errors` kwarg with faster-whisper 1.2.1).
     audio = ffmpeg.decode_audio(path, sr=16000, mono=True)
-    segments, info = model.transcribe(
-        audio,
-        language="zh" if language and language.lower().startswith("zh") else language,
-        word_timestamps=True,
-        vad_filter=True,
-        initial_prompt=prompt,
-        beam_size=5,
-        condition_on_previous_text=False,  # reduces runaway repetition on long files
-    )
-    words: list[Word] = []
-    for seg in segments:
-        for w in seg.words or []:
-            if w.word.strip():
-                words.append(Word(w=w.word, start=round(w.start, 3), end=round(w.end, 3)))
+    def run(word_ts: bool):
+        return model.transcribe(
+            audio,
+            language="zh" if language and language.lower().startswith("zh") else language,
+            word_timestamps=word_ts,
+            vad_filter=True,
+            initial_prompt=prompt,
+            beam_size=5,
+            condition_on_previous_text=False,  # reduces runaway repetition on long files
+        )
+
+    segments, info = run(True)
+    try:
+        words = [Word(w=w.word, start=round(w.start, 3), end=round(w.end, 3))
+                 for seg in segments for w in (seg.words or []) if w.word.strip()]
+    except IndexError:  # faster-whisper find_alignment on an empty alignment (seen on GTA stream audio, 2026-12-12)
+        log("  word alignment failed; words spread evenly over each segment")
+        segments, info = run(False)
+        words = [w for seg in segments for w in spread_words(seg.text, seg.start, seg.end)]
     log(f"  {len(words)} words, language={info.language}")
     sents = []
     for grp in split_sentences(words):

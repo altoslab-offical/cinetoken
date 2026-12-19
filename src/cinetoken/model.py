@@ -88,6 +88,7 @@ class Anchor(BaseModel):
     line_media: str | None = None  # @f_film@44:03.92~1.66 : a movie-line beat (narrator silent)
     line_in: float | None = None
     stem: str = "vocals"  # vocals = dialogue stem only (score removed) | full = original mix
+    stem_set: bool = False  # the row wrote |stem: itself (else the mode picks)
 
 
 class VisRef(BaseModel):
@@ -116,7 +117,7 @@ class Mg(BaseModel):
 
 class Sfx(BaseModel):
     name: str
-    at: Literal["cut", "mid", "end"] = "cut"
+    at: Literal["cut", "mid", "end", "punch"] = "cut"  # punch: just after the last word of a line beat
 
 
 class Shot(BaseModel):
@@ -128,6 +129,7 @@ class Shot(BaseModel):
     mg: Mg | None = None
     mg3: list[Mg] = Field(default_factory=list)  # in-scene 3D graphics (floating_tag, red_thread, doc_3d_hl)
     sfx: list[Sfx] = Field(default_factory=list)
+    zh: str = ""  # burned Chinese caption for this row: 'ray:不行|kai:你才不是|*笑瘋*'
 
 
 class Bgm(BaseModel):
@@ -146,7 +148,9 @@ class Edit(BaseModel):
     aspect: str = "16:9"
     fps: int = 30
     pace: Literal["tight", "natural"] = "tight"
-    burn_subs: Literal["none", "cinema", "trailer", "pop"] = "none"
+    burn_subs: Literal[
+        "none", "cinema", "trailer", "pop", "pop:bold", "pop:clean", "pop:neon", "pop:cinema", "tag", "zh"
+    ] = "none"
     denoise: bool = False  # clean a phone / room voice recording (hum, hiss, sibilance) before the voice chain
     bench: str | None = None  # reference profile (ct bench --save): ct qa B1 compares this cut's edit grammar with it
     gold: str | None = None  # gold profile name (ct gold): ct qa G1 holds this cut to the approved cut's bands

@@ -6,12 +6,13 @@ G1 gold      with `gold: <profile>` in the edit: the cut stays inside the bands 
              cut (`ct gold`): pace, narration share, line-beat spacing, edit marks, cards, no rotation, no reused footage
 C5 subs      burned subtitles never sit on a face (sampled at each cue)
 V1 flash     no 1-6 frame logo/color plates or unreadable micro-shots (designed strobes and effect cuts excepted)
-C*/S*/R*     `ct critique` for the edit's mode (cinema-essay: C1-C4 + R1-R4 retention; 9:16: S1-S4 (+C2-C4 when used))
+C*/S*/R*     `ct critique` for the edit's mode (cinema-essay: C1-C4 + R1-R4 retention; 9:16: S1-S4 + R4 dead air (+C2-C4 when used))
 L1 length    long (16:9) videos run >= 10:00 (channel rule, 2026-12-06: 8+ minutes unlocks mid-rolls, and the
              owner publishes long-form at 10+ minutes); Shorts are judged by S1-S4 instead
 P1-P4        the upload package (title, description + chapters, tags, thumbnail)
 
 B1 benchmark this cut's measured edit grammar vs a reference profile (`bench: NAME`, ct bench --save; style)
+A1 voice     streamer Shorts: the voice is >= 4 dB over game + music while a caption is up (demucs on the final file)
 N1 variety   share of this cut's effects the channel's last 3 passing cuts already used (style: advises > 60%,
              names unused catalog options)
 D1 defects   lint W114 (moves/transitions on a fixed cycle), W116 (the same footage twice), W117 (narration over a
@@ -60,19 +61,44 @@ def tech(video: Path, frames: int) -> Check:
                                          f"video {v['video_s']:.2f}s / audio {v['audio_s']:.2f}s"])
 
 
-def run_qa(project, edit_file: Path, video: Path | None = None, pkg: Path | None = None, render: bool = False, log=print) -> tuple[list[Check], Path]:
+def run_qa(project, edit_file: Path, video: Path | None = None, pkg: Path | None = None, render: bool = False, log=print,
+           sample: bool = False) -> tuple[list[Check], Path]:
+    """sample: a gold / approval sample (60-90 s), not an upload. L1 length and the P package checks are skipped and
+    the report goes to renders/qa/<stem>.sample.json, which `ct stage` never reads, so a sample cannot be uploaded."""
+    from .filememo import session
     from .jobs import heavy
 
-    with heavy(f"qa {edit_file.name}", log=log):
-        return _run_qa(project, edit_file, video, pkg, render, log)
+    with heavy(f"qa {edit_file.name}", log=log), session():
+        return _run_qa(project, edit_file, video, pkg, render, log, sample)
 
 
-def _run_qa(project, edit_file: Path, video: Path | None, pkg: Path | None, render: bool, log) -> tuple[list[Check], Path]:
+def _prefetch_calls(edit, video: Path) -> list[tuple]:
+    """The whole-file passes this run's checks will make, in the order they are needed: T1's frame count and R128
+    scan, the 32x18 frames V1 and B1 share, R4's levels, B1's Vision frames and soundtrack. They run on
+    a few threads while critique works (demucs on the GPU); each check then reads the one shared result (filememo)."""
+    from . import ffmpeg
+    from .flash import thumbs_u8
+
+    from .retention import _levels
+
+    calls: list[tuple] = [(ffmpeg.count_frames, video), (ffmpeg._loudness, video), (thumbs_u8, video), (_levels, video)]
+    if edit.bench:
+        from . import bench
+
+        if bench.load_profile(edit.bench) is not None:
+            calls += [(bench.vision_full, video), (bench.pcm16k, video)]
+    return calls
+
+
+def _run_qa(project, edit_file: Path, video: Path | None, pkg: Path | None, render: bool, log, sample: bool = False) -> tuple[list[Check], Path]:
+    from .filememo import prefetch
+    from .jobs import workers
+
     text = edit_file.read_text()
     edit, tl, issues = lint_text(text, project.load_ingest())
     out_dir = project.renders / "qa"
     out_dir.mkdir(parents=True, exist_ok=True)
-    report = out_dir / f"{edit_file.stem}.json"
+    report = out_dir / f"{edit_file.stem}{'.sample' if sample else ''}.json"
     if has_errors(issues) or tl is None or edit is None:
         checks = [Check("G0", "lint", False, [i.render() for i in issues if i.level == "E"][:12])]
     else:
@@ -86,46 +112,64 @@ def _run_qa(project, edit_file: Path, video: Path | None, pkg: Path | None, rend
             res = build(project, text, "final", out_name=project.output(edit_file, "final").name, log=log)
             video = res.output
         video = video or default_video(project, edit_file)
-        if video is None:
-            checks.append(Check("T1", "tech master", False, ["no render: ct render <edit> (or ct qa --render)"]))
-        else:
-            checks.append(tech(video, tl.total_frames))
-        crit, _ = critique(project, edit_file, video)
-        checks += crit
-        if edit.gold:
-            from .gold import check as gold_check
-            from .gold import load_profile
-
-            prof = load_profile(edit.gold, project.root)
-            checks.append(gold_check(edit, tl, prof) if prof else
-                          Check("G1", "gold bands", False, [f"no profile '{edit.gold}': ct gold <approved.cine> --name {edit.gold}"]))
-        if video is not None:
-            from .flash import v1_flash
-
-            checks.append(v1_flash(tl, video, project.load_ingest(), edit))
-        if edit.burn_subs != "none" and video is not None:
-            from .subsafe import c5_subs_clear
-
-            checks.append(c5_subs_clear(edit, tl, project.load_ingest(), video, out_dir))
-        from .novelty import n1_variety
-
-        checks.append(n1_variety(edit, edit_file))
-        if edit.bench and video is not None:
-            from .bench import b1_bench
-
-            checks.append(b1_bench(video, edit.bench))
-        short = edit.mode == "shortform-viral" or edit.aspect == "9:16"
-        if not short:
-            checks.append(length(tl.duration))
-        checks += check_package(pkg or package_for(project, edit_file), tl.duration, short=short)
-    if edit is not None and verdict(checks) == "PASS":
+        with prefetch(_prefetch_calls(edit, video) if video is not None else [], workers=min(3, workers())):
+            checks += _render_checks(project, edit_file, edit, tl, video, pkg, out_dir, sample)
+    if edit is not None and verdict(checks) == "PASS" and not sample:
         from .novelty import record
 
         record(edit, edit_file)
-    report.write_text(json.dumps({"edit": str(edit_file), "video": str(video) if video else None,
+    report.write_text(json.dumps({"edit": str(edit_file), "video": str(video) if video else None, "sample": sample,
                                   "verdict": verdict(checks), "style": style_score(checks),
                                   "checks": [check_json(c) for c in checks]}, indent=1))
     return checks, report
+
+
+def _render_checks(project, edit_file: Path, edit, tl, video: Path | None, pkg: Path | None, out_dir: Path,
+                   sample: bool) -> list[Check]:
+    """T1 onward, in report order (a lint-clean edit)."""
+    checks: list[Check] = []
+    if video is None:
+        checks.append(Check("T1", "tech master", False, ["no render: ct render <edit> (or ct qa --render)"]))
+    else:
+        checks.append(tech(video, tl.total_frames))
+    crit, _ = critique(project, edit_file, video)
+    checks += crit
+    if edit.gold:
+        from .gold import check as gold_check
+        from .gold import load_profile
+
+        prof = load_profile(edit.gold, project.root)
+        checks.append(gold_check(edit, tl, prof) if prof else
+                      Check("G1", "gold bands", False, [f"no profile '{edit.gold}': ct gold <approved.cine> --name {edit.gold}"]))
+    if video is not None:
+        from .flash import v1_flash
+
+        checks.append(v1_flash(tl, video, project.load_ingest(), edit))
+    if edit.burn_subs != "none" and video is not None:
+        from .subsafe import c5_subs_clear
+
+        checks.append(c5_subs_clear(edit, tl, project.load_ingest(), video, out_dir))
+    from .subsafe import c6_layout_clear
+
+    checks.append(c6_layout_clear(edit, tl))
+    if video is not None:
+        from .clarity import a1_voice
+
+        if (a1 := a1_voice(edit, tl, project.load_ingest(), video)) is not None:
+            checks.append(a1)
+    from .novelty import n1_variety
+
+    checks.append(n1_variety(edit, edit_file))
+    if edit.bench and video is not None:
+        from .bench import b1_bench
+
+        checks.append(b1_bench(video, edit.bench))
+    short = edit.mode == "shortform-viral" or edit.aspect == "9:16"
+    if not short and not sample:
+        checks.append(length(tl.duration))
+    if not sample:
+        checks += check_package(pkg or package_for(project, edit_file), tl.duration, short=short)
+    return checks
 
 
 def compact(checks: list[Check]) -> str:

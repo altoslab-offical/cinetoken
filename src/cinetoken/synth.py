@@ -271,6 +271,391 @@ def bruh_drop(rng):
     return _pan(np.tanh(1.3 * x) * 0.85, 0.0)
 
 
+def _formant(x: np.ndarray, formants: list[tuple[float, float, float]]) -> np.ndarray:
+    """Static vowel filter: sum of gaussian bands (centre Hz, bandwidth Hz, gain) on a buzz source."""
+    X = np.fft.rfft(x)
+    f = np.fft.rfftfreq(len(x), 1 / SR)
+    g = sum(a * np.exp(-0.5 * ((f - c) / bw) ** 2) for c, bw, a in formants)
+    return np.fft.irfft(X * g, len(x))
+
+
+def fahhh(rng):
+    """Despairing falling 'faaah' groan: a voiced glide 330 -> 150 Hz through an open /a/, breathy onset."""
+    t = _t(1.35)
+    f0 = 150.0 + 180.0 * np.exp(-t / 0.5) + 6.0 * np.sin(2 * np.pi * 5.5 * t) * np.minimum(1.0, t / 0.4)
+    buzz = _saw(f0, 24)
+    v = _formant(buzz, [(760, 110, 1.0), (1250, 140, 0.55), (2600, 220, 0.25)])
+    breath = _highpass(_noise(len(t), rng), 1800) * np.exp(-t / 0.12) * 0.5  # the 'f'
+    env = np.minimum(1.0, np.maximum(0.0, t - 0.06) / 0.07) * np.exp(-np.maximum(0.0, t - 0.6) / 0.35)
+    return _pan(np.tanh(1.4 * (v * env + breath)) * 0.9, 0.0)
+
+
+def metal_pipe(rng):
+    """Dropped steel pipe clang: inharmonic bar partials with long ringing decay and a bright strike."""
+    t = _t(2.2)
+    base = rng.uniform(470, 530)
+    ratios = (1.0, 2.76, 5.40, 8.93, 13.34)
+    x = sum((0.8 ** k) * np.sin(2 * np.pi * base * r * t + rng.uniform(0, 6.28)) * np.exp(-t / (1.1 / (1 + 0.6 * k))) for k, r in enumerate(ratios))
+    strike = _highpass(_noise(len(t), rng), 2500) * np.exp(-t / 0.012) * 1.2
+    bounce = np.zeros(len(t))
+    for d, a in ((0.32, 0.5), (0.55, 0.25)):  # it bounces twice
+        i = int(d * SR)
+        bounce[i:] += a * np.roll(x, i)[i:] * np.exp(-(t[i:] - d) / 0.25)
+    y = x + strike + bounce
+    return _pan(np.tanh(1.2 * y) * 0.8, rng.uniform(-0.2, 0.2))
+
+
+def boowomp(rng):
+    """Sad two-note 'boo-womp' (low brass, second note lower and bent down)."""
+    t1, t2 = _t(0.22), _t(0.6)
+    n1 = _lowpass(_saw(np.full(len(t1), 155.0), 12), 900) * np.minimum(1.0, t1 / 0.02) * np.exp(-t1 / 0.3)
+    f2 = 116.0 - 22.0 * (1 - np.exp(-t2 / 0.25))
+    n2 = _band_sweep(_saw(f2, 12), np.linspace(1100, 380, 64), q=1.4) * np.minimum(1.0, t2 / 0.02) * np.exp(-t2 / 0.45)
+    gap = np.zeros(int(0.05 * SR))
+    return _pan(np.tanh(1.5 * np.concatenate([n1, gap, n2])) * 0.85, 0.0)
+
+
+def bruh_real(rng):
+    """Flat deadpan 'bruh': plosive b, low voiced /ʌ/ at ~105 Hz, falling, with an r-colour glide."""
+    t = _t(0.62)
+    f0 = 112.0 - 14.0 * t / t[-1]
+    buzz = _saw(f0, 30)
+    a = _formant(buzz, [(640, 90, 1.0), (1190, 120, 0.5), (2390, 200, 0.2)])
+    r = _formant(buzz, [(500, 90, 1.0), (1300, 120, 0.5), (1600, 160, 0.35)])
+    mix = np.clip((t - 0.05) / 0.12, 0, 1)
+    v = r * (1 - mix) + a * mix
+    plosive = _lowpass(_noise(len(t), rng), 500) * np.exp(-t / 0.01) * 0.9
+    env = np.minimum(1.0, t / 0.02) * np.exp(-np.maximum(0.0, t - 0.32) / 0.12)
+    return _pan(np.tanh(1.6 * (v * env + plosive)) * 0.9, 0.0)
+
+
+def cartoon_slip(rng):
+    """Banana-peel slip: fast rising zip, a beat of air, then a soft thud."""
+    t = _t(0.28)
+    f = 300.0 * np.exp(np.log(2400 / 300) * t / t[-1])
+    zip_ = np.sin(2 * np.pi * np.cumsum(f) / SR) * np.minimum(1.0, t / 0.01) * (1 - t / t[-1]) ** 0.3
+    air = np.zeros(int(0.16 * SR))
+    td = _t(0.4)
+    thud = np.sin(2 * np.pi * np.cumsum(90.0 - 40.0 * td / td[-1]) / SR) * np.exp(-td / 0.09) + _lowpass(_noise(len(td), rng), 400) * np.exp(-td / 0.03)
+    return _pan(np.concatenate([zip_ * 0.7, air, np.tanh(1.5 * thud) * 0.9]), rng.uniform(-0.2, 0.2))
+
+
+# ---------------------------------------------------------------- v1.5.2 streamer comedy kit (Ray)
+
+def _envd(t, a=0.005, d=0.3):
+    return np.minimum(1.0, t / a) * np.exp(-t / d)
+
+
+def _tone(f, t, harm=((1, 1.0),)):
+    ph = 2 * np.pi * np.cumsum(np.broadcast_to(f, t.shape)) / SR
+    return sum(a * np.sin(k * ph) for k, a in harm)
+
+
+def _seq(parts, gap=0.0):
+    g = np.zeros(int(gap * SR))
+    out = []
+    for p in parts:
+        out += [p, g]
+    return np.concatenate(out[:-1] if gap else out)
+
+
+def sad_trombone(rng):
+    """'Wah wah wah waaah': four falling muted-brass notes, the last one wobbling down."""
+    notes = []
+    for k, (f, d) in enumerate(((233, 0.36), (220, 0.36), (208, 0.36), (196, 1.1))):
+        t = _t(d)
+        ff = f * (1 - 0.06 * (t / d) ** 2) if k == 3 else np.full(len(t), float(f))
+        if k == 3:
+            ff = ff + 7 * np.sin(2 * np.pi * 6 * t) * np.minimum(1, t / 0.3)
+        wah = np.linspace(500, 1500, 32) if k < 3 else np.concatenate([np.linspace(500, 1500, 16), np.linspace(1500, 400, 16)])
+        x = _band_sweep(_saw(ff, 14), wah, q=1.1) * np.minimum(1, t / 0.03) * np.minimum(1, (d - t) / 0.06 + 0.02)
+        notes.append(x)
+    return _pan(np.tanh(1.6 * _seq(notes, 0.04)) * 0.8, 0.0)
+
+
+def rimshot(rng):
+    """Ba-dum-tss: two tom hits and a crash."""
+    def tom(f):
+        t = _t(0.22)
+        return np.sin(2 * np.pi * np.cumsum(f * (1 + 0.5 * np.exp(-t / 0.02))) / SR) * _envd(t, 0.002, 0.09)
+    t = _t(1.1)
+    crash = _highpass(_noise(len(t), rng), 4000) * _envd(t, 0.002, 0.35) * 0.6
+    snare = _highpass(_noise(int(0.12 * SR), rng), 1500) * _envd(_t(0.12), 0.001, 0.04) * 0.5
+    a, b = tom(180), tom(120)
+    b[: len(snare)] += snare
+    return _pan(np.tanh(1.2 * _seq([a, b, crash], 0.03)) * 0.8, 0.0)
+
+
+def crickets(rng, dur=2.4):
+    """Awkward-silence crickets: bursts of 4.4 kHz chirps."""
+    t = _t(dur)
+    x = np.zeros(len(t))
+    for start in np.arange(0.1, dur - 0.3, 0.55) + rng.uniform(-0.05, 0.05, int(np.ceil((dur - 0.4) / 0.55))):
+        for k in range(3):
+            i = int((start + k * 0.045) * SR)
+            n = int(0.03 * SR)
+            if i + n < len(x):
+                tt = np.arange(n) / SR
+                x[i:i + n] += np.sin(2 * np.pi * 4400 * tt) * np.sin(np.pi * tt / 0.03) ** 2
+    st = np.stack([x, np.roll(x, int(0.21 * SR)) * 0.6], 1)
+    return st * 0.5
+
+
+def clown_honk(rng):
+    """Bicycle/clown horn honk-honk."""
+    def honk():
+        t = _t(0.22)
+        return _formant(_saw(np.full(len(t), 370.0), 30), [(900, 200, 1.0), (2200, 300, 0.6)]) * _envd(t, 0.01, 0.2)
+    return _pan(np.tanh(2.0 * _seq([honk(), honk()], 0.08)) * 0.7, 0.0)
+
+
+def bonk(rng):
+    """Cartoon head bonk: hollow wood knock with a pitch drop."""
+    t = _t(0.35)
+    f = 620 * np.exp(-t / 0.25)
+    x = _tone(f, t, ((1, 1.0), (2.7, 0.4))) * _envd(t, 0.001, 0.07) + _lowpass(_noise(len(t), rng), 2500) * _envd(t, 0.001, 0.01)
+    return _pan(np.tanh(1.5 * x) * 0.85, 0.0)
+
+
+def slap(rng):
+    """Face slap: sharp skin crack, short room."""
+    t = _t(0.3)
+    x = _band_sweep(_noise(len(t), rng), np.full(8, 2600.0), q=0.8) * _envd(t, 0.0008, 0.03)
+    x += np.sin(2 * np.pi * 160 * t) * _envd(t, 0.001, 0.03) * 0.4
+    return _pan(np.tanh(2.2 * x) * 0.9, rng.uniform(-0.2, 0.2))
+
+
+def punch_cartoon(rng):
+    """Cartoon punch: whoosh-in and a meaty low thwack."""
+    t1, t2 = _t(0.12), _t(0.35)
+    w = _band_sweep(_noise(len(t1), rng), np.linspace(800, 3000, 8), q=1.5) * np.linspace(0, 1, len(t1)) * 0.5
+    h = np.sin(2 * np.pi * np.cumsum(140 * np.exp(-t2 / 0.08) + 50) / SR) * _envd(t2, 0.001, 0.09)
+    h += _lowpass(_noise(len(t2), rng), 1800) * _envd(t2, 0.001, 0.02) * 0.8
+    return _pan(np.tanh(1.8 * np.concatenate([w, h])) * 0.9, 0.0)
+
+
+def whip_crack(rng):
+    """Whip crack: rising swish into a sharp snap."""
+    t1 = _t(0.18)
+    sw = _band_sweep(_noise(len(t1), rng), np.linspace(600, 5000, 8), q=1.2) * np.linspace(0, 1, len(t1)) ** 2 * 0.5
+    t2 = _t(0.25)
+    snap = _highpass(_noise(len(t2), rng), 2500) * _envd(t2, 0.0005, 0.015) * 1.4
+    return _pan(np.concatenate([sw, snap]), 0.1)
+
+
+def fart(rng):
+    """Cartoon fart: low buzzy flutter with a falling pitch."""
+    t = _t(0.7)
+    f = 95 - 30 * t / t[-1] + 12 * np.sin(2 * np.pi * 23 * t)
+    x = _lowpass(_saw(f, 20), 900) * (0.6 + 0.4 * np.sign(np.sin(2 * np.pi * 31 * t))) * _envd(t, 0.01, 0.5)
+    return _pan(np.tanh(2.0 * x) * 0.8, 0.0)
+
+
+def squeak(rng):
+    """Rubber-toy squeak (up-down)."""
+    t = _t(0.25)
+    f = 1800 + 900 * np.sin(np.pi * t / t[-1])
+    return _pan(_tone(f, t, ((1, 1.0), (2, 0.3))) * np.sin(np.pi * t / t[-1]) * 0.6, 0.0)
+
+
+def tada(rng):
+    """Ta-da! short major brass stab."""
+    def chord(d, freqs):
+        t = _t(d)
+        return sum(_lowpass(_saw(np.full(len(t), f), 16), 3000) for f in freqs) * np.minimum(1, t / 0.01) * np.exp(-t / (d * 0.8))
+    return _pan(np.tanh(0.7 * _seq([chord(0.14, (392, 494, 587)), chord(0.9, (523, 659, 784))], 0.02)) * 0.8, 0.0)
+
+
+def _chip(notes, step=0.09, duty=0.5):
+    out = []
+    for f in notes:
+        t = _t(step)
+        out.append(np.sign(np.sin(2 * np.pi * f * t) - (1 - 2 * duty)) * np.exp(-t / 0.2) * 0.35)
+    return np.concatenate(out)
+
+
+def game_over(rng):
+    """8-bit game-over: falling chiptune run."""
+    return _pan(_lowpass(_chip((523, 494, 466, 440, 415, 392, 330, 262), 0.12), 6000), 0.0)
+
+
+def victory_jingle(rng):
+    """8-bit victory: rising arpeggio and a held top note."""
+    x = np.concatenate([_chip((523, 659, 784, 1047), 0.08), _chip((1047,), 0.5)])
+    return _pan(_lowpass(x, 7000), 0.0)
+
+
+def alert_bang(rng):
+    """Stealth-game style '!' alert: bright two-tone stab (generic, not any game's sample)."""
+    t = _t(0.5)
+    x = _tone(np.full(len(t), 1318.0), t, ((1, 1.0), (1.5, 0.6), (2, 0.3))) * _envd(t, 0.002, 0.18)
+    return _pan(np.tanh(1.5 * x) * 0.7, 0.0)
+
+
+def wrong_chord(rng):
+    """Generic computer 'error' chord: two short dissonant beeps."""
+    def beep(fs, d=0.16):
+        t = _t(d)
+        return sum(np.sin(2 * np.pi * f * t) for f in fs) * np.minimum(1, t / 0.005) * np.minimum(1, (d - t) / 0.02)
+    return _pan(_seq([beep((622, 659)), beep((466, 494), 0.3)], 0.05) * 0.35, 0.0)
+
+
+def drumroll(rng, dur=2.2):
+    """Snare roll building to a crash."""
+    t = _t(dur)
+    rate = 18 + 10 * t / dur
+    hits = (np.sin(2 * np.pi * np.cumsum(rate) / SR) > 0.95).astype(float)
+    x = _band_sweep(_noise(len(t), rng), np.full(16, 2200.0), q=0.7) * np.convolve(hits, np.exp(-np.arange(400) / 80), "same") * (0.4 + 0.6 * t / dur)
+    tc = _t(1.0)
+    crash = _highpass(_noise(len(tc), rng), 3500) * _envd(tc, 0.002, 0.4)
+    return _pan(np.concatenate([x * 0.6, crash * 0.8]), 0.0)
+
+
+def gong(rng):
+    """Big gong: inharmonic shimmer swelling and ringing."""
+    t = _t(3.0)
+    x = sum(np.sin(2 * np.pi * f * t + rng.uniform(0, 6)) * np.exp(-t / dcy) for f, dcy in ((110, 2.5), (173, 2.0), (247, 1.6), (331, 1.2), (523, 0.9), (811, 0.6)))
+    x *= np.minimum(1, t / 0.02) * (1 + 0.3 * np.sin(2 * np.pi * 3 * t))
+    return _pan(np.tanh(0.6 * x) * 0.8, 0.0)
+
+
+def fanfare(rng):
+    """Short royal brass fanfare (winner, reveal)."""
+    def note(f, d):
+        t = _t(d)
+        return _lowpass(_saw(np.full(len(t), f), 18), 3500) * np.minimum(1, t / 0.015) * np.minimum(1, (d - t) / 0.03 + 0.05)
+    x = _seq([note(392, 0.12), note(392, 0.12), note(392, 0.12), note(523, 0.7)], 0.03)
+    return _pan(np.tanh(0.8 * x) * 0.75, 0.0)
+
+
+def harp_heaven(rng):
+    """Heaven's gates: rising harp glissando over a soft choir-like pad."""
+    notes = 262 * 2 ** (np.array([0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24]) / 12)
+    t = _t(2.2)
+    x = np.zeros(len(t))
+    for k, f in enumerate(notes):
+        i = int(k * 0.06 * SR)
+        tt = t[: len(t) - i]
+        x[i:] += np.sin(2 * np.pi * f * tt) * np.exp(-tt / 0.9) * 0.4
+    pad = sum(np.sin(2 * np.pi * f * t) for f in (523, 659, 784)) * np.sin(np.pi * t / t[-1]) * 0.12
+    return _pan(x + pad, 0.0) * 0.7
+
+
+def sparkle(rng):
+    """Magic twinkle: a shower of high bell pings."""
+    t = _t(1.2)
+    x = np.zeros(len(t))
+    for k in range(14):
+        i = int(rng.uniform(0, 0.7) * SR)
+        f = rng.uniform(2500, 6000)
+        tt = t[: len(t) - i]
+        x[i:] += np.sin(2 * np.pi * f * tt) * np.exp(-tt / 0.15) * 0.25
+    return np.stack([x, np.roll(x, 300)], 1)
+
+
+def siren(rng, dur=2.0):
+    """Police-style wail (generic two-tone sweep)."""
+    t = _t(dur)
+    f = 900 + 500 * np.sin(2 * np.pi * 1.2 * t)
+    return _pan(np.tanh(1.2 * _tone(f, t, ((1, 1.0), (2, 0.3)))) * 0.35 * np.minimum(1, t / 0.1) * np.minimum(1, (dur - t) / 0.2), 0.0)
+
+
+def alarm_nuke(rng, dur=2.4):
+    """Klaxon alarm: buzzy rising 'whoop' pulses."""
+    t = _t(dur)
+    ph = (t % 0.6) / 0.6
+    f = 300 + 500 * ph
+    x = np.sign(np.sin(2 * np.pi * np.cumsum(f) / SR)) * (ph < 0.85) * 0.3
+    return _pan(_lowpass(x, 3000) * np.minimum(1, (dur - t) / 0.1), 0.0)
+
+
+def bass_boost(rng):
+    """808 bass-boost boom: distorted sub that rings out (the 'bass boosted' meme hit)."""
+    t = _t(1.4)
+    f = 55 + 90 * np.exp(-t / 0.03)
+    x = np.sin(2 * np.pi * np.cumsum(f) / SR) * _envd(t, 0.001, 0.7)
+    return _pan(np.tanh(4.0 * x) * 0.9, 0.0)
+
+
+def explosion(rng):
+    """Explosion: noise burst with a sub thump and a long rumble."""
+    t = _t(2.5)
+    x = _lowpass(_noise(len(t), rng, "pink"), 1800) * _envd(t, 0.003, 0.7)
+    x += np.sin(2 * np.pi * np.cumsum(60 * np.exp(-t / 0.3) + 25) / SR) * _envd(t, 0.002, 0.5)
+    return _pan(np.tanh(1.5 * x) * 0.9, 0.0)
+
+
+def glass_break(rng):
+    """Glass shatter: bright crack and tinkling shards."""
+    t = _t(1.4)
+    x = _highpass(_noise(len(t), rng), 3000) * _envd(t, 0.001, 0.05)
+    for k in range(30):
+        i = int(rng.uniform(0.02, 0.9) * SR)
+        f = rng.uniform(3000, 9000)
+        tt = t[: len(t) - i]
+        x[i:] += np.sin(2 * np.pi * f * tt) * np.exp(-tt / 0.05) * rng.uniform(0.05, 0.3)
+    return _pan(x * 0.7, rng.uniform(-0.3, 0.3))
+
+
+def applause(rng, dur=3.0):
+    """Crowd applause: many random hand claps, swelling and fading."""
+    t = _t(dur)
+    x = np.zeros(len(t))
+    clap = _band_sweep(_noise(int(0.02 * SR), rng), np.full(4, 1800.0), q=0.6) * np.exp(-np.arange(int(0.02 * SR)) / 150)
+    for i in rng.integers(0, len(t) - len(clap), int(dur * 220)):
+        x[i:i + len(clap)] += clap * rng.uniform(0.2, 1.0)
+    shape = np.minimum(1, t / 0.4) * np.minimum(1, (dur - t) / 0.8)
+    st = np.stack([x, np.roll(x, 1777)], 1) * shape[:, None]
+    return st / (np.abs(st).max() + 1e-9) * 0.7
+
+
+def rizz_shimmer(rng):
+    """'Rizz' hit: deep bass bwamp under a bright shimmering chord swell."""
+    t = _t(1.6)
+    sub = np.sin(2 * np.pi * np.cumsum(70 + 40 * np.exp(-t / 0.05)) / SR) * _envd(t, 0.003, 0.5)
+    sh = sum(np.sin(2 * np.pi * f * t + 3 * np.sin(2 * np.pi * 5.5 * t)) for f in (880, 1109, 1319, 1760)) * np.minimum(1, t / 0.08) * np.exp(-t / 0.7) * 0.15
+    x = np.tanh(2.0 * sub) * 0.7 + sh
+    return np.stack([x, x + np.roll(sh, 400) * 0.3], 1) * 0.8
+
+
+def deep_bong(rng):
+    """Deep single bell 'bong' (dramatic beat, generic chime, not any brand's)."""
+    t = _t(2.2)
+    x = sum(a * np.sin(2 * np.pi * f * t) * np.exp(-t / d) for f, a, d in ((98, 1.0, 1.4), (196, 0.5, 1.0), (247, 0.35, 0.8), (392, 0.25, 0.5), (587, 0.15, 0.3)))
+    x *= np.minimum(1, t / 0.004)
+    return _pan(np.tanh(1.3 * x) * 0.85, 0.0)
+
+
+def _crowd_voice(rng, t, f0, formants, gate):
+    f = f0 * (1 + 0.03 * np.sin(2 * np.pi * rng.uniform(4, 7) * t + rng.uniform(0, 6)))
+    return _formant(_saw(f, 20), formants) * gate
+
+
+def crowd_ooh(rng, dur=2.6):
+    """Fallback crowd 'ooooh': many detuned voices on an 'oo' vowel, swelling then falling."""
+    t = _t(dur)
+    shape = np.sin(np.pi * np.clip(t / dur, 0, 1)) ** 1.5
+    x = sum(_crowd_voice(rng, t, rng.uniform(110, 260) * (1 - 0.12 * t / dur), [(320, 120, 1.0), (800, 200, 0.4)], 1.0) for _ in range(14))
+    x = x * shape + _lowpass(_noise(len(t), rng, "pink"), 1500) * shape * 0.15
+    x = x / (np.abs(x).max() + 1e-9)
+    return np.stack([x, np.roll(x, 900)], 1) * 0.8
+
+
+def crowd_laugh(rng, dur=3.0):
+    """Fallback audience laugh: voices pulsing 'ha' at 4-6 Hz, staggered, with a decaying tail."""
+    t = _t(dur)
+    x = np.zeros(len(t))
+    for _ in range(12):
+        rate, ph = rng.uniform(4, 6.5), rng.uniform(0, 6)
+        gate = np.clip(np.sin(2 * np.pi * rate * t + ph), 0, None) ** 2
+        start = rng.uniform(0, 0.4)
+        gate *= (t > start) * np.exp(-np.clip(t - start, 0, None) / rng.uniform(1.0, 2.2))
+        x += _crowd_voice(rng, t, rng.uniform(160, 330), [(750, 150, 1.0), (1250, 200, 0.6)], gate)
+    x += _highpass(_noise(len(t), rng), 2000) * np.exp(-t / 1.5) * 0.05
+    x = x / (np.abs(x).max() + 1e-9)
+    return np.stack([x, np.roll(x, 1100)], 1) * 0.8
+
+
 def amb_rain(rng, dur=20.0):
     t = _t(dur)
     bed = _lowpass(_noise(len(t), rng, "pink"), 5000) * 0.5
@@ -561,6 +946,41 @@ SFX_GEN = {
     "boing_pop": boing_pop,
     "ding_bell": ding_bell,
     "bruh_drop": bruh_drop,
+    "fahhh": fahhh,
+    "metal_pipe": metal_pipe,
+    "boowomp": boowomp,
+    "bruh_real": bruh_real,
+    "cartoon_slip": cartoon_slip,
+    "sad_trombone": sad_trombone,
+    "rimshot": rimshot,
+    "crickets": crickets,
+    "clown_honk": clown_honk,
+    "bonk": bonk,
+    "slap": slap,
+    "punch_cartoon": punch_cartoon,
+    "whip_crack": whip_crack,
+    "fart": fart,
+    "squeak": squeak,
+    "tada": tada,
+    "game_over": game_over,
+    "victory_jingle": victory_jingle,
+    "alert_bang": alert_bang,
+    "wrong_chord": wrong_chord,
+    "drumroll": drumroll,
+    "gong": gong,
+    "fanfare": fanfare,
+    "harp_heaven": harp_heaven,
+    "sparkle": sparkle,
+    "siren": siren,
+    "alarm_nuke": alarm_nuke,
+    "bass_boost": bass_boost,
+    "explosion": explosion,
+    "glass_break": glass_break,
+    "applause": applause,
+    "rizz_shimmer": rizz_shimmer,
+    "deep_bong": deep_bong,
+    "crowd_ooh": crowd_ooh,
+    "crowd_laugh": crowd_laugh,
     "amb_drone": lambda r: drone(r, 20.0, "dark"),
     "amb_rain": amb_rain,
     "bleep": bleep,

@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from .critique import Check
+from .filememo import memo
 from .model import Edit
 from .timeline import Timeline
 
@@ -34,7 +35,14 @@ HOLD_MAX = 8.0
 FROZEN_MAX = 3.0
 SILENCE_DB = -50.0
 SILENCE_S = 1.5
-REHOOK_MG = {"chapter_card", "kw_pop", "quote_card", "stamp", "spotlight", "plot_timeline", "red_thread", "motif_compare", "rule_counter"}
+CHAPTER_MG = {"chapter_card", "chapter_pill"}  # chapter_pill: a banner over live footage (streams), no cut to a card
+
+
+def _is_chapter(mg) -> bool:
+    """A chapter opener: chapter_card/pill, or a story_card with a kicker ("KICKER|LINE"; "|LINE" is a commentary note)."""
+    return bool(mg) and (mg.type in CHAPTER_MG or (mg.type == "story_card" and bool(mg.args) and bool(mg.args[0].strip())))
+REHOOK_MG = CHAPTER_MG | {"story_card", "kw_pop", "quote_card", "stamp", "spotlight", "plot_timeline", "red_thread", "motif_compare", "rule_counter",
+                          "meme_hook", "meme_caption", "word_pop", "impact_burst", "speed_lines", "comedy_pop"}
 
 
 def _start(tl: Timeline, i: int) -> float:
@@ -51,7 +59,7 @@ def r1_opening(edit: Edit, tl: Timeline) -> Check:
         if sh.vis.line or (sh.mg and sh.mg.type not in ("hook_title", "sub_clean")):
             first = (_start(tl, i), "film line" if sh.vis.line else sh.mg.type, sh.row)
             break
-    chapters = [_start(tl, i) for i, sh in enumerate(edit.shots) if sh.mg and sh.mg.type == "chapter_card"]
+    chapters = [_start(tl, i) for i, sh in enumerate(edit.shots) if _is_chapter(sh.mg)]
     ok = first is not None and first[0] <= INTERRUPT_MAX
     out = [f"first pattern interrupt at {first[0]:.1f}s ({first[1]}, row {first[2]}; max {INTERRUPT_MAX:g}s)" if first
            else "no film line or graphic at all: nothing breaks the narration"]
@@ -65,7 +73,7 @@ def r1_opening(edit: Edit, tl: Timeline) -> Check:
 
 def r2_rehooks(edit: Edit, tl: Timeline) -> Check:
     total = tl.duration
-    cards = [_start(tl, i) for i, sh in enumerate(edit.shots) if sh.mg and sh.mg.type == "chapter_card"]
+    cards = [_start(tl, i) for i, sh in enumerate(edit.shots) if _is_chapter(sh.mg)]
     hooks = [_start(tl, i) for i, sh in enumerate(edit.shots) if sh.mg and sh.mg.type in REHOOK_MG]
     marks = [0.0] + cards + [total]
     gaps = [(a, b) for a, b in zip(marks, marks[1:]) if b - a > REHOOK_MAX + 1e-6]
@@ -76,7 +84,8 @@ def r2_rehooks(edit: Edit, tl: Timeline) -> Check:
     out = [f"{len(cards)} chapter cards, longest stretch without one {longest:.0f}s (max {REHOOK_MAX:g}s); "
            f"{len(mid)} re-hooks in the middle third ({_mm(lo)}-{_mm(hi)})"]
     for a, b in gaps:
-        out.append(f"no chapter card {_mm(a)}-{_mm(b)} ({b - a:.0f}s): split that chapter with a `chapter:` cue")
+        out.append(f"no chapter card {_mm(a)}-{_mm(b)} ({b - a:.0f}s): split that chapter with a `chapter:` cue "
+                   "(streams: mg chapter_pill:\"Part 2|THE DENIAL\" keeps the footage on screen)")
     if not mid:
         out.append("nothing re-hooks the midpoint dip: put a chapter, kw/stamp/quote graphic or a reveal there")
     return Check("R2", "re-hooks", ok, out)
@@ -102,6 +111,7 @@ def r3_holds(edit: Edit, tl: Timeline) -> Check:
     return Check("R3", "picture holds", ok, out)
 
 
+@memo
 def _levels(video: Path, sr: int = 8000, hop: float = 0.05) -> np.ndarray:
     p = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-map", "0:a:0", "-ac", "1", "-ar", str(sr),
                         "-f", "f32le", "-"], capture_output=True)

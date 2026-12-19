@@ -295,6 +295,46 @@ el.innerHTML=`<style>@keyframes wpop{0%{opacity:0;transform:scale(1.9)}45%{opaci
  <div class="cond an out" data-a="wpop .34s cubic-bezier(.2,1.2,.4,1) 0s" style="display:inline-block;font-size:${V?176:160}px;line-height:.95;color:${a[1]?T.warn:'#FFFFFF'};-webkit-text-stroke:${V?7:8}px #000;paint-order:stroke fill;text-shadow:0 8px 0 #000,0 14px 26px rgba(0,0,0,.55)">${esc(a[0]||'')}</div>
 </div>`;""",
     },
+    "hook_pop": {
+        "active": "[[0,520]]",
+        "js": r"""
+const fl=(a[2]||'').split(/\s+/),hold=fl.includes('hold'),low=fl.includes('low');  // low: over the game band, under a facecam seam (0.38)
+const st=`font-family:Impact,'Anton','Haettenschweiler','Arial Narrow Bold',sans-serif;text-transform:uppercase;text-align:center;line-height:.98;-webkit-text-stroke:${V?11:9}px #000;paint-order:stroke fill;filter:drop-shadow(0 8px 0 rgba(0,0,0,.55))`;
+el.innerHTML=`<style>@keyframes hpIn{0%{opacity:0;transform:scale(.55) rotate(-3deg)}55%{opacity:1;transform:scale(1.12) rotate(1deg)}100%{opacity:1;transform:none}}</style>
+<div style="position:absolute;left:${V?SZ.l:80}px;right:${V?SZ.r:80}px;top:${V?Math.round(DH*(low?.42:.15)):70}px">
+ <div class="${hold?'':'an'}" data-a="hpIn .42s cubic-bezier(.2,1.4,.4,1) 0s" style="${st};font-size:${V?((a[0]||'').length>16?104:128):110}px;color:#fff">${esc(a[0]||'')}</div>
+ ${a[1]?`<div class="${hold?'':'an'}" data-a="hpIn .42s cubic-bezier(.2,1.4,.4,1) .12s" style="${st};font-size:${V?((a[1]||'').length>16?92:112):96}px;color:#FFD400;margin-top:6px">${esc(a[1])}</div>`:''}
+</div>`;""",
+    },
+    "react_stamp": {
+        "active": "[[0,420]]",
+        "js": r"""
+const t=a[0]||'';
+el.innerHTML=`<style>@keyframes rsSlam{0%{opacity:0;transform:scale(2.1) rotate(-9deg)}45%{opacity:1;transform:scale(.92) rotate(-4deg)}70%{transform:scale(1.04) rotate(-5deg)}100%{opacity:1;transform:scale(1) rotate(-4deg)}}</style>
+<div style="position:absolute;left:${V?SZ.l-20:120}px;right:${V?SZ.r-20:120}px;top:${V?Math.round(DH*(LOW?.44:.25)):Math.round(DH*.16)}px;text-align:center">
+ <div class="an" data-a="rsSlam .38s cubic-bezier(.2,1.3,.4,1) 0s" style="display:inline-block;font-family:Impact,'Anton','Haettenschweiler','Arial Narrow Bold',sans-serif;text-transform:uppercase;line-height:.96;font-size:${V?(t.length>14?100:130):(t.length>14?96:120)}px;color:#FFD400;-webkit-text-stroke:${V?12:10}px #000;paint-order:stroke fill;filter:drop-shadow(0 10px 0 rgba(0,0,0,.6))">${esc(t)}</div>
+</div>`;""",
+    },
+    "story_card": {
+        "active": "[[0,D]]",
+        "js": r"""
+const k=a[0]||'',line=a[1]||'',n=line.replace(/[\[\]]/g,'').length;
+const fs=V?Math.min(84,Math.max(52,Math.floor(1760/Math.max(8,n*.62)))):Math.min(84,Math.floor(1500/Math.max(8,n*.62)));
+const html=esc(line).replace(/\[([^\]]+)\]/g,'<span style="color:#FFD60A">$1</span>');
+el.innerHTML=`<div class="an" data-a="fadeIn .25s ease-out 0s" style="position:absolute;left:0;right:0;top:${V&&LOW?Math.round(DH*.40):0}px;height:${V?Math.round(DH*.36):Math.round(DH*.34)}px;background:linear-gradient(to bottom,rgba(0,0,0,.55),rgba(0,0,0,0))"></div>
+<div style="position:absolute;left:${V?SZ.l:140}px;right:${V?SZ.r:140}px;top:${V?SZ.t+30:Math.round(DH*.075)}px;text-align:center">
+ ${k?`<div class="an" data-a="fadeIn .2s ease-out 0s" style="display:inline-block;font-family:'Avenir Next','Arial Black',sans-serif;font-weight:800;text-transform:uppercase;font-size:${V?30:34}px;letter-spacing:.14em;color:#000;background:#FFD60A;padding:7px 16px 5px;border-radius:8px;margin-bottom:${V?16:18}px">${esc(k)}</div><br>`:''}
+ <div class="an" data-a="rise2 .35s cubic-bezier(.22,1,.36,1) .05s" style="display:inline-block;font-family:'Avenir Next','Arial Black',sans-serif;font-weight:800;text-transform:uppercase;font-size:${fs}px;line-height:1.08;letter-spacing:.02em;color:#fff;-webkit-text-stroke:${V?11:12}px #000;paint-order:stroke fill;filter:drop-shadow(0 6px 2px rgba(0,0,0,.7))">${html}</div>
+</div>`;""",
+    },
+    "action_tag": {
+        "active": "[[0,160]]",
+        "js": r"""
+const t=a[0]||'';
+el.innerHTML=`<div style="position:absolute;left:0;right:0;top:${V?Math.round(DH*.475):Math.round(DH*.66)}px;text-align:center">
+ <span class="an" data-a="fadeIn .08s linear 0s" style="display:inline-block;font-family:'Avenir Next','Arial Black',sans-serif;font-weight:800;text-transform:uppercase;font-size:${Math.min(V?72:60,Math.floor((V?620:900)/(Math.max(1,t.length)*.78)))}px;line-height:1;letter-spacing:.045em;word-spacing:.12em;color:#fff;-webkit-text-stroke:${V?12:10}px #000;paint-order:stroke fill;filter:drop-shadow(0 ${V?6:5}px 2px rgba(0,0,0,.75))">${esc(t)}</span>
+</div>`;""",
+    },
     "meme_caption": {
         "active": "[[0,360],[D-320,D]]",
         "js": r"""
@@ -325,9 +365,9 @@ el.innerHTML=`<style>@keyframes arr{0%{opacity:0;transform:translate(${left?-60:
     "progress_bar": {
         "active": "[[0,D]]",
         "js": r"""
-el.innerHTML=`<div style="position:absolute;left:0;right:0;${V?`top:${Math.round(DH*.005)}px`:'bottom:0'};height:${V?12:8}px;background:rgba(0,0,0,.35)">
+el.innerHTML=`<div style="position:absolute;left:0;right:0;${V?`top:${SZ.t}px`:'bottom:0'};height:${V?12:8}px;background:rgba(0,0,0,.35)">
  <div class="an" data-a="grow ${D}ms linear 0s" style="height:100%;background:${T.accent};transform-origin:0 50%"></div></div>
-${a[0]?`<div class="track an" data-a="fadeIn .3s ease-out 0s" style="position:absolute;left:${V?SZ.l:40}px;${V?`top:${Math.round(DH*.02)}px`:'bottom:18px'};font-size:${V?26:20}px;color:#fff;text-shadow:0 2px 6px #000">${esc(a[0])}</div>`:''}`;""",
+${a[0]?`<div class="track an" data-a="fadeIn .3s ease-out 0s" style="position:absolute;left:${V?SZ.l:40}px;${V?`top:${SZ.t+22}px`:'bottom:18px'};font-size:${V?36:20}px;color:#fff;font-weight:700;text-shadow:0 2px 6px #000,0 0 2px #000">${esc(a[0])}</div>`:''}`;""",
     },
     "price_tag": {
         "active": "[[0,520],[D-300,D]]",
@@ -413,11 +453,47 @@ el.innerHTML=`<style>@keyframes sbin{0%{opacity:0;transform:translateY(40px) sca
 </div>`;""",
     },
     "comedy_pop": {
-        "active": "[[0,650],[D-320,D]]",
+        "active": "[[0,700],[D-320,D]]",
         "js": r"""
-el.innerHTML=`<style>@keyframes comPop{0%{opacity:0;transform:scale(.45) rotate(-6deg)}60%{opacity:1;transform:scale(1.08) rotate(-2.5deg)}100%{opacity:1;transform:scale(1) rotate(-3deg)}}</style>
-<div class="out" style="position:absolute;left:${V?SZ.l:120}px;right:${V?SZ.r:120}px;${V?`top:${SZ.t+70}px`:'bottom:128px'};text-align:center">
- <div class="cond an" data-a="comPop .38s cubic-bezier(.22,1,.36,1) 0s" style="display:inline-block;padding:10px 26px;background:${T.accent};color:#09090d;font-size:${V?56:72}px;line-height:1.02;letter-spacing:.02em;border:4px solid #000;box-shadow:8px 8px 0 #000;transform:rotate(-3deg)">${esc(a[0]||'')}</div>
+// boxless kinetic punchline: Impact-style words, black stroke, 3D extrusion, spring in one word at a time;
+// *word* (or the last word) is the accent word
+const raw=(a[0]||'').trim(),marked=/\*[^*]+\*/.test(raw),ws=raw.split(/\s+/).filter(Boolean);
+const ext=(n,c)=>Array.from({length:n},(_,k)=>`${k+1}px ${k+1}px 0 ${c}`).join(',');
+const fs=V?92:104;
+const words=ws.map((w,k)=>{const hot=marked?/^\*[^*]+\*/.test(w):k===ws.length-1;const t=w.replace(/\*/g,'');
+ return `<span class="an" data-a="cpSpring .42s cubic-bezier(.2,1.5,.35,1) ${(k*.07).toFixed(2)}s" style="display:inline-block;margin:0 .14em;color:${hot?T.accent:'#fff'};-webkit-text-stroke:${V?7:8}px #000;paint-order:stroke fill;text-shadow:${ext(V?9:10,'#000')},0 18px 28px rgba(0,0,0,.55)">${esc(t)}</span>`}).join('');
+el.innerHTML=`<style>@keyframes cpSpring{0%{opacity:0;transform:translateY(40px) scale(.3) rotate(-8deg)}55%{opacity:1;transform:translateY(-6px) scale(1.16) rotate(2deg)}78%{transform:scale(.95) rotate(-1deg)}100%{opacity:1;transform:none}}</style>
+<div class="out" style="position:absolute;left:${V?SZ.l:120}px;right:${V?SZ.r:120}px;${V?`top:${LOW?Math.round(DH*.42):SZ.t+70}px`:'bottom:128px'};text-align:center;transform:rotate(-3deg)">
+ <div style="font-family:Impact,'Anton','Haettenschweiler','Arial Narrow Bold',sans-serif;font-size:${fs}px;line-height:1.04;text-transform:uppercase;letter-spacing:.01em">${words}</div>
+</div>`;""",
+    },
+    "meme_hook": {
+        "active": "[[0,1500],[D-420,D]]",
+        "js": r"""
+// stream/TikTok opener: kicker tag + huge extruded title slammed in word by word, a short shake on the hit
+const raw=(a[0]||'').trim(),marked=/\*[^*]+\*/.test(raw),ws=raw.split(/\s+/).filter(Boolean);
+const ext=(n,c)=>Array.from({length:n},(_,k)=>`${k+1}px ${k+1}px 0 ${c}`).join(',');
+const fs=V?(ws.join(' ').length>18?118:138):(ws.join(' ').length>22?124:150);
+const words=ws.map((w,k)=>{const hot=marked?/^\*[^*]+\*/.test(w):k===ws.length-1;const t=w.replace(/\*/g,'');
+ return `<span class="an" data-a="mhSlam .36s cubic-bezier(.2,1.4,.35,1) ${(.08+k*.09).toFixed(2)}s" style="display:inline-block;margin:0 .1em;color:${hot?T.accent:'#fff'};-webkit-text-stroke:${V?9:10}px #000;paint-order:stroke fill;text-shadow:${ext(V?12:14,'#000')},0 24px 40px rgba(0,0,0,.6)">${esc(t)}</span>`}).join('');
+const shakeAt=(.08+ws.length*.09).toFixed(2);
+el.innerHTML=`<style>@keyframes mhSlam{0%{opacity:0;transform:scale(2.3) rotate(-6deg)}60%{opacity:1;transform:scale(.9) rotate(1deg)}100%{opacity:1;transform:none}}
+@keyframes mhShake{0%,100%{transform:rotate(-2deg)}20%{transform:translate(-9px,5px) rotate(-3deg)}45%{transform:translate(8px,-6px) rotate(-1deg)}70%{transform:translate(-5px,3px) rotate(-2.4deg)}}
+@keyframes mhTag{0%{opacity:0;transform:translateX(-40px) skewX(-12deg)}100%{opacity:1;transform:skewX(-12deg)}}</style>
+<div class="an out" data-a="fadeIn .3s ease-out 0s" style="position:absolute;inset:0;background:linear-gradient(${V&&LOW?'to bottom,rgba(0,0,0,0) 38%,rgba(0,0,0,.35) 44%,rgba(0,0,0,0) 70%':V?'to bottom,rgba(0,0,0,.55) 0%,rgba(0,0,0,.25) 34%,rgba(0,0,0,0) 52%':'to bottom,rgba(0,0,0,.5) 0%,rgba(0,0,0,.2) 40%,rgba(0,0,0,0) 60%'})"></div>
+<div class="out" style="position:absolute;left:${V?SZ.l:90}px;right:${V?SZ.r:90}px;top:${V?(LOW?Math.round(DH*.42):SZ.t+40):Math.round(DH*.08)}px;text-align:center">
+ ${a[1]?`<div class="an" data-a="mhTag .3s cubic-bezier(.22,1,.36,1) 0s" style="display:inline-block;background:${T.warn};color:#fff;font-family:Impact,'Anton','Arial Narrow Bold',sans-serif;font-size:${V?40:44}px;letter-spacing:.06em;padding:6px 22px;margin-bottom:14px;text-transform:uppercase;box-shadow:6px 6px 0 #000">${esc(a[1])}</div><br>`:''}
+ <div class="an" data-a="mhShake .32s linear ${shakeAt}s" style="display:inline-block;transform:rotate(-2deg);font-family:Impact,'Anton','Haettenschweiler','Arial Narrow Bold',sans-serif;font-size:${fs}px;line-height:1.0;text-transform:uppercase">${words}</div>
+</div>`;""",
+    },
+    "chapter_pill": {
+        "active": "[[0,650],[D-400,D]]",
+        "js": r"""
+// chapter marker over live footage (streams): badge + label slide in at the top left, the picture keeps playing
+el.innerHTML=`<style>@keyframes cpIn{0%{opacity:0;transform:translateX(-80px)}70%{opacity:1;transform:translateX(6px)}100%{opacity:1;transform:none}}@keyframes cpBadge{0%{transform:scale(0)}70%{transform:scale(1.15)}100%{transform:scale(1)}}</style>
+<div class="an out" data-a="cpIn .45s cubic-bezier(.22,1,.36,1) 0s" style="position:absolute;left:${V?SZ.l:64}px;top:${V?SZ.t+24:56}px;display:flex;align-items:center;gap:16px;background:rgba(8,8,12,.78);border-radius:999px;padding:${V?'10px 30px 10px 10px':'10px 34px 10px 10px'};box-shadow:0 10px 30px rgba(0,0,0,.55)">
+ ${a.length>1&&a[0]?`<div class="an" data-a="cpBadge .35s cubic-bezier(.2,1.5,.4,1) .12s" style="background:${T.accent};color:#09090d;border-radius:999px;padding:6px 18px;font-family:Impact,'Anton','Arial Narrow Bold',sans-serif;font-size:${V?34:36}px;letter-spacing:.05em;text-transform:uppercase">${esc(a[0])}</div>`:''}
+ <div style="font-family:Impact,'Anton','Arial Narrow Bold',sans-serif;font-size:${V?46:50}px;color:#fff;letter-spacing:.03em;text-transform:uppercase;-webkit-text-stroke:3px #000;paint-order:stroke fill">${esc(a.length>1?a[1]:a[0]||'')}</div>
 </div>`;""",
     },
     "chat_toast": {
@@ -493,6 +569,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8"><style>{css}</style><
 const CT={ct};const a=CT.args,T=CT.theme,D=CT.D,DW=CT.DW,DH=CT.DH;
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}})[c]);
 const el=document.getElementById('stage');
+const LOW=(CT.args||[]).slice(1).some(x=>{{const t=String(x).trim().split(/\\s+/).filter(Boolean);return t.includes('low')&&t.every(w=>['low','hold','top','mid','high','left','right','big','small'].includes(w))}});  // facecam: under the seam, off the face
 const V=DH>DW;  // 9:16: keep text out of the platform UI (top 12 %, bottom 25 %, right 18 % action rail)
 const SZ=V?{{t:Math.round(DH*.12),b:Math.round(DH*.25),l:Math.round(DW*.065),r:Math.round(DW*.18)}}:{{t:0,b:0,l:0,r:0}};
 el.style.setProperty('--DW',DW+'px');el.style.setProperty('--DH',DH+'px');el.style.setProperty('--D',D+'ms');

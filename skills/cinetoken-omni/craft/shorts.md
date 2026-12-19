@@ -55,6 +55,6 @@ and renders to `renders/short_01.final.mp4` (never overwrites the long cut).
 - The thumbnail is a frame chosen in the app: make frame 0 or the payoff frame worth choosing.
 - Publish Shorts 1-3 days after the long video and link the long one from the Short in the app (related video).
 
-## 5. Not built yet (lint E001 if you write them)
-
-`subs:` word-by-word captions, `loop_bridge`. Never tell the user these effects were rendered.
+## 5. Ready in v1.7 vs Not built yet
+- Ready: `burn_subs: pop|pop:bold|pop:clean|pop:neon|pop:cinema`, smooth subject-following 9:16 auto-reframe, `C6` layout overlap gate, `ct clean` / `ct ingest --clean`.
+- Not built yet (lint E001 if you write them): `loop_bridge`. Never tell the user unbuilt effects were rendered.

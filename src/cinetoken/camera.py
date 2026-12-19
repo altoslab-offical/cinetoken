@@ -118,19 +118,47 @@ def _esc(e: str) -> str:
 DUTCH_RAD = 3 * math.pi / 180
 
 
-def filter_chain(cam: str, dur: float, w: int, h: int, t0: float = 0.0) -> str:
+def filter_chain(
+    cam: str,
+    dur: float,
+    w: int,
+    h: int,
+    t0: float = 0.0,
+    track_x: tuple[float, float] | None = None,
+) -> str:
     """Filter chain text (no labels). Empty string when the frame stays locked."""
     z, cx, cy = exprs(cam, dur, t0)
     _, mods = split_chain(cam)
+    if track_x is not None and cx == "0.5":
+        u0, u1 = max(0.0, min(1.0, float(track_x[0]))), max(0.0, min(1.0, float(track_x[1])))
+        T = f"(t+{t0:.6f})" if t0 else "t"
+        s = _inout(_p(T, max(dur, 1e-3)))
+        cx = f"({u0:.4f}+({u1 - u0:.4f})*{s})"
     parts = []
     if not (z == "1" and cx == "0.5" and cy == "0.5"):
         const_zoom = all(c not in z for c in ("t", "PI", "max"))
-        if const_zoom:
+        animated = any(c in (z + cx + cy) for c in ("t", "PI", "max"))
+        if animated:
+            w2, h2 = w * 2, h * 2
+            parts.append("format=yuv444p")
+            if const_zoom:
+                zw, zh = max(w2, round(w2 * float(z))), max(h2, round(h2 * float(z)))
+                parts.append(f"scale={zw}:{zh}:flags=bicubic")
+            else:
+                parts.append(
+                    f"scale=w='{_esc(f'max({w2},round({w2}*{z}))')}'"
+                    f":h='{_esc(f'max({h2},round({h2}*{z}))')}'"
+                    ":eval=frame:flags=bilinear"
+                )
+            parts.append(
+                f"crop={w2}:{h2}:x='{_esc(f'(iw-{w2})*clip({cx},0,1)')}'"
+                f":y='{_esc(f'(ih-{h2})*clip({cy},0,1)')}':exact=1"
+            )
+            parts.append(f"scale={w}:{h}:flags=bicubic,format=yuv420p")
+        else:
             zw, zh = round(w * float(z) / 2) * 2, round(h * float(z) / 2) * 2
             parts.append(f"scale={zw}:{zh}:flags=bicubic")
-        else:
-            parts.append(f"scale=w='{_esc(f'trunc({w}*{z}/2)*2')}':h='{_esc(f'trunc({h}*{z}/2)*2')}':eval=frame:flags=bicubic")
-        parts.append(f"crop={w}:{h}:x='{_esc(f'(iw-{w})*clip({cx},0,1)')}':y='{_esc(f'(ih-{h})*clip({cy},0,1)')}'")
+            parts.append(f"crop={w}:{h}:x='{_esc(f'(iw-{w})*clip({cx},0,1)')}':y='{_esc(f'(ih-{h})*clip({cy},0,1)')}'")
     if "dutch_3deg" in mods:
         k = math.cos(DUTCH_RAD) + max(w / h, h / w) * math.sin(DUTCH_RAD)  # zoom that hides the corners
         zw, zh = round(w * k / 2) * 2 + 2, round(h * k / 2) * 2 + 2
@@ -138,7 +166,7 @@ def filter_chain(cam: str, dur: float, w: int, h: int, t0: float = 0.0) -> str:
     return ",".join(parts)
 
 
-LOOK_MODS = ("rgb_split", "vhs", "bw", "pop_color", "grain", "light_leak", "teal_orange", "bleach", "night_vision", "sepia", "neon")
+LOOK_MODS = ("bright", "vivid", "rgb_split", "vhs", "bw", "pop_color", "grain", "light_leak", "teal_orange", "bleach", "night_vision", "sepia", "neon")
 
 
 def look_chain(cam: str, w: int) -> str:
@@ -153,6 +181,10 @@ def look_chain(cam: str, w: int) -> str:
                      f"drawgrid=w=iw:h=3:t=1:c=black@0.18")
     if "bw" in mods:  # meme / flashback mono with punch
         parts.append("hue=s=0,eq=contrast=1.18")
+    if "bright" in mods:  # dark stream footage (car at night, dim room): lift mids, keep blacks (ref_zylok brightness 0.54)
+        parts.append("eq=gamma=1.5:brightness=0.035:saturation=1.32:contrast=1.05")
+    if "vivid" in mods:  # clip-channel grade (ref_hits: brightness 0.56, saturation 0.33): bright, saturated, crisp
+        parts.append("eq=gamma=1.6:brightness=0.05:saturation=1.85:contrast=1.08,unsharp=5:5:0.7")
     if "pop_color" in mods:  # short-form saturation pop
         parts.append("eq=saturation=1.35:contrast=1.06,unsharp=5:5:0.6")
     if "teal_orange" in mods:  # blockbuster split-tone: cool shadows, warm skin

@@ -85,6 +85,8 @@ class Layer:
     shot_dur: float  # nominal picture length of the shot (camera D)
     pieces2: list[Piece] = field(default_factory=list)  # split-screen right half
     face: tuple[float, float] | None = None  # facecam centre in the active picture (0-1), set by focus.aim_faces
+    facebox: tuple[float, float, float, float] | None = None  # facecam: the streamer's webcam inset (x, y, w, h; 0-1)
+    track_x: tuple[float, float] | None = None  # smooth subject-following horizontal crop centres (u0, u1; 0-1)
 
 
 @dataclass
@@ -100,6 +102,7 @@ class VSeg:
     trans: str | None = None
     mg: Mg | None = None
     x3d: dict = field(default_factory=dict)  # 3D-stage extras: mg3 args, line timecode, stage name
+    mg_run: tuple[int, int] | None = None  # (frame offset, run frames): one card held across consecutive rows
 
     @property
     def pieces(self) -> list[Piece]:
@@ -120,6 +123,7 @@ class QuoteClip:
     tl_start: float
     stem: str = "full"  # vocals: dialogue stem only (score separated out) | full
     line: bool = False  # a movie-line beat (narrator silent, picture lip-synced)
+    punch: float | None = None  # timeline time just after the line's last word (sfx @punch)
 
 
 @dataclass
@@ -316,7 +320,10 @@ def _compile_audio_ranges(
         else:
             used[sid] = min(r for _, r in ps.values())
     unused = [s.id for s in sents if s.id not in used and s.id not in drop_ids]
-    if unused and edit.shots:
+    # a stream VOD named in `vo:` whose lines are also cut as line beats is footage: a highlight uses a few of its
+    # sentences, so the rest need no explicit drop (narration files keep the rule: a forgotten sentence is a bug)
+    footage_vo = bool(edit.vo) and any(sh.at.line_media == edit.vo for sh in edit.shots)
+    if unused and edit.shots and not footage_vo:
         shown = ",".join(unused[:6]) + ("…" if len(unused) > 6 else "")
         issues.append(Issue("E003", f"{len(unused)} sentences unused; cut them explicitly", field="drop", value=shown, hints=[f"drop[{len(unused)}]: {','.join(unused)}" if len(unused) <= 12 else f"drop[{len(unused)}]: …"]))
     return ranges, shot_src
@@ -376,9 +383,13 @@ def _resolve_contents(edit: Edit, media: dict[str, Media], shot_src: list[str | 
 def compile_timeline(edit: Edit, ingest: Ingest) -> tuple[Timeline | None, list[Issue]]:
     issues: list[Issue] = []
     media = ingest.media_by_id()
-    ingest, vo_issue = select_vo(ingest, edit.vo)
-    if vo_issue:
-        return None, [vo_issue]
+    words_from = ingest  # line beats find their words here: the narration filter below may empty the sentences
+    if not edit.vo and all(sh.at.kind in ("gap", "beat") for sh in edit.shots):
+        ingest = ingest.model_copy(update={"sentences": []})  # only line beats and gaps: no narration to pick
+    else:
+        ingest, vo_issue = select_vo(ingest, edit.vo)
+        if vo_issue:
+            return None, [vo_issue]
     sents = ingest.sentences
     by_num: dict[int, int] = {}
     for k, s in enumerate(sents):
@@ -520,6 +531,12 @@ def compile_timeline(edit: Edit, ingest: Ingest) -> tuple[Timeline | None, list[
     tl = Timeline(fps, width, height, edit.rig, ranges, vsegs, total_frames, shot_audio,
                   [(F[i], F[i + 1]) for i in range(n_s)],
                   [c.media.id if c.media else c.color for c in contents], [c.kind for c in contents], quotes, edit.stage_3d)
+    if punch_rows := {sh.row for sh in edit.shots if any(sx.at == "punch" for sx in sh.sfx)}:
+        from .sfxpick import punch_time
+
+        for q in quotes:
+            if q.line and q.row in punch_rows:
+                q.punch = punch_time(q, words_from)
     return tl, issues
 
 

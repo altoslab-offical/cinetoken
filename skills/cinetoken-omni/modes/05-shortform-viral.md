@@ -3,8 +3,8 @@
 Status: **ready (v1.5)**. `aspect: 9:16` (face-aware reframe, or `+matte` / `+cinema_box`), every 2D cam/cut/mg/sfx,
 line beats, 9:16 layouts for every graphic, and the Shorts gate: S1 hook frame, S2 cadence, S3 length + loop end,
 S4 text inside the safe zone, C5 captions off faces; `ct qa` for done.
-v1.5: `burn_subs: pop` = MrBeast/TikTok word-by-word captions (1-3 words, active word yellow, pop-in; streamer lines
-and movie lines are captioned too; every line takes the first of 4 positions that covers no face and no graphic).
+v1.7: `burn_subs: pop|pop:bold|pop:clean|pop:neon|pop:cinema` = named word-by-word caption presets (1-3 words, active word highlighted, pop-in; streamer lines and movie lines are captioned too; every line dodges faces and graphics).
+9:16 auto-reframe smoothly tracks moving subjects across the shot (velocity-clamped 2x `yuv444p` sub-pixel pan). `C6` blocks overlapping graphics or facecam-top collisions. `ct clean` removes corner banners & floating watermarks before ingest (`ct ingest --clean`).
 `punch_face` / `push_face` aim the eyes at 40 % height. `+facecam` stacks a streamer's face over the gameplay.
 Benchmark: `bench: mrbeast_shorts` (4 MrBeast Shorts measured 2026-12-09: 31.7 cuts/min, 45 % of seconds with text,
 text in the first 3 s, 97 % speech). Craft and the cutdown recipe: `craft/shorts.md`.
@@ -38,5 +38,4 @@ shots[6]{at,vis,cam,cut,mg,sfx}:
 ```
 
 ## Planned vocabulary
-- meta `subs: hormozi_bold|douyin_clean|neon_cyber|minimal_vlog`: word-timed kinetic subs from narration timings.
 - meta `loop_bridge: seamless`: trim tail silence, crossfade the last word into frame 0, wrap the BGM.

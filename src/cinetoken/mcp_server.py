@@ -14,8 +14,12 @@ import anyio
 INSTRUCTIONS = """CineToken: a video-editing compiler. You write a small text edit (.cine); it renders frame-exact video.
 Loop: ct_ingest -> ct_look/ct_find (pick shots) -> write edit.cine -> ct_lint -> ct_render preview -> ct_critique (MANDATORY: look at its keyframe sheet yourself) -> ct_patch -> ct_qa render=true. Done means ct_qa verdict PASS (skill file QUALITY.md); never report done or upload on FAIL. Shorts: a second edit file (short_01.cine, aspect 9:16) in the same project gets the S1-S3 Shorts checks.
 edit.cine:
+  Ray/Kai clips: docs/GOLD_STANDARD_RAY.md; ct daily short|top <moments.json>; mg hook_pop:"A|B" react_stamp:"WORD?!" (no boxes); +bright on dark footage
+  US streamer Shorts: burn_subs pop, bench market_streamer_hits (ct market, 2026-12-12), first cut <= 2 s, hush before the punchline (lint W341-W343)
+  Chinese streamer Shorts: burn_subs zh + a zh column per row ('ray:不行|kai:你才不是|*笑瘋*'), bench ref_glaze
   meta lines: title, rig (essay_noir|essay_warm|thriller_dark|studio_clean|cinemastix_3a_noir|<learned>), stage_3d darkroom_fog_v1|noir_board_v1, aspect 16:9|9:16|1:1|4:5, fps 24|30, pace tight|natural, guard strict|rights|off, bgm <music id>|duck=carve|snap=beat (cuts land on the beat),
-       burn_subs none|cinema|trailer|pop (pop = word-by-word Shorts captions), denoise on (phone/room voice), bench <profile> (QA B1 vs top creators)
+       burn_subs none|cinema|trailer|pop|pop:bold|pop:clean|pop:neon|pop:cinema|tag|zh (pop* = word-by-word Shorts captions), denoise on (phone/room voice), bench <profile> (QA B1 vs top creators)
+  clean: ct_clean removes corner banners & floating watermarks (Video 12 v3 invisible-grade ProPainter/LaMa + OCR/residual QA + 1 sheet).
   shots[N]{at,vis,cam,cut,mg,sfx}:   one row per shot, cells comma-separated, quote cells containing commas
   at : s05 | s05-s07 | s05:2/3 (part 2 of sentence s05 split at word pauses) | _~1.8 (gap seconds, for quotes/cards)
        | @<film>@44:02~3.5 LINE BEAT: narrator silent, the actor's line plays clean (score removed: |stem:vocal_only is the default, |stem:full keeps the mix); vis=line
@@ -27,14 +31,16 @@ edit.cine:
        3D (real Z camera, DoF, motion blur, fog; no +modifiers): dolly_3d_in dolly_3d_full(line beats) pull_to_board(still: evidence wall, red thread) orbit_parallax(still) rack_3d_layers(doc_3d_hl) dutch_creep_3d
   cut: hard j0.3 l0.3 smash dissolve dip_black dip_white whip_l whip_r zoom_in luma_fade burn_fade glitch_rgb whip_fly_3d
   mg : (Shorts/commerce/manhwa) word_pop emoji_pop meme_caption arrow_point price_tag:"$29|$49" star_rating:"4.7|38k reviews" pros_cons:"+ a|- b" buy_cta compare_vs:"A/$1|B/$2" speed_lines impact_burst:"BAM"
+       (streams) meme_hook:"RAY GOT *DENIED*|STREAMER U" (opener) chapter_pill:"PART 2|THE SNITCH" (chapter over live footage) comedy_pop:"BRO *REALLY* SAID THAT"
        hook_title:"Title|kicker" chapter_card:"Part one|Name" kw_pop:"Word" spotlight:"x:.5,y:.4,r:.2|Label" quote_card:"text|who" split_2x:"A|B" plot_timeline:"a -> b -> c" lower_third:"Name|role" stamp:"Text" cta_minimal:"Next video"
        3D, stack after one 2D mg with +: sub_clean:"line text" floating_tag:"01:42" red_thread:"label" doc_3d_hl:"highlight|title|line|line"
-  sfx: whoosh_fast hit_sub braam riser_short sub_drop pop_soft ui_click shutter tick_clock foley_paper glitch_zap amb_drone (+ to stack, @cut|@mid|@end)
+  sfx: whoosh_fast hit_sub braam riser_short sub_drop pop_soft ui_click shutter tick_clock foley_paper glitch_zap amb_drone vine_boom record_scratch bruh_drop error_buzz fahhh metal_pipe boowomp bruh_real cartoon_slip
+       streamer comedy (Ray kit): rizz_shimmer deep_bong sad_trombone rimshot crickets clown_honk bonk slap punch_cartoon whip_crack fart squeak tada game_over victory_jingle alert_bang wrong_chord drumroll gong fanfare harp_heaven sparkle siren alarm_nuke bass_boost explosion glass_break applause (ct catalog sfx = when to use each) (+ to stack, @cut|@mid|@end|@punch = after the line's last word); streamer cuts: run `ct sfx x.cine --apply` to pick meme sounds by moment
 Rules the linter enforces (fix every E before rendering): every sentence used once or listed in drop; film clips <= 4.5s and quotes <= 2.5s under guard strict;
 never two moving clips of the same film back to back (put a |still, another source, or an analysis mg between).
 Dialogue weave (rig cinemastix_3a_noir): VO setup (+riser_short) -> line beat 2.0-6.5s on dolly_3d_full with sub_clean -> payoff row pull_to_board + red_thread + hit_sub;
 a line beat every 3-5 shots, narration never > 25s unbroken (W312), VO <= 80% of runtime.
-Long VODs: ct_hype lists the top moments first. Pictures: ct panels (webtoon strip -> panels), ct cutout (product card). Look at a finished video with ct_review; score it with ct_bench vs=mrbeast_shorts|mrbeast_long|ref_streamer|ref_recap|ref_manhwa|ref_product.
+Long VODs: ct_hype lists the top moments first. A cut made only of @vod@tc,line beats needs no vo: (burn_subs pop captions them). Gold samples: ct_qa sample=true. Pictures: ct panels (webtoon strip -> panels), ct cutout (product card). Look at a finished video with ct_review; score it with ct_bench vs=mrbeast_shorts|mrbeast_long|ref_streamer|ref_recap|ref_manhwa|ref_product.
 Use ct_find exact=true for word-exact film quotes. ct_catalog lists every code with status (plan = accepted but substituted).
 Fair-use guard is editorial discipline, not legal advice; it does not and must not try to evade Content ID."""
 
@@ -213,18 +219,23 @@ def build_server():
 
         return await anyio.to_thread.run_sync(run)
 
-    @srv.tool(name="ct_qa", description="The publish gate. Run it last; never call a video done or upload it while the verdict is FAIL. G0 lint, T1 tech master (frames, -14 LUFS, <= -1 dBTP), the mode's critique (essay C1-C4; Shorts S1 hook frame, S2 cadence, S3 length + loop), P1-P4 upload package (renders/yt/<stem>.md: title, description + chapters, tags, thumbnail); D1 mechanical defects (rotation, reused footage, two voices); V1 flash frames; C5 burned subtitles over faces. Defects FAIL; taste checks (G1 gold bands, N1 variety, C1-C3, R1-R3, S1-S2) print ADVISE + a style score and never block. render=true renders the final master first. After PASS, only `ct stage` puts the video in an upload folder. Compact output.")
-    async def ct_qa(project: str, file: str = "edit.cine", video: str = "", package: str = "", render: bool = False) -> str:
+    @srv.tool(name="ct_qa", description="The publish gate. Run it last; never call a video done or upload it while the verdict is FAIL. G0 lint, T1 tech master (frames, -14 LUFS, <= -1 dBTP), the mode's critique (essay C1-C4; Shorts S1 hook frame, S2 cadence, S3 length + loop), P1-P4 upload package (renders/yt/<stem>.md: title, description + chapters, tags, thumbnail); D1 mechanical defects (rotation, reused footage, two voices); V1 flash frames; C5 burned subtitles over faces. Defects FAIL; taste checks (G1 gold bands, N1 variety, C1-C3, R1-R3, S1-S2) print ADVISE + a style score and never block. render=true renders the final master first. sample=true: a gold/approval sample, skips L1 length and P1-P4 and can never be staged. After PASS, only `ct stage` puts the video in an upload folder. Compact output.")
+    async def ct_qa(project: str, file: str = "edit.cine", video: str = "", package: str = "", render: bool = False, sample: bool = False) -> str:
         def run() -> str:
             from .qa import compact, run_qa
 
             p = _proj(project)
             checks, report = run_qa(p, p.root / file, (p.root / video).resolve() if video else None,
-                                    (p.root / package).resolve() if package else None, render=render, log=_log)
+                                    (p.root / package).resolve() if package else None, render=render, log=_log, sample=sample)
             return compact(checks) + f"\nreport: {report}"
 
         return await anyio.to_thread.run_sync(run)
 
+    _register_media_tools(srv, Image)
+    return srv
+
+
+def _register_media_tools(srv, Image) -> None:
     @srv.tool(name="ct_patch", description="Replace one shot row (1-based, as lint reports rN) with new_row; written only if the edit still has no errors. Returns the lint result.")
     async def ct_patch(project: str, row: int, new_row: str, file: str = "edit.cine") -> str:
         def run() -> str:
@@ -285,7 +296,25 @@ def build_server():
 
         return await anyio.to_thread.run_sync(run)
 
-    return srv
+    @srv.tool(name="ct_clean", description="Remove watermarks from a video using Video 12 v3 invisible-grade ProPainter/LaMa + boundary harmonization + OCR/residual QA. Cached by content hash; returns compact report + 1 verification sheet image.")
+    async def ct_clean(video: str, project: str = "", out: str = "", mode: str = "auto", quality: str = "invisible",
+                       rois: str = "", verify: bool = True, start: float = 0.0, duration: float = 0.0) -> list:
+        def run():
+            from .clean import clean_video, format_report
+
+            v = Path(video) if Path(video).is_absolute() or not project else _proj(project).root / video
+            o = Path(out).expanduser().resolve() if out else None
+            wdir = (_proj(project).cache / "clean_work") if project else None
+            roi_list = [r.strip() for r in rois.split(";") if r.strip()] if rois else None
+            res = clean_video(
+                v.resolve(), out=o, mode=mode, quality=quality, rois=roi_list,
+                verify=verify, work_dir=wdir, start_time=start,
+                duration_limit=(duration if duration > 0 else None), log=_log,
+            )
+            txt = format_report(res)
+            return [txt, Image(path=str(res.verify_sheet))] if res.verify_sheet else [txt]
+
+        return await anyio.to_thread.run_sync(run)
 
 
 def main() -> None:

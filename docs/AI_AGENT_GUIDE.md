@@ -1,0 +1,214 @@
+# CineToken v1.7 — AI Agent Operational Playbook
+
+> Detailed guide for Claude Code, Codex, Antigravity, Cursor, and MCP agents operating CineToken v1.7 + the built-in `vidclean` invisible-grade watermark removal engine.
+> Start with [../AGENTS.md](../AGENTS.md) for the short contract, then use the recipe below that matches your task.
+
+---
+
+## 0. Architecture & Why It Saves 10–20× Tokens
+
+CineToken is a **segment-graph video compiler**, not an FFmpeg/JSX code generator:
+
+- **Input side:** `ct ingest` produces `manifest.toon` (sentence-level IDs + shot tags) — ~20× fewer tokens than word-level WhisperX JSON (`3,578` vs `72,023` tok on a 6.8-min video).
+- **Edit side:** agents write a compact `.cine` shot table (`edit.cine`, 6 comma-separated cells per row) — ~18× fewer tokens than explicit timeline JSON (`1,410` vs `25,539` tok on 60 shots).
+- **Review side:** agents inspect **one JPEG contact sheet** (`ct look`, `ct review`, `ct clean` `*_verify.jpg`) instead of loading `.mp4` files into context.
+- **Cache side:** unchanged `.cine` segments reuse cached renders; `ct clean` caches verified `PASS` outputs by content-hash key (`path + size + mtime_ns + params`).
+- **Two-venv isolation:** CineToken's core `.venv` keeps `torch < 2.9` for HTDemucs/`torchaudio`; `tools/vidclean/.venv` runs ProPainter + LaMa MPS inference through `src/cinetoken/clean.py` subprocess JSON bridge + `jobs.heavy()` file lock.
+
+### Measured 2-Minute Video Token Budget
+
+| Workflow | Turns | Billed Tokens (with Prompt Cache) | Approx. Cost (USD / TWD) |
+|---|---:|---:|---|
+| Ultra-lean batched (script + Flash runner, Pro only for `.cine` + sheet QA) | 2–3 | ~50k – 80k | Flash < $0.01 / Sonnet $0.06–$0.12 |
+| Standard auto-edit (`ct draft` + `ct look` + 1 `ct patch` + `ct qa`) | 4–6 | ~130k – 210k | ~$0.25 (~8 TWD blended) |
+| Bespoke polish (rewrite + humanizer + multi-pass `ct patch` + thumbnail) | 10–15 | ~400k – 620k | ~$0.35–$2.80 |
+| **Anti-pattern** (raw `.mp4` / word-level JSON in context) | many | 3M – 10M+ | $10 – $50+ (**DO NOT DO THIS**) |
+
+**Zero-token local steps:** `ct clean`, `ct ingest`, `ct voice`, `ct lint`, `ct preview`, `ct render`, `ct qa`, `ct stage`.
+
+---
+
+## 1. Environment Setup (macOS Apple Silicon & Windows)
+
+```bash
+# Core CineToken (requires FFmpeg + Google Chrome)
+uv venv --python 3.12 && uv pip install -e ".[full]"
+.venv/bin/ct setup
+
+# Optional: register MCP server + skills with Claude Code / Antigravity
+bash scripts/install-agents.sh --yes
+
+# Invisible-grade watermark removal runtime (isolated venv + ~1 GB model weights)
+bash scripts/setup-vidclean.sh
+
+# Health check — must print ok: True before running ct clean
+.venv/bin/ct clean --doctor
+```
+
+Optional overrides:
+- `export CINETOKEN_VIDCLEAN_PYTHON=/path/to/vidclean/.venv/bin/python`
+- `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45` & `PYTORCH_MPS_LOW_WATERMARK_RATIO=0.25` (set automatically by `src/cinetoken/clean.py` and `vidclean.cli` to prevent 16 GB Apple Silicon wired-memory stalls).
+
+---
+
+## 2. Job A — Invisible-Grade Watermark Removal (`ct clean` / `ct_clean`)
+
+Use this whenever source footage has corner banners, drifting semi-transparent logos, opaque-pill watermarks, or repeating animated center bumpers.
+
+### Commands
+
+```bash
+# Standard invisible-grade clean (returns compact JSON + verify sheet)
+.venv/bin/ct clean input.mp4 --quality invisible --json
+
+# Explicit output, work dir (caches *_sprites.npz & *_traj.npz), and fast preview clip
+.venv/bin/ct clean input.mp4 --work-dir ./_work --start 0 --duration 10 --out smoke.mp4 --json
+
+# Force re-run ignoring PASS cache
+.venv/bin/ct clean input.mp4 --quality invisible --force --json
+
+# Integrate directly during project ingest
+.venv/bin/ct ingest media --clean
+```
+
+MCP equivalent: `ct_clean(video, quality="invisible", mode="auto", rois=..., start=..., duration=..., force=...)`.
+
+### What the Engine Does Automatically (Video 12 v3 Standard)
+
+1. **Dual-watermark calibration & tracking:** calibrates static corner banners (`L/R`) and refines floating logo sprites (`*_sprites.npz`) + PCHIP trajectory (`*_traj.npz`). Reuses cached `.npz` files across runs in `--work-dir`.
+2. **Adaptive logo routing (`choose_dual_logo_mode`):**
+   - `quality="invisible"` + heavy logo (`max_alpha >= 0.45`) → **ProPainter** optical-flow temporal propagation (`min_h >= 192` guard, `bilinear` warp, `np.isfinite` safety).
+   - `quality="invisible"` + semi-transparent logo (`max_alpha < 0.45`) → **`lama_tight`** tight-silhouette mask (`alpha > 0.045`, `dilate(7×7)` + LaMa + 2-frame static-scene reuse re-harmonized onto live crop).
+   - `quality="fast"` → fast unblend/inpaint fallback.
+3. **Opaque-pill bevel detection (`dark_in > 0.15`):** expands pill/capsule logos with dark inner borders via `MORPH_CLOSE(19×19)` + hole fill + `dilate(23×23)` so zero gray outline survives.
+4. **Outward boundary harmonization (`harmonize_inpaint_patch`):** matches low-frequency luminance/color across the outer ring (`m_d27 & ~m_d7`, fallback `m_d21 & ~m_d3`) to eliminate rectangular patches and frame-to-frame flicker.
+5. **Subtitle protection (`solid_rect=False`):** protects dark-outlined white dialogue text intersecting the logo trajectory without erasing surrounding watermark glyphs.
+6. **Animated / periodic center-bumper removal (`vidclean/bumper.py`):**
+   - Fast probe scans every 15 frames in the center band; immediately returns `[]` on clean videos (zero overhead).
+   - Rejects permanent color bars/wallpapers (`>70%` sampled frames hit).
+   - When `>= 3` periodic occurrences exist, calibrates razor-tight masks via cross-occurrence RGB std consensus (`std < 22.0`). For 1–2 occurrences, falls back to tight HSV yellow+green+adjacent-white silhouettes.
+   - Splits on shot cuts (border-only diff) so ProPainter never warps across scene changes.
+   - Uses **outside-in progressive chunking (`<= 24` frames/call at `<= 624×272`, `neighbor_len=6, ref_stride=8`)**, anchoring each chunk on real unmasked pre/post frames and zeroing cleaned frames so subsequent chunks propagate clean textures without MPS OOM.
+7. **Automated QA + single-sheet output:**
+   - `ffprobe` parity (`width/height` exact, audio copied intact, `dur_diff <= 1.0s` for VFR sources).
+   - `ocr_audit` (`max_side=960`, Apple Vision OCR + `detect_mango_leaf_icons` leaf-triangle filter to minimize false positives on skin/fire/props).
+   - `residual_report` comparing raw vs clean Sobel correlation along the trajectory.
+   - Banner flicker ratio check.
+   - Outputs **one `<1 MB` `*_verify.jpg` sheet** (`RAW | CLEAN | DIFF ×4`).
+
+### Mandatory Verification Before Delivering Any Cleaned Video
+
+1. Check JSON output:
+   - `verdict == "PASS"`
+   - `metrics.ffprobe.ok == true`
+   - `metrics.brand_hits == 0`
+   - `metrics.icon_hits == 0`
+   - `metrics.residual_pass == true` (`residual_max <= 0.30`)
+2. **Smoke-test first on new watermark layouts:** run `--start 0 --duration 6` (~15–40s), open `*_verify.jpg`, verify quality, then run the full file.
+3. **Full-video eye check:** inspect `*_verify.jpg` plus opening frames (`0–5s`) and any repeating bumper timestamps. Never declare spotless from a single mid-video frame!
+4. **Honest boundary on scene-baked logos:** if a brand logo is 3D-rendered into the physical scene (wall sign, t-shirt print, AI-generated prop behind a moving actor), report it transparently instead of over-masking actors' faces or clothing.
+
+---
+
+## 3. Job B — 9:16 Viral Shorts / TikTok / Reels (`shortform-viral`)
+
+Read `skills/cinetoken-omni/modes/05-shortform-viral.md` and `skills/cinetoken-omni/craft/shorts.md`.
+
+```bash
+# 1) Create project & ingest (add --clean if raw footage has watermarks)
+ct init ~/videos/short01 --title "Demo Short"
+cd ~/videos/short01
+ct ingest media --clean
+
+# 2) Find high-replay / high-reaction moments (compact 12-line output)
+ct hype <media_id> [--yt <youtube_id>]
+
+# 3) Auto-draft a 9:16 .cine cut (or write edit.cine directly)
+ct draft --vo vo_x --out short.cine --range s38-s47 --aspect 9:16
+
+# 4) Lint (0 errors, resolve W114/W116/W117) -> Preview -> Look at sheet -> Patch
+ct lint short.cine
+ct preview short.cine
+ct patch short.cine 4 "s40,f_x@12:34.2,punch_115,hard,_,whoosh_fast"
+
+# 5) Mandatory publish gate + zero-copy APFS staging
+ct qa short.cine --render
+ct review renders/short.final.mp4
+ct stage renders/short.final.mp4 --to ../READY_TO_UPLOAD/
+```
+
+### CineToken v1.7 Short-Form Upgrades
+
+- **Smooth 9:16 subject-following auto-reframe:** multi-sample outlier-filtered tracking (`Layer.track_x`) with velocity clamp (`<= 0.22/s`) rendered via 2× `yuv444p` `exact=1` sub-pixel crop — eliminates horizontal jitter.
+- **Named word-by-word caption presets:** set `burn_subs:` header in `.cine` to one of:
+  - `pop` (default energetic punch)
+  - `pop:bold` (heavy outline, high retention on busy backgrounds)
+  - `pop:clean` (minimal crisp sans)
+  - `pop:neon` (high-contrast gaming/night clips)
+  - `pop:cinema` (editorial film-essay feel)
+  - `tag` / `zh` (label / CJK modes)
+- **`C6` zero-ms layout QA gate:** `ct qa` mathematically verifies graphics, captions, and facecam-top safe zones never overlap before spending render time.
+- **Anti-repetition look rotation:** non-facecam accent grades rotate automatically across batch builds without corrupting facecam skin tones.
+
+---
+
+## 4. Job C — Long-Form Film Essay / Recap (`cinema-essay` / `movie-recap`)
+
+Read `skills/cinetoken-omni/modes/01-cinema-essay.md` (or `07-movie-recap.md`) + `craft/long-form.md` + `craft/packaging.md`.
+
+```bash
+ct init ~/videos/ep01 --title "Why The Ending Works"
+cd ~/videos/ep01
+ct script-check script/ep01.txt --min 10
+ct voice script/ep01.txt          # or record real human VO and run ct ingest
+ct ingest media
+ct look f_movie 1:20:00-1:25:00   # 1 contact sheet + dialogue
+ct quote f_movie "exact spoken line"
+ct draft --vo vo_ep01 --out edit.cine
+ct lint edit.cine
+ct preview edit.cine
+ct critique edit.cine --video renders/preview.mp4
+ct qa edit.cine --render          # renders 1080p master (-14 LUFS, <= -1 dBTP) + gates
+ct chapters edit.cine             # YouTube description timestamps
+ct captions edit.cine             # upload .srt
+ct thumb f_movie --pick edit.cine --text "DEATH TRAP." --out renders/yt/thumb.jpg
+ct stage renders/final.mp4 --to ../READY_TO_UPLOAD/
+```
+
+---
+
+## 5. Complete CLI ↔ MCP Tool Map
+
+| Capability | CLI | MCP Tool |
+|---|---|---|
+| Watermark removal | `ct clean <video> [--quality invisible\|fast] [--doctor] [--json]` | `ct_clean` |
+| Media ingest | `ct ingest <dir> [--clean]` | `ct_ingest` |
+| Contact sheet + dialogue | `ct look <id> <start>-<end>` | `ct_look` |
+| Review rendered video | `ct review <video>` | `ct_review` |
+| Benchmark vs top creators | `ct bench <video> --vs mrbeast_shorts` | `ct_bench` |
+| Top moments of VOD | `ct hype <id> [--yt <yt_id>]` | `ct_hype` |
+| Dialogue search / exact quote | `ct find <id> "..."` / `ct quote <id> "..."` | `ct_find` (`exact=true`) |
+| Voiceover generation | `ct voice script/x.txt` | `ct_voice` |
+| Catalog of valid codes | `ct catalog [cat]` | `ct_catalog` |
+| Lint `.cine` | `ct lint edit.cine` | `ct_lint` |
+| Preview / master / OTIO | `ct preview` / `ct render` / `ct export` | `ct_render` |
+| Self-review critique | `ct critique edit.cine --video <mp4>` | `ct_critique` |
+| Patch one shot row | `ct patch edit.cine <row> "<cells>"` | `ct_patch` |
+| Publish QA gate | `ct qa edit.cine --render` | `ct_qa` |
+| Zero-copy stage | `ct stage renders/x.final.mp4 --to ../READY/` | (CLI) |
+
+---
+
+## 6. Troubleshooting Matrix
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `MPS backend out of memory` on Mac 16 GB | Two GPU jobs running OR ProPainter chunk too large | Kill concurrent Python/MPS jobs; verify `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45`; `bumper.py` automatically chunks `<= 24` frames at `<= 624×272`. |
+| `ct clean --doctor` says `ok: False` | `tools/vidclean/.venv` missing or weights not downloaded | Run `bash scripts/setup-vidclean.sh`, or set `CINETOKEN_VIDCLEAN_PYTHON`. |
+| `ffprobe` duration mismatch `~0.6s` | VFR source video packet duration rounding | Handled automatically (`dur_diff <= 1.0s` parity tolerance). Verify audio sync in `*_verify.jpg`. |
+| Gray outline around opaque pill logo | Bevel border missed by alpha threshold | Handled by `dark_in > 0.15` pill detection (`MORPH_CLOSE(19×19)` + hole fill + `dilate(23×23)`). Ensure `quality="invisible"`. |
+| Rectangular seam / color flicker on cleaned logo | Patch brightness differs from neighbors | Handled by `harmonize_inpaint_patch` outer ring (`m_d27 & ~m_d7`) + Gaussian feathering. |
+| Repeating 2–3s yellow/green logo mid-video | Injected animated center bumper (not tracked corner logo) | Handled automatically by `vidclean/bumper.py` in `quality="invisible"` full-file runs. Double-check `f=0..150` opening! |
+| Corner banner skipped when subtitle overlaps corner | OCR title box overlapped banner ROI | Use `build_dark_outline_protect_mask(..., solid_rect=False)` subtracting only dark-outlined white glyphs while zeroing yellow/green logo pixels. |
+| Actor's shirt/wall still shows brand text | 3D scene-baked prop/set signage, not overlay watermark | Leave untouched to avoid destroying faces/anatomy; disclose transparently to the user. |
+| `torch` / `torchaudio` conflict after pip install | Installed `vidclean` deps into main CineToken `.venv` | Keep `vidclean` strictly in `tools/vidclean/.venv` via `scripts/setup-vidclean.sh`. |

@@ -116,6 +116,20 @@ def _sheet(video: Path, times: list[float], out: Path, aspect: float) -> Path:
         q -= 12
 
 
+MIN_TILES = 6  # fewer detected shots than this is a detector miss, not a one-shot video
+
+
+def sheet_times(sh: list[tuple[int, int]], fps: float, start: float, dur: float) -> list[float]:
+    """Tile times: one per detected shot, else evenly spaced. A 9:16 facecam stack (the webcam half never changes)
+    hides most cuts from the whole-frame difference, which drew a one-tile sheet (2026-12-12): then 8 even tiles."""
+    mids = [start + (a + b) / 2 / fps for a, b in sh]
+    if len(mids) > TILES:
+        return [start + dur * (k + 0.5) / TILES for k in range(TILES)]
+    if len(mids) < MIN_TILES:
+        return [start + dur * (k + 0.5) / 8 for k in range(8)]
+    return mids
+
+
 def review(video: Path, out_dir: Path, start: float = 0.0, end: float | None = None) -> tuple[str, Path]:
     info = ffmpeg.media_info(video)
     fps = float(info.get("fps") or 30.0)
@@ -148,9 +162,7 @@ def review(video: Path, out_dir: Path, start: float = 0.0, end: float | None = N
     sil = [x for x in _stretches(video, "silencedetect=n=-45dB:d=0.8", "silence", start, dur) if x[1] - x[0] >= 0.8]
     if sil:
         lines.append("silent: " + ", ".join(f"{_clock(a)}-{_clock(b)}" for a, b in sil[:8]))
-    mids = [start + (a + b) / 2 / fps for a, b in sh]
-    if len(mids) > TILES or not mids:
-        mids = [start + dur * (k + 0.5) / TILES for k in range(TILES)]
+    mids = sheet_times(sh, fps, start, dur)
     out_dir.mkdir(parents=True, exist_ok=True)
     w, h = info.get("width") or 16, info.get("height") or 9
     sheet = _sheet(video, mids, out_dir / f"review_{video.stem}.jpg", w / h)

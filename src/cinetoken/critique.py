@@ -38,7 +38,8 @@ from .model import Edit, Ingest
 from .thumb import mono_font
 from .timeline import Timeline
 
-HITS = {"hit_sub", "braam", "riser_vacuum", "sub_drop", "vine_boom", "record_scratch", "boing_pop", "ding_bell", "bruh_drop", "airhorn", "dun_dun", "error_buzz"}
+HITS = {"hit_sub", "braam", "riser_vacuum", "sub_drop", "vine_boom", "record_scratch", "boing_pop", "ding_bell", "bruh_drop", "airhorn", "dun_dun", "error_buzz", "deep_bong", "bass_boost"}  # deep_bong/bass_boost: story Short punch sounds (2026-12-13)
+SHORT_REACH = 1.0  # a Short: a line is judged only when a hit follows within this many seconds (not every line is a payoff)
 VO_MAX = 0.80
 WINDOW = 30.0
 SLAM_MS = 80.0
@@ -90,6 +91,9 @@ def check_json(c: Check) -> dict:
 
 
 # ---------------------------------------------------------------- C1
+
+ESSAY_MODES = {"cinema-essay"}  # C1 weave, C2 Stage3D and required line beats are the film-essay house style
+
 
 def c1_weave(edit: Edit, tl: Timeline) -> Check:
     # the end-screen hold is a frame for YouTube's elements, not part of the essay: it counts toward neither side
@@ -291,6 +295,17 @@ def last_word_end(x: np.ndarray, sr: int = SR) -> float:
     return float((on[-1] + 1) * 0.01) if on.size else 0.0
 
 
+def line_end(q, path, cache: Path) -> float:
+    """Seconds from a line clip's start to its last word, measured the way C3 judges it (dialogue stem envelope)."""
+    from . import stems
+
+    if q.stem == "vocals" and stems.available():
+        x = stems.stems(path, q.src_in, q.dur, cache)["vocals"].mean(1)
+    else:
+        x = ffmpeg.decode_audio(path, sr=SR, mono=True, start=q.src_in, dur=q.dur)
+    return last_word_end(x)
+
+
 def c3_slam(edit: Edit, tl: Timeline, ingest: Ingest, cache: Path) -> Check:
     from . import stems
     from .assets import registry
@@ -303,17 +318,15 @@ def c3_slam(edit: Edit, tl: Timeline, ingest: Ingest, cache: Path) -> Check:
     lines = [q for q in tl.quotes if q.line]
     if not lines:
         return Check("C3", "line -> slam sync", False, ["no line beats"])
-    for q in lines:
-        if q.stem == "vocals" and stems.available():
-            x = stems.stems(media[q.media].path, q.src_in, q.dur, cache)["vocals"].mean(1)
-        else:
-            x = ffmpeg.decode_audio(media[q.media].path, sr=SR, mono=True, start=q.src_in, dur=q.dur)
-        end = q.tl_start + last_word_end(x)
+    ends = [q.tl_start + line_end(q, media[q.media].path, cache) for q in lines]
+    for q, end in zip(lines, ends):
         nxt = next(((t, n, r) for t, n, r in hits if t > end - 0.2), None)
         short = edit.mode == "shortform-viral" or edit.aspect == "9:16"
         if nxt is None and short and q.row == edit.shots[-1].row:
             out.append(f"r{q.row}: last word ends {end:.3f}s; the Short ends on the line (loop point), no hit needed")
             continue
+        if short and (nxt is None or nxt[0] - end > SHORT_REACH or any(end < e2 < nxt[0] for e2 in ends)):
+            continue  # in a Short every row is a line: only the line right before a hit is its payoff
         if nxt is None:
             ok = False
             out.append(f"r{q.row}: last word ends {end:.3f}s; no hit after it")
@@ -322,6 +335,8 @@ def c3_slam(edit: Edit, tl: Timeline, ingest: Ingest, cache: Path) -> Check:
         good = abs(gap) < SLAM_MS
         ok &= good
         out.append(f"r{q.row}: last word ends {end:.3f}s -> {nxt[1]} (r{nxt[2]}) at {nxt[0]:.3f}s: {gap:+.0f} ms {'ok' if good else f'> {SLAM_MS:g} ms'}")
+    if not out:
+        return Check("C3", "line -> slam sync", True, ["no hit follows a line (a Short with no payoff sound)"])
     return Check("C3", "line -> slam sync", ok, out)
 
 
@@ -331,23 +346,32 @@ def c4_stems(edit: Edit, tl: Timeline, ingest: Ingest, cache: Path, issues) -> C
     media = ingest.media_by_id()
     out, ok = [], True
     lines = [q for q in tl.quotes if q.line]
-    if lines and not stems.available():
+    # Score bleed is judged on film lines only (below: `ok &= good or not film`). A line from any other source
+    # (stream VOD, vlog, talk, b-roll) can never fail it, so both demucs passes would only print an info number:
+    # skip them. The signal is the line's own media kind from the ingest, the same one the verdict uses.
+    film_lines = [q for q in lines if media[q.media].kind == "film"]
+    if film_lines and not stems.available():
         return Check("C4", "score bleed + clip caps", False, ["demucs/torch not installed: cannot measure"])
+    if lines and not film_lines:
+        out.append(f"skipped: stream footage (no score to bleed): {len(lines)} line beats, none from a film")
     for q in lines:
+        if media[q.media].kind != "film":
+            out.append(f"r{q.row}: skipped: stream footage (no score to bleed); stem={q.stem}")
+            continue
         y = stems.dialogue_line(media[q.media].path, q.src_in, q.dur, cache) if q.stem == "vocals" else \
             ffmpeg.decode_audio(media[q.media].path, sr=SR, mono=True, start=q.src_in, dur=q.dur)
         rms = float(np.sqrt(np.mean(y.astype(np.float64) ** 2))) or 1e-9
         y = y * (10 ** (QUOTE_RMS_DB / 20) / rms)  # the level it is mixed at
         x44 = np.interp(np.arange(int(len(y) * 44100 / SR)) * SR / 44100, np.arange(len(y)), y).astype(np.float32)
-        src = stems.separate(np.stack([x44, x44], 1), shifts=0)  # deterministic: the same cut must measure the same
-        rest = sum(v for k, v in src.items() if k != "vocals").mean(1)
-        rest_db = 20 * np.log10(float(np.sqrt(np.mean(rest.astype(np.float64) ** 2))) + 1e-12)
+        rest_db = stems.rest_db(x44, cache)  # shifts=0, deterministic: the same cut measures the same (cached)
         orig = stems.stems(media[q.media].path, q.src_in, q.dur, cache)
         o_rest = 20 * np.log10(float(np.sqrt(np.mean(orig["rest"].astype(np.float64) ** 2))) + 1e-12)
         o_voc = 20 * np.log10(float(np.sqrt(np.mean(orig["vocals"].astype(np.float64) ** 2))) + 1e-12)
+        film = media[q.media].kind == "film"
         good = rest_db < BLEED_DB
-        ok &= good
-        out.append(f"r{q.row}: non-vocal in the mixed line {rest_db:.1f} dBFS ({'ok' if good else f'>= {BLEED_DB:g}'}); "
+        ok &= good or not film  # score bleed is a film-score problem; a stream's crowd/game audio is the moment itself
+        verdict_txt = "ok" if good else (f">= {BLEED_DB:g}" if film else "info: not a film, game/crowd audio stays")
+        out.append(f"r{q.row}: non-vocal in the mixed line {rest_db:.1f} dBFS ({verdict_txt}); "
                    f"source had score/fx {o_rest - o_voc:+.1f} dB vs dialogue; stem={q.stem}")
     caps = [i for i in issues if i.code == "E301"]
     for i in caps:
@@ -466,7 +490,11 @@ def critique(project, edit_file: Path, video: Path | None = None) -> tuple[list[
     if edit.mode == "shortform-viral" or edit.aspect == "9:16":
         from .rigs import get_rig
 
+        from .retention import r4_dead_air
+
         checks = [s1_hook(edit, tl, video), s2_cadence(edit, tl), s3_length(edit, tl), s4_safe_zone(edit, tl, get_rig(edit.rig).theme)]
+        if video is not None:  # measured on the final mix: a music bed counts as sound, a gap in the cut does not
+            checks.append(r4_dead_air(video))
         if any(sh.cam in catalog.CAM_3D for sh in edit.shots):
             checks.append(c2_3d(edit, tl, video, out_dir) if video else Check("C2", "3D camera", False, ["no render found: ct render first"]))
     elif edit.mode in ("explainer", "explainer-vlog") and not has_lines:
@@ -474,6 +502,12 @@ def critique(project, edit_file: Path, video: Path | None = None) -> tuple[list[
         if video is None:
             checks.append(Check("C2", "3D camera", False, ["no render found: ct render first"]))
         elif any(sh.cam in catalog.CAM_3D for sh in edit.shots):
+            checks.append(c2_3d(edit, tl, video, out_dir))
+    elif edit.mode not in ESSAY_MODES:
+        # streamer, highlight, recap, manhwa, product cuts: no narration-vs-film weave and no Stage3D requirement;
+        # C2 only judges the 3D shots the cut actually has
+        checks = []
+        if video is not None and any(sh.cam in catalog.CAM_3D for sh in edit.shots):
             checks.append(c2_3d(edit, tl, video, out_dir))
     else:
         checks = [c1_weave(edit, tl)]
@@ -484,7 +518,7 @@ def critique(project, edit_file: Path, video: Path | None = None) -> tuple[list[
     # C3 judges line beats: a long essay must have them; a Short or explainer is judged only on the ones it has
     # (a trailer-style 9:16 Short is all picture + VO and has none).
     short = edit.mode == "shortform-viral" or edit.aspect == "9:16"
-    needs_lines = not short and edit.mode not in ("explainer", "explainer-vlog")
+    needs_lines = not short and edit.mode in ESSAY_MODES
     if has_lines or needs_lines:
         checks.append(c3_slam(edit, tl, ingest, project.cache))
     if has_lines or needs_lines or tl.quotes:

@@ -14,6 +14,7 @@ What these checks are, honestly:
 
 from __future__ import annotations
 
+import re
 import statistics
 
 from . import catalog, dsl
@@ -44,7 +45,119 @@ def lint_text(text: str, ingest: Ingest | None) -> tuple[Edit | None, Timeline |
     if tl is not None:
         issues += craft_checks(edit, tl)
         issues += fair_use_checks(edit, tl, ingest)
+        issues += silent_reaction_rows(edit, tl)
+        issues += streamer_short_checks(edit, tl)
+        issues += unreadable_cards(edit, tl)
+        issues += literal_marks(edit)
     return edit, tl, _sorted(issues)
+
+
+
+TEXT_MG = frozenset({"hook_pop", "meme_hook", "chapter_pill", "comedy_pop", "hook_title", "chapter_card", "kw_pop", "quote_card",
+                     "stamp", "react_stamp", "lower_third", "story_card", "meme_caption", "word_pop", "impact_burst",
+                     "cta_minimal", "plot_timeline", "split_2x", "compare_vs", "pros_cons", "sub_clean", "doc_3d_hl"})
+READ_BASE, READ_PER_WORD, READ_CAP = 0.5, 0.3, 3.0  # s: ~3.3 words/s on a phone, plus the eye finding the card
+
+
+CARD_FLAGS = frozenset({"low", "hold", "top", "mid", "high", "left", "right", "big", "small"})
+
+
+def _card_text(args: list[str]) -> str:
+    """A card's words without its style flags ('hold low' says how, not what): the same text with a new flag on the
+    next row is the same card still on screen."""
+    return "|".join(a for a in args if a.strip() and not set(a.split()) <= CARD_FLAGS)
+
+
+def read_need(text: str) -> float:
+    """Seconds a viewer needs to read a card: a CJK character counts as half a word."""
+    words = len(re.findall(r"[A-Za-z0-9$%']+", text)) + len(re.findall(r"[\u3400-\u9fff]", text)) / 2
+    return min(READ_CAP, READ_BASE + READ_PER_WORD * words) if words else 0.0
+
+
+BRACKET_MG = {"story_card"}  # cards whose [word] is a highlight; elsewhere the brackets print (gta6_13_hours, 2026-12-13)
+
+
+def literal_marks(edit: Edit) -> list[Issue]:
+    """W345: a card shows its highlight markup as text ([GTA 6] on a meme_hook printed the brackets)."""
+    return [Issue("W345", f"{m.type} prints the brackets of {_card_text(m.args)!r}", row=s.row, field="mg",
+                  hints=["meme_hook / comedy_pop highlight with *word*", "story_card highlights with [word]; others: no markup"])
+            for s in edit.shots for m in ([s.mg] if s.mg else []) + list(s.mg3)
+            if m.type in TEXT_MG and m.type not in BRACKET_MG and re.search(r"\[[^\]]+\]", _card_text(m.args))]
+
+
+def unreadable_cards(edit: Edit, tl: Timeline) -> list[Issue]:
+    """W344: a text card leaves the screen before it can be read (the "flash card" in Kanvis Studio's pre-export
+    check, 2026-12-12). A card repeated on consecutive rows counts as one card on screen for all of them."""
+    out, cards = [], []
+    for i, s in enumerate(edit.shots):
+        here = {(m.type, _card_text(m.args)) for m in ([s.mg] if s.mg else []) + list(s.mg3) if m.type in TEXT_MG and m.args}
+        cards.append((i, s.row, here, tl.shot_dur(i)))
+    for k, (i, row, here, d) in enumerate(cards):
+        for card in here:
+            if k and card in cards[k - 1][2]:
+                continue  # counted with the row it started on
+            on = d + sum(c[3] for c in _while(cards[k + 1:], card))
+            need = read_need(re.sub(r"[\[\]*#]", "", card[1]))
+            if on + 0.1 < need:  # 0.1 s slack: rows are frame-rounded
+                out.append(Issue("W344", f"{card[0]} card is on screen {on:.1f}s; reading it takes {need:.1f}s", row=row, field="mg",
+                                 hints=["fewer words, or hold the card over the next row", "Shorts: one idea per card, <= 6 words"]))
+    return out
+
+
+def _while(rest: list, card: tuple) -> list:
+    """The rows right after a card's first row that still show it."""
+    out = []
+    for c in rest:
+        if card not in c[2]:
+            break
+        out.append(c)
+    return out
+
+def streamer_short_checks(edit: Edit, tl: Timeline) -> list[Issue]:
+    """US streamer-clip Shorts measured against Zylok.clipss (8 top Shorts, 2026-12-10): captions on screen 97% of
+    the time, first cut by 1.4 s, ~36 cuts/min. W341 no captions, W342 first cut late, W343 too few cuts."""
+    if edit.mode != "variety-streamer" or edit.aspect != "9:16" or len(tl.shot_frames) < 2:
+        return []
+    out = []
+    dur = tl.total_frames / tl.fps
+    if edit.burn_subs == "none" and _spoken(edit, tl):  # a gameplay cut on a music bed has no speech to caption
+        out.append(Issue("W341", "streamer Short without burned captions (reference: text on screen 97%)", field="burn_subs", hints=["burn_subs: pop"]))
+    max_first, min_cpm = 2.0, 29.0  # Zylok defaults; a named bench profile (e.g. ref_hits) sets its own pace
+    if getattr(edit, "bench", None):
+        from .bench import center, load_profile
+
+        m = (load_profile(edit.bench) or {}).get("metrics", {})
+        if "first_cut" in m and "cuts_per_min" in m:
+            max_first, min_cpm = center(m["first_cut"]) * 1.25, center(m["cuts_per_min"]) * 0.8
+    first = tl.shot_frames[1][0] / tl.fps
+    if first > max_first:
+        out.append(Issue("W342", f"first cut at {first:.1f}s (reference <= {max_first:.1f} s)", row=1, hints=["split row 1 or start on the reaction"]))
+    cpm = (len(tl.shot_frames) - 1) / (dur / 60)
+    if dur >= 10 and cpm < min_cpm:
+        out.append(Issue("W343", f"{cpm:.0f} cuts/min (reference >= {min_cpm:.0f})", hints=["split long rows into 1.5-2 s beats"]))
+    return out
+
+
+def _spoken(edit: Edit, tl: Timeline) -> bool:
+    """The cut plays someone talking: a narration sentence, a line beat or a quoted stream row."""
+    return bool(tl.quotes) or any(sh.at.kind == "talk" or sh.at.line_media for sh in edit.shots)
+
+
+def silent_reaction_rows(edit: Edit, tl: Timeline) -> list[Issue]:
+    """W340: in a streamer cut a gap row on stream footage plays no sound, a dead hole the reference never has
+    (@glazemydaddy: <= 3% silence). Keep the stream audio with |quote:<seconds>. A music bed (`bgm:`) fills the
+    row, so a gameplay cut on music is not silent (QA R4 then measures the mix itself)."""
+    if edit.mode != "variety-streamer" or (edit.bgm is not None and (edit.bgm.gain_db is None or edit.bgm.gain_db > -40)):
+        return []
+    voiced = {q.row for q in tl.quotes}
+    out = []
+    for i, sh in enumerate(edit.shots):
+        a, b = tl.shot_frames[i]
+        d = (b - a) / tl.fps
+        if sh.at.kind == "gap" and not sh.at.line_media and sh.row not in voiced and sh.vis.in_s is not None and not sh.vis.still and d >= 0.5:
+            out.append(Issue("W340", f"reaction row is silent for {d:.1f}s", row=sh.row, field="vis",
+                             hints=[f"{sh.vis.id}@{sh.vis.in_s:g}|quote:{d:.2f}"]))
+    return out
 
 
 def _sorted(issues: list[Issue]) -> list[Issue]:
@@ -114,7 +227,15 @@ def _check_mechanical(edit: Edit, tl: Timeline, out: list[Issue]) -> None:
                 out.append(Issue("W117", f"narration overlaps the movie {'line' if q.line else 'quote'} by {ov:.2f}s: two voices at once",
                                  row=q.row, field="at", hints=["end the VO before the line (hard cut, not j/l), or move the quote to a gap _~N row"]))
                 break
+    chapter_rows = [s.row for s in edit.shots for m in ([s.mg] if s.mg else []) + list(s.mg3)
+                    if m.type in ("chapter_card", "chapter_pill") or (m.type == "hook_pop" and m.args and m.args[0].startswith("#"))
+                    or (m.type == "story_card" and m.args and m.args[0].strip())]  # a story card with a kicker opens a chapter
+    cold_open_end = chapter_rows[0] if chapter_rows else 0
+    cam_of = {s.row: s.cam for s in edit.shots}
+    replay = ("ramp_slowmo", "freeze_end", "ramp_spike")
     for first, row, media, ov in reused_footage(tl):
+        if (row - first <= 2 and cam_of.get(row, "").startswith(replay)) or first < cold_open_end:  # instant replay / cold-open teaser
+            continue
         out.append(Issue("W116", f"{media} footage already shown at r{first} ({ov:.1f}s overlap)", row=row, field="vis",
                          hints=["move the in-point past the earlier use, or pick another shot with ct find"]))
 
@@ -154,8 +275,15 @@ def craft_checks(edit: Edit, tl: Timeline) -> list[Issue]:
             out.append(Issue("W109", f"3 shots in a row at ~{b:.1f}s", row=edit.shots[i].row, hints=["merge or split one of them"]))
 
     hook = [d for i, d in enumerate(durs) if tl.shot_frames[i][0] / tl.fps < 15.0]  # W120
-    if len(hook) >= 2 and statistics.fmean(hook) > rig.hook_asl:
-        out.append(Issue("W120", f"first 15s ASL {statistics.fmean(hook):.1f}s > {rig.hook_asl:g}s hook target", hints=["split the opening into 1.8-2.8s beats"]))
+    hook_asl = rig.hook_asl
+    if getattr(edit, "bench", None):  # a named market profile knows its niche's shot length (GTA hits ~4.8 s)
+        from .bench import center, load_profile
+
+        m = (load_profile(edit.bench) or {}).get("metrics", {})
+        if "asl" in m:
+            hook_asl = round(center(m["asl"]) * 1.25, 1)
+    if len(hook) >= 2 and statistics.fmean(hook) > hook_asl:
+        out.append(Issue("W120", f"first 15s ASL {statistics.fmean(hook):.1f}s > {hook_asl:g}s hook target", hints=["split the opening into 1.8-2.8s beats"]))
 
     _check_transitions(edit, tl, out)
     _check_mechanical(edit, tl, out)

@@ -43,6 +43,10 @@ SFX_GAIN_DB = {
     "glitch_zap": -19, "amb_drone": -25, "amb_rain": -25,
 }
 LOOPED = {"amb_drone", "amb_rain", "tick_clock"}
+# meme / comedy sounds play at the streamer's own level (they were -16 dB, about 10 dB under the voice)
+MEME_GAIN_DB = -8
+SFX_GAIN_DB.update({"crowd_laugh": -11, "crowd_ooh": -10, "crickets": -14, "applause": -12, "sparkle": -12, "harp_heaven": -12, "siren": -12, "alarm_nuke": -12,
+                    "drumroll": -12, "bass_boost": -9, "explosion": -9, "gong": -10, "deep_bong": -9})
 QUOTE_RMS_DB = -21.0
 
 
@@ -105,6 +109,9 @@ def plan_sfx(edit: Edit, tl: Timeline) -> tuple[list[SfxEvent], list[tuple[float
     events: list[SfxEvent] = []
     mutes: list[tuple[float, float]] = []
     fps = tl.fps
+    from .sfxpick import MEME
+
+    punch = {q.row: q.punch for q in tl.quotes if q.punch is not None}
     for i, shot in enumerate(edit.shots):
         a, b = tl.shot_frames[i]
         cut_t, end_t, mid_t = a / fps, b / fps, (a + b) / 2 / fps
@@ -119,17 +126,63 @@ def plan_sfx(edit: Edit, tl: Timeline) -> tuple[list[SfxEvent], list[tuple[float
             if not bag:  # shuffle-bag: every variant once before any repeats
                 bag.extend(rng.permutation(len(variants)).tolist())
             v = variants[bag.pop()]
-            t_evt = {"cut": cut_t, "mid": mid_t, "end": end_t}[sx.at]
+            t_evt = {"cut": cut_t, "mid": mid_t, "end": end_t, "punch": min(punch.get(shot.row, end_t), end_t)}[sx.at]
             rate = 1.0 if sx.name in LOOPED else float(rng.uniform(0.97, 1.03))
             if sx.name in LOOPED:
                 start, length = cut_t, end_t - cut_t
             else:
                 start, length = t_evt - v["anchor_ms"] / 1000 / rate, v["dur_ms"] / 1000 / rate
             events.append(SfxEvent(shot.row, sx.name, v["id"], str(root / v["file"]), start, length,
-                                   SFX_GAIN_DB.get(sx.name, -16) + float(rng.uniform(-1, 1)), rate))
+                                   SFX_GAIN_DB.get(sx.name, MEME_GAIN_DB if sx.name in MEME else -16) + float(rng.uniform(-1, 1)), rate))
             if sx.name == "riser_vacuum":
                 mutes.append((max(0.0, end_t - 0.35), end_t))
     return events, mutes
+
+
+VOICE_OVER_DB = 12.0  # target: voice over game while someone talks (market GTA hits: median 16.6, weakest 4)
+VOICE_MAX_CUT_DB = 16.0  # the game stays audible
+VOICE_BLEED_DB = 18.0  # a "voice" this far under the rest is separation residue, not speech
+BED_REF_DB = -14.0  # the rigs' bed gains assume a track at this RMS; loud masters (-6) sat 3 dB under the voice
+_ENV = 0.05  # seconds per envelope step
+
+
+def _env_steps(x: np.ndarray, n: int, k: int) -> np.ndarray:
+    return 10 * np.log10(np.mean(x[: n * k].astype(np.float64).reshape(k, n) ** 2, 1) + 1e-10)
+
+
+def voice_forward(voc: np.ndarray, rest: np.ndarray) -> np.ndarray:
+    """One played stream clip (mono voice + everything else) remixed so the voice sits VOICE_OVER_DB over the game
+    while someone talks; between phrases the game returns to its own level. The voice itself is never touched."""
+    n = int(_ENV * SR)
+    k = len(voc) // n
+    if k < 4:
+        return voc + rest
+    win = np.ones(9) / 9  # 0.45 s: follow phrases, not syllables (no pumping)
+    ev, er = _env_steps(voc, n, k), _env_steps(rest, n, k)
+    talk = (ev > max(-50.0, float(ev.max()) - 25.0)) & (ev > er - VOICE_BLEED_DB)
+    if not talk.any():
+        return voc + rest
+    hold = np.convolve(talk, np.ones(7), "same") > 0  # +/- 0.15 s: the drop is in place before the first word
+    level = np.interp(np.arange(k), np.flatnonzero(talk), ev[talk])  # the voice's level, bridged over short gaps
+    level = np.convolve(np.pad(level, 4, "edge"), win, "valid")
+    game = np.convolve(np.pad(er, 4, "edge"), win, "valid")
+    cut = np.where(hold, np.clip(level - game - VOICE_OVER_DB, -VOICE_MAX_CUT_DB, 0.0), 0.0)
+    cut = np.convolve(np.pad(cut, 1, "edge"), np.ones(3) / 3, "valid")
+    g = 10 ** (np.interp(np.arange(len(rest)), (np.arange(k) + 0.5) * n, cut) / 20)
+    return voc + rest * g.astype(np.float32)
+
+
+def bed_trim(x: np.ndarray) -> float:
+    """dB to take off a track mastered louder than BED_REF_DB (never a boost), so one bed gain fits every track."""
+    rms = 20 * np.log10(float(np.sqrt(np.mean(x.astype(np.float64) ** 2))) + 1e-9) if x.size else BED_REF_DB
+    return min(0.0, BED_REF_DB - rms)
+
+
+def lifts_voice(tl: Timeline, q) -> bool:
+    """Streamer Shorts that play the stream's own sound. Lines on |stem:vocals already have no game under them."""
+    from . import stems
+
+    return tl.rig == "streamer_comedy" and tl.height > tl.width and q.stem != "vocals" and stems.available()
 
 
 def build_fx(tl: Timeline, ingest: Ingest, events: list[SfxEvent], mutes: list[tuple[float, float]], room_tone_db: float,
@@ -176,6 +229,11 @@ def build_fx(tl: Timeline, ingest: Ingest, events: list[SfxEvent], mutes: list[t
             if not stems.available():
                 raise RuntimeError("line beats need the dialogue stem model: uv pip install -e '.[stems]' (demucs + torch), or write |stem:full")
             x = stems.dialogue_line(media[q.media].path, q.src_in, q.dur, cache_dir)
+        elif cache_dir is not None and lifts_voice(tl, q):
+            from . import stems
+
+            parts = stems.stems(media[q.media].path, q.src_in, q.dur, cache_dir)
+            x = voice_forward(parts["vocals"].mean(1), parts["rest"].mean(1))
         else:
             x = ffmpeg.decode_audio(media[q.media].path, sr=SR, mono=True, start=q.src_in, dur=q.dur)
         if x.size == 0:
@@ -217,14 +275,14 @@ DENOISE_CHAIN = "afftdn=nr=14:nf=-32:tn=1"  # phone / room recordings: broadband
 
 
 def mix_graph(duration: float, bgm: Bgm | None, rig_name: str, has_bgm_input: bool, mutes: list[tuple[float, float]] | None = None,
-              denoise: bool = False) -> str:
+              denoise: bool = False, bed_trim_db: float = 0.0) -> str:
     """Inputs: 0 voice (raw), 1 bgm, 2 key (voice + quotes), 3 fx bus."""
     r = get_rig(rig_name)
     voice = f"[0:a]{DENOISE_CHAIN + ',' if denoise else ''}{VOICE_CHAIN}[v]"
     fx = "[3:a]aformat=sample_rates=48000:channel_layouts=stereo[fx]"
     if not has_bgm_input or bgm is None:
         return f"{voice};{fx};[2:a]anullsink;[v][fx]amix=inputs=2:normalize=0:duration=first[out]"
-    gain = bgm.gain_db if bgm.gain_db is not None else r.bgm_gain_db
+    gain = bgm.gain_db if bgm.gain_db is not None else r.bgm_gain_db + bed_trim_db
     fade_out = min(2.5, duration / 3)
     auto = ""
     if mutes:
@@ -247,8 +305,8 @@ def mix_graph(duration: float, bgm: Bgm | None, rig_name: str, has_bgm_input: bo
         )
     elif bgm.duck == "broad":
         duck = f"[b0][key]sidechaincompress={sc}[bed]"
-    else:
-        duck = "[b0]anull[bed];[key]anullsink"
+    else:  # no ducking: the key is unused, and an endless apad into anullsink never lets ffmpeg finish (reproduced 2026-12-12)
+        return f"{voice};{fx};[2:a]anullsink;{bed};[b0]anull[bed];[v][bed][fx]amix=inputs=3:normalize=0:duration=first[out]"
     # apad on the key: if the key ends before the bed, sidechaincompress stops pulling the
     # mid band, acrossover blocks and amix spins forever at EOF (reproduced, M1 notes).
     return f"{voice};{fx};[2:a]aformat=sample_rates=48000:channel_layouts=stereo,apad[key];{bed};{duck};[v][bed][fx]amix=inputs=3:normalize=0:duration=first[out]"
@@ -387,6 +445,8 @@ def audio_key(tl: Timeline, ingest: Ingest, bgm: Bgm | None, rig: str, events: l
         "stems": "htdemucs+hp90+room0.38/0.12",
         "gains": SFX_GAIN_DB, "qrms": QUOTE_RMS_DB,
     }
+    if any(lifts_voice(tl, q) for q in tl.quotes):  # only these mixes get a new key
+        blob["voice_forward"] = [VOICE_OVER_DB, VOICE_MAX_CUT_DB, VOICE_BLEED_DB, BED_REF_DB]
     return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:24]
 
 
@@ -420,7 +480,10 @@ def render_audio(tl: Timeline, ingest: Ingest, edit: Edit, cache: Path) -> tuple
     args = ["-i", str(paths["voice"])]
     args += ["-stream_loop", "-1", "-i", bfile] if bfile else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
     args += ["-i", str(paths["key"]), "-i", str(paths["fx"])]
-    graph = mix_graph(duration, edit.bgm, tl.rig, bfile is not None, mutes, denoise=edit.denoise)
+    trim = 0.0
+    if bfile and any(lifts_voice(tl, q) for q in tl.quotes):
+        trim = bed_trim(ffmpeg.decode_audio(bfile, sr=SR, mono=True, start=0, dur=duration))
+    graph = mix_graph(duration, edit.bgm, tl.rig, bfile is not None, mutes, denoise=edit.denoise, bed_trim_db=trim)
     if not bfile:
         graph = graph.replace("[2:a]anullsink;", "[2:a]anullsink;[1:a]anullsink;")
     ffmpeg.run([*args, "-filter_complex", graph, "-map", "[out]", "-t", f"{duration:.6f}", "-c:a", "pcm_f32le", "-ar", str(SR), str(paths["pre"])], timeout=180 + duration * 2)
