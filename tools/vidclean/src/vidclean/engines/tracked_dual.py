@@ -1515,23 +1515,58 @@ def run_tracked_dual(
     for k, s in sprites.items():
         print(f"  - Floating Logo {k}: shape={s.alpha.shape}, max_alpha={s.alpha.max():.2f}")
 
-    # Precompute stroke-only binary mask, tight 7px LaMa silhouette mask, and filled 13px ProPainter mask
+    # Precompute stroke-only binary mask, symmetrized closed tight LaMa mask, and filled 15px ProPainter mask
     sprite_filled_masks: dict[str, np.ndarray] = {}
     sprite_tight_masks: dict[str, np.ndarray] = {}
     sprite_pp_masks: dict[str, np.ndarray] = {}
     close_5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    tight_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    pp_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    close_11 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    tight_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    pp_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+
+    def _effective_alpha(side_key: str) -> np.ndarray:
+        cur = sprites[side_key].alpha
+        alt_key = "R" if side_key == "L" else "L"
+        alt = sprites.get(alt_key)
+        if alt is None:
+            return cur
+        # Heal clipped specular rims / D-bites using the aligned horizontal mirror when L/R are symmetric
+        a_alt = np.ascontiguousarray(np.fliplr(alt.alpha))
+        if a_alt.shape[0] < cur.shape[0] or a_alt.shape[1] < cur.shape[1]:
+            return cur
+        g_cur = cv2.Sobel(cur, cv2.CV_32F, 1, 0, ksize=3)
+        g_alt = cv2.Sobel(a_alt, cv2.CV_32F, 1, 0, ksize=3)
+        res_sym = cv2.matchTemplate(g_alt, g_cur, cv2.TM_CCOEFF_NORMED)
+        _, mv_sym, _, ml_sym = cv2.minMaxLoc(res_sym)
+        if mv_sym < 0.80:
+            return cur
+        ox, oy = int(ml_sym[0]), int(ml_sym[1])
+        patch = a_alt[oy : oy + cur.shape[0], ox : ox + cur.shape[1]]
+        return np.maximum(cur, patch)
+
     for k, s in sprites.items():
-        m0 = (s.alpha > 0.06).astype(np.uint8) * 255
+        eff_a = _effective_alpha(k)
+        m0 = (eff_a > 0.06).astype(np.uint8) * 255
         m0 = cv2.morphologyEx(m0, cv2.MORPH_CLOSE, close_5)
         sprite_filled_masks[k] = m0
 
-        mt = (s.alpha > 0.045).astype(np.uint8) * 255
+        mt = (eff_a > 0.035).astype(np.uint8) * 255
+        mt = cv2.morphologyEx(mt, cv2.MORPH_CLOSE, close_11)
+        cnts_t, _ = cv2.findContours(mt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if cnts_t:
+            cv2.drawContours(mt, cnts_t, -1, 255, cv2.FILLED)
+        # Convex-hull heal ONLY the mango circle outer rim (left/right end 170px) so specular edge bites never leak
+        if mt.shape[1] >= 200:
+            rx1, rx2 = (mt.shape[1] - 170, mt.shape[1]) if k == "L" else (0, 170)
+            m_end = mt[:, rx1:rx2]
+            c_end, _ = cv2.findContours(m_end, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if c_end:
+                cv2.drawContours(m_end, [cv2.convexHull(max(c_end, key=cv2.contourArea))], -1, 255, cv2.FILLED)
         mt = cv2.dilate(mt, tight_kern)
         sprite_tight_masks[k] = mt
 
-        mp = (s.alpha > 0.04).astype(np.uint8) * 255
+        mp = (eff_a > 0.035).astype(np.uint8) * 255
+        mp = cv2.morphologyEx(mp, cv2.MORPH_CLOSE, close_11)
         cnts, _ = cv2.findContours(mp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if cnts:
             cv2.drawContours(mp, cnts, -1, 255, cv2.FILLED)

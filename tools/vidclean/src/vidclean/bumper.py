@@ -53,34 +53,35 @@ def _clear_mps() -> None:
         pass
 
 
-def plan_outside_in_chunks(masked_indices: list[int], total_len: int, max_chunk: int = 32) -> list[tuple[int, int]]:
+def plan_outside_in_chunks(masked_indices: list[int], total_len: int, max_chunk: int = 18) -> list[tuple[int, int]]:
     """Plan contiguous [i0, i1) sub-clip ranges covering masked_indices outside-in, each <= max_chunk."""
     if not masked_indices or total_len < 2:
         return []
     pending = sorted(set(i for i in masked_indices if 0 <= i < total_len))
     chunks: list[tuple[int, int]] = []
-    half_keep = max(4, max_chunk - 10)
+    ctx = min(4, max(2, max_chunk // 4))
+    keep = max(4, max_chunk - ctx)
     while pending:
         lo, hi = pending[0], pending[-1]
-        if hi - lo + 1 <= max_chunk - 12:
-            i0 = max(0, lo - 6)
-            i1 = min(total_len, hi + 7)
+        if hi - lo + 1 <= max_chunk - ctx * 2:
+            i0 = max(0, lo - ctx)
+            i1 = min(total_len, hi + ctx + 1)
             if i1 - i0 > max_chunk:
                 i1 = i0 + max_chunk
             chunks.append((i0, i1))
             pending = [p for p in pending if not (i0 <= p < i1)]
             break
         # Left chunk anchored on clean pre-context
-        l0 = max(0, lo - 8)
-        l1 = min(total_len, l0 + min(max_chunk, half_keep + 8))
+        l0 = max(0, lo - ctx)
+        l1 = min(total_len, l0 + min(max_chunk, keep + ctx))
         chunks.append((l0, l1))
         pending = [p for p in pending if not (l0 <= p < l1)]
         if not pending:
             break
         # Right chunk anchored on clean post-context
         hi = pending[-1]
-        r1 = min(total_len, hi + 9)
-        r0 = max(0, r1 - min(max_chunk, half_keep + 8))
+        r1 = min(total_len, hi + ctx + 1)
+        r0 = max(0, r1 - min(max_chunk, keep + ctx))
         chunks.append((r0, r1))
         pending = [p for p in pending if not (r0 <= p < r1)]
     return chunks
@@ -288,7 +289,7 @@ def _inpaint_window_outside_in(
     frames: list[np.ndarray],
     masks_full: list[np.ndarray],
     roi: tuple[int, int, int, int],
-    max_chunk: int = 24,
+    max_chunk: int = 18,
 ) -> None:
     bx1, by1, bx2, by2 = roi
     bw, bh = bx2 - bx1, by2 - by1
@@ -305,7 +306,7 @@ def _inpaint_window_outside_in(
             i0, i1 = sa + c0, sa + c1
             crops_sm = [cv2.resize(frames[p][by1:by2, bx1:bx2], (dw, dh), interpolation=cv2.INTER_AREA) for p in range(i0, i1)]
             ms_sm = [(cv2.resize(ms_work[p], (dw, dh), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8) * 255 for p in range(i0, i1)]
-            res_sm = pp.inpaint_clip(crops_sm, ms_sm, raft_iters=6, neighbor_len=6, neighbor_stride=4, ref_stride=8)
+            res_sm = pp.inpaint_clip(crops_sm, ms_sm, raft_iters=6, neighbor_len=5, neighbor_stride=4, ref_stride=10)
             for ii, p in enumerate(range(i0, i1)):
                 m_u8 = ms_work[p]
                 if not np.any(m_u8):
