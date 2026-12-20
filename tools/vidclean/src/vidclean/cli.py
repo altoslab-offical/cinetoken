@@ -323,6 +323,8 @@ def cmd_clean(args: argparse.Namespace) -> int:
             quality=args.quality,
             rois=rois or None,
             brands=brands,
+            brand_desc=args.brand,
+            vlm=args.vlm,
             work_dir=wdir,
             verify=not args.no_verify,
             verify_sheet=sheet,
@@ -340,6 +342,107 @@ def cmd_clean(args: argparse.Namespace) -> int:
             f"elapsed={res['elapsed_s']}s output={res['output']}"
         )
     return 0 if res["verdict"] in ("PASS", "WARN") else 1
+
+
+def cmd_sheets(args: argparse.Namespace) -> int:
+    from vidclean.agent_bridge import generate_sheets, parse_frame_list, parse_shots_spec
+
+    shots = parse_shots_spec(args.shots) if args.shots else None
+    extra = parse_frame_list(args.extra_frames)
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = generate_sheets(
+            Path(args.input),
+            Path(args.out_dir),
+            mode=args.mode,
+            fps_sample=args.fps,
+            shots=shots,
+            stride=args.stride,
+            grid=args.grid,
+            cols=args.cols,
+            extra_frames=extra,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(f"[vidclean:sheets] mode={res['mode']} manifest={res['manifest_path']}")
+    return 0
+
+
+def cmd_sam2_apply(args: argparse.Namespace) -> int:
+    from vidclean.agent_bridge import apply_sam2_boxes
+
+    src = Path(args.input).expanduser().resolve()
+    dst = Path(args.out).expanduser().resolve() if args.out else src
+    wdir = Path(args.work_dir).expanduser().resolve() if args.work_dir else None
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = apply_sam2_boxes(
+            src,
+            Path(args.boxes),
+            dst,
+            work_dir=wdir,
+            extra_dilate=args.extra_dilate,
+            tracker=args.tracker,
+            hw=args.hw,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(
+            f"[vidclean:sam2-apply] shots={res['shots_applied']} patched={res['patched_frames']} "
+            f"elapsed={res['elapsed_s']}s out={res['output']}"
+        )
+    return 0
+
+
+def cmd_ui_export(args: argparse.Namespace) -> int:
+    from vidclean.agent_bridge import export_ui_keyframes, parse_frame_list, parse_roi_xywh
+
+    roi_px = parse_roi_xywh(args.roi)
+    explicit = parse_frame_list(args.frames)
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = export_ui_keyframes(
+            Path(args.input),
+            args.start,
+            args.end,
+            roi_px,
+            Path(args.out_dir),
+            step=args.step,
+            explicit_frames=explicit or None,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(f"[vidclean:ui-export] keyframes={len(res['keyframes'])} manifest={res['manifest_path']}")
+    return 0
+
+
+def cmd_ui_apply(args: argparse.Namespace) -> int:
+    from vidclean.agent_bridge import apply_ui_keyframes
+
+    src = Path(args.input).expanduser().resolve()
+    dst = Path(args.out).expanduser().resolve() if args.out else src
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = apply_ui_keyframes(
+            src,
+            Path(args.manifest),
+            Path(args.edited_dir),
+            dst,
+            blend_dilate=args.blend_dilate,
+            full_crop_blend=args.full_roi_blend,
+            hw=args.hw,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(
+            f"[vidclean:ui-apply] applied={res['applied_frames']} kf={res['keyframes_used']} "
+            f"elapsed={res['elapsed_s']}s out={res['output']}"
+        )
+    return 0
 
 
 def cmd_setup_ai(_: argparse.Namespace) -> int:
@@ -382,6 +485,8 @@ def build_parser() -> argparse.ArgumentParser:
     clean_p.add_argument("--quality", default="invisible", choices=["invisible", "fast"])
     clean_p.add_argument("--roi", action="append", help="Manual ROI x,y,w,h[,quarter] (repeatable)")
     clean_p.add_argument("--brands", help="Optional comma-separated brand keywords")
+    clean_p.add_argument("--brand", help="Optional natural-language brand description for Gemini VLM detection/audit")
+    clean_p.add_argument("--vlm", default="auto", choices=["auto", "agent", "on", "off"], help="v3 detection mode: agent (zero-API Antigravity native), on (Gemini API), off, or auto")
     clean_p.add_argument("--start", type=float, default=0.0, help="Start offset seconds")
     clean_p.add_argument("--duration", type=float, help="Optional duration limit seconds")
     clean_p.add_argument("--no-verify", action="store_true", help="Skip QA verification & montage sheet")
@@ -390,6 +495,52 @@ def build_parser() -> argparse.ArgumentParser:
     clean_p.add_argument("--hw", action="store_true", help="Use Apple VideoToolbox hardware encoder")
     clean_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
     clean_p.set_defaults(func=cmd_clean)
+
+    sheets_p = sub.add_parser("sheets", help="Export labeled contact sheets or gridded anchor frames (zero-API agent mode)")
+    sheets_p.add_argument("input", help="Input video file path")
+    sheets_p.add_argument("--mode", default="discover", choices=["discover", "anchors", "audit"])
+    sheets_p.add_argument("--out-dir", required=True, help="Output directory for sheets + manifest.json")
+    sheets_p.add_argument("--fps", type=float, default=1.0, help="Audit sampling fps (mode=audit)")
+    sheets_p.add_argument("--shots", help="Comma-separated start:end frame ranges (mode=anchors)")
+    sheets_p.add_argument("--stride", type=int, default=24, help="Anchor frame stride (mode=anchors)")
+    sheets_p.add_argument("--grid", action="store_true", help="Draw 0..1000 coordinate grid on anchor frames")
+    sheets_p.add_argument("--cols", type=int, default=4, help="Grid columns for contact sheets")
+    sheets_p.add_argument("--extra-frames", help="Extra frame indices to always include (mode=audit)")
+    sheets_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    sheets_p.set_defaults(func=cmd_sheets)
+
+    s2_p = sub.add_parser("sam2-apply", help="Apply local SAM 2.1 Tiny (MPS) + LaMa/DIS from agent boxes.json")
+    s2_p.add_argument("input", help="Input video file path")
+    s2_p.add_argument("--boxes", required=True, help="Path to boxes.json produced by vision agent")
+    s2_p.add_argument("--out", help="Output MP4 path (defaults to in-place atomic replace)")
+    s2_p.add_argument("--work-dir", help="Working directory for resumable chunks")
+    s2_p.add_argument("--extra-dilate", type=int, default=0, help="Extra dilation pixels for rework passes")
+    s2_p.add_argument("--tracker", default="fast", choices=["fast", "video"], help="fast=SAM2 ImagePredictor keyframes+DIS (default); video=full video predictor")
+    s2_p.add_argument("--hw", action="store_true", help="Use Apple VideoToolbox hardware encoder")
+    s2_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    s2_p.set_defaults(func=cmd_sam2_apply)
+
+    uie_p = sub.add_parser("ui-export", help="Export 16:9 UI-overlap keyframes + masks for built-in image editing")
+    uie_p.add_argument("input", help="Input video file path")
+    uie_p.add_argument("--start", type=int, required=True, help="Start frame index (inclusive)")
+    uie_p.add_argument("--end", type=int, required=True, help="End frame index (exclusive)")
+    uie_p.add_argument("--roi", required=True, help="Watermark/UI ROI x,y,w,h in pixels")
+    uie_p.add_argument("--out-dir", required=True, help="Output directory for PNG keyframes + ui_manifest.json")
+    uie_p.add_argument("--step", type=int, default=8, help="Keyframe stride")
+    uie_p.add_argument("--frames", help="Optional explicit comma-separated keyframe indices")
+    uie_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    uie_p.set_defaults(func=cmd_ui_export)
+
+    uia_p = sub.add_parser("ui-apply", help="Harmonize & DIS-interpolate edited UI keyframes back into video")
+    uia_p.add_argument("input", help="Input video file path")
+    uia_p.add_argument("--manifest", required=True, help="Path to ui_manifest.json")
+    uia_p.add_argument("--edited-dir", required=True, help="Directory holding edited_<frame>.png or kf_<frame>.png")
+    uia_p.add_argument("--out", help="Output MP4 path (defaults to in-place atomic replace)")
+    uia_p.add_argument("--blend-dilate", type=int, default=19, help="Mask dilation pixels when blending")
+    uia_p.add_argument("--full-roi-blend", action="store_true", help="Blend across entire ROI rectangle (for full-text restoration)")
+    uia_p.add_argument("--hw", action="store_true", help="Use Apple VideoToolbox hardware encoder")
+    uia_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    uia_p.set_defaults(func=cmd_ui_apply)
 
     ai_p = sub.add_parser("setup-ai", help="Download ProPainter & LaMa weights after uv sync --extra ai")
     ai_p.set_defaults(func=cmd_setup_ai)

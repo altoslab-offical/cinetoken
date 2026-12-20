@@ -1,7 +1,7 @@
-# CineToken v1.7 — AI Agent Operational Playbook
+# CineToken v1.8 — AI Agent Operational Playbook
 
-> Detailed guide for Claude Code, Codex, Antigravity, Cursor, and MCP agents operating CineToken v1.7 + the built-in `vidclean` invisible-grade watermark removal engine.
-> Start with [../AGENTS.md](../AGENTS.md) for the short contract, then use the recipe below that matches your task.
+> Detailed guide for Antigravity (zero-API native v3 workflow), Claude Code, Codex, Cursor, and MCP agents.
+> Start with [../AGENTS.md](../AGENTS.md) for the short contract.
 
 ---
 
@@ -73,7 +73,58 @@ Use this whenever source footage has corner banners, drifting semi-transparent l
 
 MCP equivalent: `ct_clean(video, quality="invisible", mode="auto", rois=..., start=..., duration=..., force=...)`.
 
-### What the Engine Does Automatically (Zero-Leak 4-Stage Invisible Pipeline)
+### v3 Zero-API Antigravity-Native Workflow (PRIMARY — No `GEMINI_API_KEY` Required)
+
+Use this recipe whenever a video has in-scene brand props (doors, shirt badges, bokeh wall signs, halos, UI-overlap dialog text) inside Antigravity:
+
+1. **Stage 1 + Stage 2B locally (`--vlm agent`)**:
+   ```bash
+   tools/vidclean/.venv/bin/vidclean clean input.mp4 --out work.mp4 --vlm agent --hw --json
+   ```
+   - Removes static corner banners (LaMa + DIS + EMA), floating moving logos (adaptive-stride ProPainter), and periodic center bumpers (`bumper.py` with exit-envelope lock + inner-zone phase-shift `_yg_mask` guard).
+   - **Critical safety rule**: NEVER overwrite a wide bumper ROI directly from RAW — only patch strictly inside the calibrated watermark mask so top-left banners and floating logos are never re-injected.
+2. **Full-video shot discovery (`sheets --mode discover`)**:
+   ```bash
+   vidclean sheets work.mp4 --mode discover --out-dir _work/discover --json
+   ```
+   - Fan out `discover_sheet_*.jpg` across **3–4 parallel vision subagents** (`Gemini Helium (Medium)` / equivalent) with high-recall prompting to flag every shot containing any brand element (even partial, blurred, mirrored, embossed, or peeking behind subtitles/hands).
+3. **Gridded anchor boxing (`sheets --mode anchors --grid`)**:
+   ```bash
+   vidclean sheets work.mp4 --mode anchors --shots "1016:1083,3024:3101" --stride 48 --grid --out-dir _work/anchors --json
+   ```
+   - Each image carries a cyan `0..1000` normalized ruler grid (step 100). Vision subagents emit `boxes.json`:
+     ```json
+     {"shots":[{"start":3024,"end":3101,"anchors":[{"frame":3098,"detections":[{"box_2d":[302,430,500,610],"category":"door","has_foreground_hand_or_head":true,"label":"pink door logo"}]}]}]}
+     ```
+   - Allowed categories: `door`, `shirt`, `wall`, `bumper`, `floating`, `corner`, `ui_overlap`.
+   - Always set `has_foreground_hand_or_head: true` when fingers/hand/head/hair touch or overlap the logo (triggers negative SAM 2.1 points + RGB/Hue skin or Apple Vision face protection).
+4. **Local SAM 2.1 Tiny (MPS) propagation + LaMa/DIS/EMA (`sam2-apply`)**:
+   ```bash
+   PYTORCH_ENABLE_MPS_FALLBACK=1 PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.25 \
+     vidclean sam2-apply work.mp4 --boxes _work/boxes.json --out work.mp4 --work-dir _work --hw --json
+   ```
+   - Applies category-specific safety margins: `wall` (+40px warm halo arc + `(25,25)` dilate), `shirt` (+`0.35*bh` rightward metallic tail capture + `(19,19)` dilate), `door` (convex hull + `(13,13)` dilate minus hand skin guard).
+5. **Plot-critical UI-overlap restoration (`ui-export` / `ui-apply`)**:
+   - First check if an unoccluded clean frame exists within the same shot (`[-25, +35]` frames); if so, template-align and feather-blend the clean text directly (zero hallucination!).
+   - Otherwise export 16:9 keyframes with `vidclean ui-export`, edit them with Antigravity's built-in `image-generator` (Nano Banana) to erase only the brand watermark while preserving exact CJK/ASCII glyphs, inspect every edited PNG, and splice back with `vidclean ui-apply`.
+6. **Mandatory full-video 1fps blind audit (`sheets --mode audit`) & rework loop**:
+   ```bash
+   vidclean sheets work.mp4 --mode audit --fps 1.0 --extra-frames "117,118,3090,5325,5484,9945" --out-dir _work/audit --json
+   ```
+   - Fan out ALL `audit_sheet_*.jpg` across **4 parallel vision subagents** without telling them which frames were patched.
+   - For ANY remaining defect (even 1 frame), extract gridded anchors, tighten the box, re-run `vidclean sam2-apply --extra-dilate 12`, and re-verify visually until **0 visual defects**.
+
+### Optional Headless Gemini API Mode (`--vlm on`)
+
+For non-Antigravity CI or unattended batch processing:
+```bash
+uv pip install --python tools/vidclean/.venv/bin/python -e "tools/vidclean[ai,vlm-api]"
+export GEMINI_API_KEY="YOUR_KEY"
+tools/vidclean/.venv/bin/vidclean clean input.mp4 --vlm on --hw --json
+```
+Uses `gemini-3.5-flash-lite` ↔ `gemini-3.1-flash-lite` contact-sheet discovery/confirmation + optional Paid-Tier `gemini-nano-banana-3` UI editing.
+
+### What the Base Engine Does Automatically (Stage 1 + Stage 2 + Fallback Stage 3/4)
 
 1. **Stage 1 — Static Top Banners + Adaptive-Stride ProPainter Floating Logo (`tracked_dual.py`):**
    - Calibrates static corner banners (`L/R`), refines floating logo sprites (`*_sprites.npz`, with L/R mirror-symmetry + `convexHull` rim healing to eliminate clipped crescent edges), and tracks trajectory (`*_traj.npz`). Reuses cached `.npz` files across runs in `--work-dir`.
@@ -220,5 +271,7 @@ ct stage renders/final.mp4 --to ../READY_TO_UPLOAD/
 | Rectangular seam / color flicker on cleaned logo | Patch brightness differs from neighbors | Handled by `harmonize_inpaint_patch` outer ring (`m_d27 & ~m_d7`) + Gaussian feathering. |
 | Repeating 2–3s yellow/green logo mid-video | Injected animated center bumper (not tracked corner logo) | Handled automatically by `vidclean/bumper.py` in `quality="invisible"` full-file runs. Double-check `f=0..150` opening! |
 | Corner banner skipped when subtitle overlaps corner | OCR title box overlapped banner ROI | Use `build_dark_outline_protect_mask(..., solid_rect=False)` subtracting only dark-outlined white glyphs while zeroing yellow/green logo pixels. |
-| Actor's shirt/wall still shows brand text | 3D scene-baked prop/set signage, not overlay watermark | Leave untouched to avoid destroying faces/anatomy; disclose transparently to the user. |
+| Actor's shirt/wall still shows brand text | Heuristic OCR/HSV missed blurred/mirrored/tiny badge | Use the v3 Zero-API workflow: `vidclean sheets --mode discover` -> Helium scan -> `--mode anchors --grid` -> `vidclean sam2-apply`. |
+| `ui_overlap` text blurred after bumper removal | Bumper overlapped plot-critical hologram/dialog UI | Do NOT exempt white pixels inside the bumper mask; align a clean unoccluded same-shot frame OR use `vidclean ui-export` + Nano Banana `image-generator` + `vidclean ui-apply`. |
+| Top-left banner reappeared inside bumper window | Wide bumper ROI overwritten from RAW | Never copy RAW over a wide ROI; patch strictly inside the calibrated watermark mask. |
 | `torch` / `torchaudio` conflict after pip install | Installed `vidclean` deps into main CineToken `.venv` | Keep `vidclean` strictly in `tools/vidclean/.venv` via `scripts/setup-vidclean.sh`. |

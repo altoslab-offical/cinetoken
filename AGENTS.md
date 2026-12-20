@@ -1,7 +1,7 @@
-# AGENTS.md — CineToken v1.7 AI Execution Contract
+# AGENTS.md — CineToken v1.8 AI Execution Contract
 
-> For Claude Code, Codex, Antigravity, Cursor, or any MCP-compatible coding/video agent.
-> **Goal:** Maximum visual/audio quality, minimum token burn, zero guesswork.
+> For Antigravity (primary zero-API workflow), Claude Code, Codex, Cursor, or any MCP-compatible agent.
+> **Goal:** 0-leak watermark removal, maximum visual/audio quality, minimum token burn, **zero external API keys required**.
 
 ## 1. One-time Setup & Health Check
 
@@ -13,8 +13,8 @@ uv venv --python 3.12 && uv pip install -e ".[full]"
 # 2) Invisible-grade watermark removal runtime (isolated venv; keeps torch < 2.9 in core venv)
 bash scripts/setup-vidclean.sh
 
-# 3) Verify BOTH engines before starting any job
-.venv/bin/ct clean --doctor   # must print ok: True (propainter_ready + lama_ready)
+# 3) Verify BOTH engines before starting any job (no GEMINI_API_KEY needed!)
+.venv/bin/ct clean --doctor   # must print ok: True, sam2_ready: True, zero_api_mode: True
 ```
 
 - On Windows: run `install-windows.cmd` (`-Agents` registers Claude Code / Antigravity). Override `CINETOKEN_VIDCLEAN_PYTHON` if using a custom venv path.
@@ -39,7 +39,12 @@ Read this before touching any media file. Violating rule #1 burned **383k input 
 | Job | Exact command / MCP tool |
 |---|---|
 | Watermark removal doctor | `ct clean --doctor` |
-| Invisible-grade watermark removal | `ct clean input.mp4 --quality invisible --json` (`ct_clean`) |
+| Watermark Stage 1+2B (zero-API) | `tools/vidclean/.venv/bin/vidclean clean in.mp4 --out work.mp4 --vlm agent --hw --json` |
+| Export discover/anchor/audit sheets | `vidclean sheets work.mp4 --mode discover\|anchors\|audit [--grid] --out-dir <dir> --json` |
+| Apply local SAM 2.1 Tiny (MPS) | `vidclean sam2-apply work.mp4 --boxes boxes.json --out work.mp4 [--extra-dilate 12] --hw --json` |
+| UI-overlap Nano Banana roundtrip | `vidclean ui-export ...` -> built-in `image-generator` -> `vidclean ui-apply ...` |
+| Watermark removal (single-call CLI) | `ct clean input.mp4 --quality invisible --json` (`ct_clean`) |
+| Optional headless Gemini API mode | `export GEMINI_API_KEY=...` + `vidclean clean in.mp4 --vlm on --hw --json` |
 | Ingest + auto-clean | `ct ingest media --clean` (`ct_ingest`) |
 | Find moments in long VOD | `ct hype <id> [--yt <yt_id>]` (`ct_hype`) |
 | Inspect visual range | `ct look <id> 1:20:00-1:25:00` (`ct_look`) |
@@ -64,17 +69,12 @@ Full deep playbook (quality standards, caption presets, tracking reframe, `C6` l
 
 ## 5. Definition of Done (Never Skip)
 
-- **Watermark removal (`ct clean`)**:
-  1. JSON reports **`verdict: "PASS"`** — NEVER deliver on `FAIL` or `WARN`. Must satisfy ALL gates:
-     - `ffprobe.ok: true` (exact dimensions, audio intact, `dur_diff <= 1.0s`)
-     - `corner_hits: 0` (every-frame top L/R corner banner scan)
-     - `brand_hits: 0` (`OCR(max_side=1280)` full-video audit)
-     - `icon_hits: 0` (3-anchor strict mango emblem detector)
-     - `logo_dropouts: 0` (active floating-logo frames must be visibly cleaned)
-     - `flicker_pass: true` (`logo_flicker_ratio <= 1.15`, `logo_max_jump_ratio <= 2.2`, `banner_flicker_ratio <= 1.15` — catches 15 Hz stale-frame paste bugs & 2D boiling)
-     - `residual_pass: true` (`residual_max <= 0.35`, `residual_p99 < 0.25`)
-  2. You **personally open and visually inspect** `*_verify.jpg` AND `*_flicker_strip.jpg` (6 consecutive floating-logo frames) to confirm zero ghosting, zero shimmer/oval flashes, zero missed corner banners, zero untouched animated center bumpers/fade-in dots, and intact hands/heads/subtitles.
-  3. On videos with repeating animated bumpers, verify the opening `0–5s` (including fade-in dots & morph swirl shards!) AND every periodic occurrence — never trust a single mid-video spot-check.
+- **Watermark removal v3 (Zero-API Antigravity-Native — MANDATORY before shipping)**:
+  1. Never stop at Stage 1+2B alone when a video contains in-scene brand props (pink doors, shirt-pocket badges + gray metallic tail, bokeh wall signs + yellow halo arcs, mirrored stone reliefs, or overlapping UI dialog text).
+  2. Run `vidclean sheets --mode discover` -> fan out across **3–4 parallel vision subagents** (`Gemini Helium (Medium)` / equivalent) -> generate gridded anchors (`--mode anchors --grid`) -> run local **`vidclean sam2-apply`** (single MPS process).
+  3. For `ui_overlap` windows (watermark overlapping plot-critical dialog text), prefer **clean unoccluded same-shot reference frame alignment** (`PRE`) or **`vidclean ui-export` + built-in Nano Banana `image-generator` + `vidclean ui-apply`**. Never exempt white/dark pixels inside a brand bumper mask!
+  4. **Mandatory full-video 1fps blind audit**: run `vidclean sheets --mode audit --fps 1.0 --extra-frames <all bumper/prop edge frames>` -> fan out ALL audit sheets across 4 parallel vision subagents without telling them what was patched -> rework ANY flagged defect with `--extra-dilate 12` until **0 visual defects**.
+  5. Also inspect `*_verify.jpg` / `*_flicker_strip.jpg` and verify `ffprobe` (`width/height` exact, audio intact, `dur_diff <= 1.0s`).
 - **Edited video (`ct qa --render`)**:
   1. `ct qa` prints `PASS` (including `C6` layout overlap & facecam-top check, loudness `-14 LUFS`, `<= -1 dBTP`).
   2. Visually inspect the `ct review` contact sheet before reporting done or staging.

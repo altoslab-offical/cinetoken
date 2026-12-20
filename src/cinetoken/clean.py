@@ -56,16 +56,25 @@ def find_vidclean_python() -> Path | None:
 
 
 def doctor() -> dict[str, Any]:
-    """Check vidclean runtime availability and cached ProPainter/LaMa weights."""
+    """Check vidclean runtime availability, ProPainter/LaMa/SAM 2.1 weights, and optional API key."""
     py = find_vidclean_python()
     pp_dir = WEIGHTS_DIR / "ProPainter" / "weights"
     pp_ready = all((pp_dir / f).exists() for f in ("ProPainter.pth", "recurrent_flow_completion.pth", "raft-things.pth"))
     lama_ready = (WEIGHTS_DIR / "weights" / "big-lama.pt").exists()
+    sam2_ckpt = WEIGHTS_DIR / "sam2.1_hiera_tiny.pt"
+    sam2_ready = sam2_ckpt.exists() and sam2_ckpt.stat().st_size > 100_000_000
+    if sam2_ready and py is not None:
+        chk = subprocess.run([str(py), "-c", "import sam2"], capture_output=True)
+        sam2_ready = chk.returncode == 0
+    gemini_api = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
     return {
         "runtime": str(py) if py else None,
         "weights_dir": str(WEIGHTS_DIR),
         "propainter_ready": pp_ready,
         "lama_ready": lama_ready,
+        "sam2_ready": sam2_ready,
+        "gemini_api_configured": gemini_api,
+        "zero_api_mode": True,
         "ok": bool(py is not None and pp_ready and lama_ready),
     }
 
@@ -81,7 +90,7 @@ def _cache_key(
 ) -> str:
     st = video.stat()
     payload = {
-        "v": "clean-v2",
+        "v": "clean-v3",
         "path": str(video.resolve()),
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,

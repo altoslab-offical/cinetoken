@@ -1,11 +1,12 @@
 <p align="center"><img src="brand/logo-light.png" alt="CineToken" height="96"></p>
 
-# CineToken v1.7
+# CineToken v1.8 (with Zero-API Antigravity-Native v3 Watermark Removal)
 
 **Text in, finished video out.**
 
-給 AI 用的剪輯編譯器 + **內建無痕級去浮水印引擎（`ct clean` / `ct_clean`）**：AI 寫一張很短的鏡頭表（`edit.cine`），本地編譯器把它剪成逐幀精準的成片。
-不需要 UI。Claude Code、Codex、Antigravity，或任何支援 MCP 的 agent，都透過 `ct` 指令或 MCP 工具操作。
+給 AI 用的剪輯編譯器 + **內建 v3 零漏檢無痕去浮水印引擎（`ct clean` / `vidclean`）**：
+- **預設免外部 API 金鑰（Antigravity 原生模式）**：直接用 Antigravity 內建視覺（平行 `Gemini Helium` 接觸表掃描與盲審）＋ 內建 Nano Banana（`ui-export` / `ui-apply` 修復蓋到字幕/對話框的 UI）＋ 本地 **SAM 2.1 Tiny (MPS)** 逐幀追蹤 ＋ 本地 **ProPainter / LaMa + DIS + EMA**。
+- **選配無人值守 API 模式**：設定 `GEMINI_API_KEY` 後可加 `--vlm on` 全自動 CLI 執行。
 
 - **AI Agent 入口（必讀）**：[AGENTS.md](AGENTS.md)（短合約：省 Token 紀律、硬體鎖、驗收標準）
 - **AI 詳細操作手冊**：[docs/AI_AGENT_GUIDE.md](docs/AI_AGENT_GUIDE.md)（無痕去浮水印、9:16 短影音、長片解說、CLI↔MCP 對照表、排錯表）
@@ -29,15 +30,34 @@ bash scripts/setup-vidclean.sh
 .venv/bin/ct clean --doctor                               # 確認 ok: True（ProPainter + LaMa 就緒）
 ```
 
-## 去浮水印（`ct clean` / 四段式零漏檢無痕標準）
+## 去浮水印（v3 零 API 原生工作流）
 
 ```bash
-# 自動偵測角落橫幅 + 漂浮半透明 logo + 週期性置中動畫浮水印 + 場景內道具招牌，並輸出對比接觸表與連續幀防閃表
-.venv/bin/ct clean input.mp4 --quality invisible --json
-# MCP: ct_clean(video="input.mp4", quality="invisible")
-# 或匯入素材時自動去浮水印：
-.venv/bin/ct ingest media --clean
+# 0. 健康檢查（確認 ProPainter + LaMa + SAM 2.1 Tiny 就緒，zero_api_mode: true）
+.venv/bin/ct clean --doctor
+
+# 1. 本地 Stage 1+2B（靜態角標 + 漂浮浮水印 + 週期動畫轉場）
+tools/vidclean/.venv/bin/vidclean clean input.mp4 --out work.mp4 --vlm agent --hw --json
+
+# 2. 產生全片 discover 接觸表 -> 派 3-4 個平行視覺子代理（Gemini Helium）找出含品牌鏡頭
+tools/vidclean/.venv/bin/vidclean sheets work.mp4 --mode discover --out-dir _work/discover --json
+
+# 3. 對標記鏡頭產生 0-1000 座標格錨點幀 -> 子代理回傳 boxes.json
+tools/vidclean/.venv/bin/vidclean sheets work.mp4 --mode anchors --shots "1016:1083,3024:3101" --stride 48 --grid --out-dir _work/anchors --json
+
+# 4. 本地 SAM 2.1 Tiny (MPS) 逐幀追蹤 + 類別安全擴張 + 前景手/臉保護 + LaMa/DIS/EMA
+tools/vidclean/.venv/bin/vidclean sam2-apply work.mp4 --boxes _work/boxes.json --out work.mp4 --hw --json
+
+# 5. （僅當浮水印蓋到劇情 UI 對話框）匯出 16:9 關鍵幀 -> Antigravity 內建 Nano Banana 修圖 -> 寫回
+tools/vidclean/.venv/bin/vidclean ui-export work.mp4 --start 5445 --end 5525 --roi 460,330,1040,370 --out-dir _work/ui --json
+tools/vidclean/.venv/bin/vidclean ui-apply work.mp4 --manifest _work/ui/ui_manifest.json --edited-dir _work/ui_edited --out work.mp4 --hw --json
+
+# 6. 強制全片 1fps 盲審（派 4 個平行視覺子代理審查，有任何殘留就 --extra-dilate 12 重修直到 0 缺陷）
+tools/vidclean/.venv/bin/vidclean sheets work.mp4 --mode audit --fps 1.0 --out-dir _work/audit --json
 ```
+
+> **選配無人值守 CLI 模式**：非 Antigravity 環境若想一鍵全自動，可 `uv pip install -e "tools/vidclean[ai,vlm-api]"`、`export GEMINI_API_KEY=...` 並改用 `--vlm on`。
+> 完整細節見 [AGENTS.md](AGENTS.md) 與 [docs/AI_AGENT_GUIDE.md](docs/AI_AGENT_GUIDE.md)。
 
 - **全無痕時序修補（零閃爍）**：頂角靜態橫幅走 **LaMa 關鍵幀 + DIS 光流 / 線性內插 + EMA**（`<0.85×` 閃爍比）；所有 `quality=invisible` 移動浮水印（含 `alpha < 0.45` 半透明）一律走 **自適應步距 ProPainter + 雙向 DIS 光流內插** 與 L/R 鏡像對稱 `convexHull` 修邊，徹底消滅 2D 抖動與舊幀誤貼。
 - **週期動畫轉場與開場黃點（`vidclean/bumper.py`）**：FFmpeg 2fps 週期偵測精準鎖定重複轉場（濾掉牆面招牌誤報），跨次一致性投票同步遮除開場彈跳黃點與變形波紋碎片，再以 15fps 由外向內漸進式 ProPainter（`<= 18` 幀/段）清除。

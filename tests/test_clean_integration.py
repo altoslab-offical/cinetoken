@@ -12,8 +12,19 @@ from cinetoken import clean, mcp_server
 
 def test_doctor_reports_runtime_and_weights():
     info = clean.doctor()
-    assert {"runtime", "weights_dir", "propainter_ready", "lama_ready", "ok"} <= set(info)
+    assert {
+        "runtime",
+        "weights_dir",
+        "propainter_ready",
+        "lama_ready",
+        "sam2_ready",
+        "gemini_api_configured",
+        "zero_api_mode",
+        "ok",
+    } <= set(info)
     assert isinstance(info["ok"], bool)
+    assert isinstance(info["sam2_ready"], bool)
+    assert info["zero_api_mode"] is True
 
 
 def test_cache_key_and_cached_pass_short_circuit(tmp_path: Path):

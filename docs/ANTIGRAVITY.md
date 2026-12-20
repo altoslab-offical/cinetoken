@@ -95,9 +95,9 @@ out of a builder that picked footage by availability, rotated 6 camera moves and
    Until a channel's gold exists, that channel ships only Shorts that pass `ct qa`.
 7. **One conversation per channel.** Engine wishes go to `<engine>/docs/REQUESTS.md`, not into new scripts.
 
-Paths: `<engine>` is the folder holding this file's `docs/` (owner's Mac: `/Users/tommy/Desktop/測試專用/cinetoken`).
+Paths: `<engine>` is the folder holding this file's `docs/` (example: `~/cinetoken`).
 CLI: `<engine>/.venv/bin/ct` on macOS, `<engine>\.venv\Scripts\ct.exe` on Windows (below just `ct`). One folder per
-video project (example: `/Users/tommy/Desktop/測試專用/cinetoken-demo`). Run every command from the project folder.
+video project (example: `~/cinetoken-demo`). Run every command from the project folder.
 Windows: install with `install-windows.cmd` (docs/WINDOWS.md). Faces come from OpenCV instead of Apple Vision, the
 cards use Windows fonts, and the relay may trigger a Windows Defender Firewall prompt: the owner answers it, not you.
 

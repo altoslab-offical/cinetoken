@@ -1026,3 +1026,257 @@ def remove_inscene_props(
         "shots": shot_summaries,
         "elapsed_s": elapsed,
     }
+
+
+def _inpaint_sam2_masks(
+    lama: _BatchedLamaMPS,
+    frames: list[np.ndarray],
+    masks_by_frame: dict[int, np.ndarray],
+) -> int:
+    """Inpaint precomputed SAM 2.1 per-frame uint8 (H, W) masks with LaMa keyframes + 0.5x DIS flow + EMA."""
+    active = sorted(fi for fi, m in masks_by_frame.items() if 0 <= fi < len(frames) and np.any(m))
+    if not active:
+        return 0
+    h, w = frames[0].shape[:2]
+    ys_all, xs_all = [], []
+    for fi in active:
+        ys, xs = np.where(masks_by_frame[fi] > 0)
+        ys_all.extend([int(ys.min()), int(ys.max())])
+        xs_all.extend([int(xs.min()), int(xs.max())])
+    pad = 48
+    rx1 = max(0, ((min(xs_all) - pad) // 8) * 8)
+    ry1 = max(0, ((min(ys_all) - pad) // 8) * 8)
+    rx2 = min((w // 8) * 8, ((max(xs_all) + pad + 7) // 8) * 8)
+    ry2 = min((h // 8) * 8, ((max(ys_all) + pad + 7) // 8) * 8)
+    bw, bh = max(64, rx2 - rx1), max(64, ry2 - ry1)
+    if rx1 + bw > w:
+        rx1 = max(0, w - bw)
+    if ry1 + bh > h:
+        ry1 = max(0, h - bh)
+
+    b_px = min(12, max(4, min(bh, bw) // 8))
+    border_band = np.zeros((bh, bw), dtype=bool)
+    border_band[:b_px, :] = True
+    border_band[-b_px:, :] = True
+    border_band[:, :b_px] = True
+    border_band[:, -b_px:] = True
+
+    scale = min(1.0, 512.0 / float(max(bw, bh)))
+    inf_w = min(512, max(64, _round64_clamped(bw * scale, 512)))
+    inf_h = min(384, max(64, _round64_clamped(bh * scale, 384)))
+
+    # Group contiguous active frames so EMA never bleeds across gaps
+    runs: list[list[int]] = [[active[0]]]
+    for fi in active[1:]:
+        if fi == runs[-1][-1] + 1:
+            runs[-1].append(fi)
+        else:
+            runs.append([fi])
+
+    dis: cv2.DISOpticalFlow | None = None
+    gx: np.ndarray | None = None
+    gy: np.ndarray | None = None
+
+    for run in runs:
+        r_len = len(run)
+        orig_crops = [frames[fi][ry1 : ry1 + bh, rx1 : rx1 + bw].copy() for fi in run]
+        m_crops = [masks_by_frame[fi][ry1 : ry1 + bh, rx1 : rx1 + bw] for fi in run]
+
+        kf_pos = [0]
+        last_kf = 0
+        for p in range(1, r_len - 1):
+            mad = float(
+                np.mean(np.abs(orig_crops[p][border_band].astype(np.float32) - orig_crops[last_kf][border_band].astype(np.float32)))
+            )
+            step_ok = (p - last_kf >= 5 and mad < 2.2) or (p - last_kf >= 3 and mad >= 2.2)
+            if mad > 14.0 or step_ok or (p - last_kf >= 18):
+                kf_pos.append(p)
+                last_kf = p
+        if r_len > 1 and (r_len - 1) not in kf_pos:
+            kf_pos.append(r_len - 1)
+
+        kf_crops = [orig_crops[p] for p in kf_pos]
+        kf_masks = [(m_crops[p] > 0).astype(np.float32) for p in kf_pos]
+        rep_kf = lama.inpaint_batch(kf_crops, kf_masks, target_hw=(inf_h, inf_w), max_subbatch=8)
+        harm_kf = [
+            harmonize_inpaint_patch(orig_crops[p].astype(np.float32), rk.astype(np.float32), m_crops[p])
+            for p, rk in zip(kf_pos, rep_kf)
+        ]
+
+        interp: list[np.ndarray] = [np.empty(0, dtype=np.float32)] * r_len
+        for si, k0 in enumerate(kf_pos):
+            r0 = harm_kf[si]
+            interp[k0] = r0
+            if si == len(kf_pos) - 1:
+                continue
+            k1 = kf_pos[si + 1]
+            r1 = harm_kf[si + 1]
+            span = max(1, k1 - k0)
+            if span <= 1:
+                continue
+            kf_mad = float(
+                np.mean(np.abs(orig_crops[k1][border_band].astype(np.float32) - orig_crops[k0][border_band].astype(np.float32)))
+            )
+            if kf_mad < 2.2:
+                for kk in range(k0 + 1, k1):
+                    w1 = (kk - k0) / float(span)
+                    interp[kk] = r0 * (1.0 - w1) + r1 * w1
+                continue
+            if dis is None:
+                dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+                gx, gy = np.meshgrid(np.arange(bw, dtype=np.float32), np.arange(bh, dtype=np.float32))
+            fw, fh = max(64, bw // 2), max(64, bh // 2)
+            g0 = cv2.resize(cv2.cvtColor(np.clip(r0, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+            g1 = cv2.resize(cv2.cvtColor(np.clip(r1, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+            fl_f = cv2.resize(dis.calc(g0, g1, None), (bw, bh), interpolation=cv2.INTER_LINEAR)
+            fl_b = cv2.resize(dis.calc(g1, g0, None), (bw, bh), interpolation=cv2.INTER_LINEAR)
+            sx, sy = float(bw) / float(fw), float(bh) / float(fh)
+            fl_f[:, :, 0] *= sx; fl_f[:, :, 1] *= sy
+            fl_b[:, :, 0] *= sx; fl_b[:, :, 1] *= sy
+            assert gx is not None and gy is not None
+            for kk in range(k0 + 1, k1):
+                w1 = (kk - k0) / float(span)
+                w0_i = cv2.remap(r0, gx - w1 * fl_f[:, :, 0], gy - w1 * fl_f[:, :, 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                w1_i = cv2.remap(r1, gx - (1.0 - w1) * fl_b[:, :, 0], gy - (1.0 - w1) * fl_b[:, :, 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                interp[kk] = harmonize_inpaint_patch(orig_crops[kk].astype(np.float32), (1.0 - w1) * w0_i + w1 * w1_i, m_crops[kk])
+
+        prev_raw: np.ndarray | None = None
+        prev_ema: np.ndarray | None = None
+        for p, fi in enumerate(run):
+            cur_raw = orig_crops[p].astype(np.float32)
+            rep = interp[p]
+            if prev_raw is not None and prev_ema is not None:
+                bm = float(np.mean(np.abs(cur_raw[border_band] - prev_raw[border_band])))
+                if bm > 22.0:
+                    prev_raw = prev_ema = None
+                elif bm < 1.8:
+                    rep = 0.80 * prev_ema + 0.20 * rep
+                elif bm < 4.5:
+                    rep = 0.55 * prev_ema + 0.45 * rep
+            prev_raw = cur_raw
+            prev_ema = rep
+            fth = cv2.GaussianBlur((m_crops[p] > 0).astype(np.float32), (11, 11), 2.5)
+            fth = np.clip(np.maximum(fth, (m_crops[p] > 0).astype(np.float32) * 0.94), 0.0, 1.0)
+            f3 = fth[:, :, None]
+            frames[fi][ry1 : ry1 + bh, rx1 : rx1 + bw] = np.clip(rep * f3 + cur_raw * (1.0 - f3), 0, 255).astype(np.uint8)
+    return len(active)
+
+
+def remove_inscene_props_vlm(
+    clean_path: Path,
+    info: VideoInfo,
+    work_dir: Path,
+    *,
+    brand_desc: str | None = None,
+    explicit_shots: list[tuple[int, int]] | None = None,
+    top_ignore_frac: float = 0.08,
+    hw: bool = True,
+) -> dict:
+    """v3 pipeline: Gemini Flash shot discovery -> SAM 2.1 Tiny MPS tracking -> graded LaMa / Nano Banana repair."""
+    import shutil
+
+    from vidclean.sam2_tracker import track_detections_sam2
+    from vidclean.ui_restore import restore_ui_overlap_clip
+    from vidclean.vlm_detect import HUANGGUO_BRAND_DESC, detect_shot_anchors_vlm, discover_brand_shots_vlm
+
+    t0 = time.time()
+    eff_desc = brand_desc or HUANGGUO_BRAND_DESC
+    if explicit_shots is not None:
+        shots = list(explicit_shots)
+        flagged_shots = list(explicit_shots)
+    else:
+        shots = detect_shots(clean_path)
+        if not shots:
+            return {"shots_total": 0, "prop_shots": 0, "patched_frames": 0, "elapsed_s": 0.0}
+        flagged_map = discover_brand_shots_vlm(clean_path, shots, brand_desc=eff_desc)
+        flagged_shots = [shots[si] for si in sorted(flagged_map)]
+    if not flagged_shots:
+        return {"shots_total": len(shots), "prop_shots": 0, "patched_frames": 0, "elapsed_s": round(time.time() - t0, 2)}
+
+    chunk_dir = work_dir / f"vlm_chunks_{clean_path.stem}"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    lama = _BatchedLamaMPS(target_hw=(256, 384))
+    cap = cv2.VideoCapture(str(clean_path))
+    chunk_spans: list[tuple[int, int, Path]] = []
+    shot_summaries: list[dict] = []
+    patched_frames = 0
+
+    for si, (a, b) in enumerate(flagged_shots):
+        chunk_mp4 = chunk_dir / f"{a:06d}_{b:06d}.mp4"
+        if chunk_mp4.exists() and chunk_mp4.stat().st_size > 1000:
+            chunk_spans.append((a, b, chunk_mp4))
+            patched_frames += b - a
+            shot_summaries.append({"start": a, "end": b, "resumed": True})
+            print(f"  - vlm shot {si + 1}/{len(flagged_shots)} f={a}..{b}: resumed cached chunk", flush=True)
+            continue
+        cap.set(cv2.CAP_PROP_POS_FRAMES, a)
+        frames: list[np.ndarray] = []
+        for _ in range(b - a):
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            frames.append(fr)
+        if not frames:
+            continue
+        anchors = detect_shot_anchors_vlm(frames, brand_desc=eff_desc, anchor_stride=24, ignore_top_frac=top_ignore_frac)
+        if not anchors:
+            del frames
+            continue
+        pms = _compute_shot_person_masks(frames, step=2)
+        tracked = track_detections_sam2(frames, anchors, person_masks=pms)
+        if not tracked:
+            del frames, pms
+            continue
+
+        ui_tracks = [tm for tm in tracked if tm.category == "ui_overlap"]
+        reg_tracks = [tm for tm in tracked if tm.category != "ui_overlap"]
+        n_pf = 0
+        cats: list[str] = []
+        for tm in reg_tracks:
+            cnt = _inpaint_sam2_masks(lama, frames, tm.masks)
+            if cnt > 0:
+                n_pf = max(n_pf, cnt)
+                cats.append(tm.category)
+        if ui_tracks:
+            ui_masks = [np.zeros(frames[0].shape[:2], dtype=np.uint8) for _ in frames]
+            for tm in ui_tracks:
+                for fi, m_u8 in tm.masks.items():
+                    ui_masks[fi] = np.maximum(ui_masks[fi], m_u8)
+            try:
+                cnt_ui, mdl_ui = restore_ui_overlap_clip(frames, ui_masks, kf_step=6)
+                n_pf = max(n_pf, cnt_ui)
+                cats.append(f"ui_overlap({mdl_ui})")
+            except Exception as exc:
+                print(f"  - WARN ui_restore failed on f={a}..{b} ({exc}); using LaMa fallback", flush=True)
+                for tm in ui_tracks:
+                    n_pf = max(n_pf, _inpaint_sam2_masks(lama, frames, tm.masks))
+                    cats.append("ui_overlap(lama_fb)")
+        if n_pf > 0:
+            _write_shot_chunk(frames, info, chunk_mp4)
+            chunk_spans.append((a, a + len(frames), chunk_mp4))
+            patched_frames += len(frames)
+            shot_summaries.append({"start": a, "end": a + len(frames), "tracks": len(tracked), "cats": sorted(set(cats))})
+            print(f"  - vlm shot {si + 1}/{len(flagged_shots)} f={a}..{b} ({len(frames)}f): {len(tracked)} track(s), cats={sorted(set(cats))}", flush=True)
+        del frames, pms, tracked
+        _clear_mps()
+    cap.release()
+    del lama
+    _clear_mps()
+
+    if not chunk_spans:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
+        return {"shots_total": len(shots), "prop_shots": len(flagged_shots), "patched_frames": 0, "elapsed_s": round(time.time() - t0, 2)}
+
+    tmp = work_dir / f"{clean_path.stem}.vlm_tmp.mp4"
+    _stream_replace_prop_chunks(clean_path, info, chunk_spans, tmp, hw=hw)
+    tmp.replace(clean_path)
+    shutil.rmtree(chunk_dir, ignore_errors=True)
+    elapsed = round(time.time() - t0, 2)
+    print(f"[vidclean:vlm_prop] Cleaned {patched_frames} frame(s) across {len(shot_summaries)} shot(s) in {elapsed:.1f}s")
+    return {
+        "shots_total": len(shots),
+        "prop_shots": len(shot_summaries),
+        "patched_frames": patched_frames,
+        "shots": shot_summaries,
+        "elapsed_s": elapsed,
+    }

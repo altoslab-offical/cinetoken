@@ -312,8 +312,10 @@ def calibrate_bumper_masks_multi(
         m = cv2.bitwise_or(m_static, m_dot)
         masks.append(m)
 
-    # Light temporal ±1 union ONLY on small dot/swirl frames + tight dilation/hole-fill
+    # Exit-envelope lock: OR the first 3 and last 3 active frames with the dilated union of all active masks
+    # so entry/exit leaf/edge bounces (e.g. f=117 lace bumper exit) can never escape the mask!
     k17 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    k21 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
     out_masks: list[np.ndarray] = []
     for dt in range(len(masks)):
         m = masks[dt]
@@ -326,6 +328,16 @@ def calibrate_bumper_masks_multi(
         if np.any(m):
             m = cv2.dilate(_fill_holes(m) if int((m > 0).sum()) < 25000 else m, k17)
         out_masks.append(m)
+
+    active_dts = [dt for dt, m in enumerate(out_masks) if np.any(m)]
+    if active_dts:
+        union_all = np.zeros((bh, bw), dtype=np.uint8)
+        for dt in active_dts:
+            union_all = cv2.bitwise_or(union_all, out_masks[dt])
+        max_env = cv2.dilate(union_all, k21)
+        edge_dts = set(active_dts[:3]) | set(active_dts[-3:])
+        for dt in edge_dts:
+            out_masks[dt] = cv2.bitwise_or(out_masks[dt], max_env)
     return out_masks
 
 
@@ -393,9 +405,15 @@ def _inpaint_window_outside_in(
             i0, i1 = sa + c0, sa + c1
             c_len = i1 - i0
             if use_stride2 and c_len >= 5:
-                kf = list(range(0, c_len, 2))
-                if kf[-1] != c_len - 1:
-                    kf.append(c_len - 1)
+                kf_set = set(range(0, c_len, 2))
+                kf_set.add(c_len - 1)
+                # Always include exact first & last active masked frames so exit frame (e.g. f=117)
+                # is directly inpainted by ProPainter and never optical-flow blurred!
+                active_c = [k for k in range(c_len) if np.any(ms_work[i0 + k])]
+                if active_c:
+                    kf_set.add(active_c[0])
+                    kf_set.add(active_c[-1])
+                kf = sorted(kf_set)
             else:
                 kf = list(range(c_len))
 
@@ -439,6 +457,7 @@ def _inpaint_window_outside_in(
                 p = i0 + ii
                 m_u8 = ms_work[p]
                 if not np.any(m_u8):
+                    # Clean passthrough: never blend bumper residuals into clean frames (e.g. f=118)
                     continue
                 orig_c = frames[p][by1:by2, bx1:bx2]
                 rep_h = reps[ii]
@@ -556,7 +575,29 @@ def remove_center_bumpers(
         if not frames:
             continue
         if multi_masks is not None:
-            masks = [multi_masks[ro] if 0 <= ro < len(multi_masks) else np.zeros((roi[3] - roi[1], roi[2] - roi[0]), dtype=np.uint8) for ro in rel_offsets[: len(frames)]]
+            bx1, by1, bx2, by2 = roi
+            masks = []
+            # Guard against 1-5f periodic phase shifts strictly inside inner center zone (never touch corner banners)
+            iy1 = max(by1, int(info.height * 0.25)) - by1
+            iy2 = min(by2, int(info.height * 0.78)) - by1
+            ix1 = max(bx1, int(info.width * 0.18)) - bx1
+            ix2 = min(bx2, int(info.width * 0.82)) - bx1
+            k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+            for fr_i, ro in zip(frames, rel_offsets[: len(frames)]):
+                base_m = (
+                    multi_masks[ro].copy()
+                    if 0 <= ro < len(multi_masks)
+                    else np.zeros((by2 - by1, bx2 - bx1), dtype=np.uint8)
+                )
+                if iy2 > iy1 and ix2 > ix1:
+                    inner = fr_i[by1 + iy1 : by1 + iy2, bx1 + ix1 : bx1 + ix2]
+                    yg = _yg_mask(inner, s_y=185, v_y=195, s_g=140, v_g=115)
+                    yg = cv2.morphologyEx(yg, cv2.MORPH_OPEN, k_open)
+                    if int(cv2.countNonZero(yg)) >= 450:
+                        yg_d = cv2.dilate(yg, k_dil)
+                        base_m[iy1:iy2, ix1:ix2] = np.maximum(base_m[iy1:iy2, ix1:ix2], yg_d)
+                masks.append(base_m)
         else:
             masks = calibrate_bumper_masks_single(frames, roi)
         if len(frames) == 1 and np.any(masks[0]):

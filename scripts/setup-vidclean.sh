@@ -13,24 +13,30 @@ if [ ! -f "$VC_DIR/pyproject.toml" ]; then
   exit 1
 fi
 
-echo "[1/3] Creating isolated Python 3.12 environment at $VENV_DIR ..."
+echo "[1/4] Creating isolated Python 3.12 environment at $VENV_DIR ..."
 if command -v uv >/dev/null 2>&1; then
   uv venv --python 3.12 "$VENV_DIR"
   uv pip install --python "$VENV_DIR/bin/python" -e "$VC_DIR[ai]"
+  SAM2_BUILD_CUDA=0 uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation "git+https://github.com/facebookresearch/sam2.git"
 else
   PYBIN="$(command -v python3.12 || command -v python3)"
   "$PYBIN" -m venv "$VENV_DIR"
   "$VENV_DIR/bin/pip" install --upgrade pip
   "$VENV_DIR/bin/pip" install -e "$VC_DIR[ai]"
+  SAM2_BUILD_CUDA=0 "$VENV_DIR/bin/pip" install --no-build-isolation "git+https://github.com/facebookresearch/sam2.git"
 fi
 
-echo "[2/3] Downloading ProPainter & LaMa weights to ~/.cache/vidclean ..."
+echo "[2/4] Downloading ProPainter & LaMa weights to ~/.cache/vidclean ..."
 "$VENV_DIR/bin/vidclean" setup-ai
 
-echo "[3/3] Checking CineToken bridge status ..."
+echo "[3/4] Downloading SAM 2.1 Tiny checkpoint (149 MB, Apple Silicon MPS) ..."
+"$VENV_DIR/bin/python" -c "from vidclean.sam2_tracker import ensure_sam2_checkpoint; print('SAM2 ready:', ensure_sam2_checkpoint())"
+
+echo "[4/4] Checking CineToken bridge status (NO external Gemini API key required for Antigravity native mode) ..."
 if [ -x "$ROOT/.venv/bin/ct" ]; then
   "$ROOT/.venv/bin/ct" clean --doctor
 else
   echo "Main CineToken .venv not found yet. Once installed, verify with: .venv/bin/ct clean --doctor"
 fi
-echo "Done. Optional override: export CINETOKEN_VIDCLEAN_PYTHON=$VENV_DIR/bin/python"
+echo "Done. Optional headless API mode: export GEMINI_API_KEY=... (NOT required inside Antigravity)."
+echo "Optional override: export CINETOKEN_VIDCLEAN_PYTHON=$VENV_DIR/bin/python"

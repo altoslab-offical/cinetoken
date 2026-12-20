@@ -184,6 +184,9 @@ def _run_dual_branch(
     hw: bool,
     start_time: float,
     duration_limit: float | None,
+    *,
+    use_vlm: bool = False,
+    brand_desc: str | None = None,
 ) -> tuple[str, dict, dict | None]:
     sprites, traj = calibrate_and_track(src, info, banners, work_dir=work_dir)
     max_alpha = max((float(sp.alpha.max()) for sp in sprites.values()), default=0.0)
@@ -207,7 +210,19 @@ def _run_dual_branch(
     )
     if quality == "invisible":
         remove_center_bumpers(src, dst, info, work_dir, start_time=start_time, duration_limit=duration_limit)
-        remove_inscene_props(dst, info, work_dir)
+        if use_vlm:
+            from vidclean.prop_clean import remove_inscene_props_vlm
+            from vidclean.vlm_detect import HUANGGUO_BRAND_DESC
+
+            remove_inscene_props_vlm(
+                dst,
+                info,
+                work_dir,
+                brand_desc=brand_desc or HUANGGUO_BRAND_DESC,
+                hw=hw or True,
+            )
+        else:
+            remove_inscene_props(dst, info, work_dir)
     return logo_mode, sprites, traj
 
 
@@ -274,6 +289,8 @@ def clean_video_invisible(
     quality: str = "invisible",
     rois: list[ROIBox] | None = None,
     brands: list[str] | None = None,
+    brand_desc: str | None = None,
+    vlm: str = "auto",
     work_dir: Path | None = None,
     verify: bool = True,
     verify_sheet: Path | None = None,
@@ -282,8 +299,13 @@ def clean_video_invisible(
     duration_limit: float | None = None,
     hw: bool = False,
 ) -> dict:
-    """Run Video 12 v3 invisible-grade watermark removal + optional QA verification in one call."""
+    """Run invisible-grade watermark removal (optional Gemini VLM + SAM 2.1 Tiny) + mandatory QA."""
+    from vidclean.vlm_detect import HUANGGUO_BRAND_DESC, gemini_api_available
+
     _ = brands
+    use_vlm = (vlm == "on") or (vlm == "auto" and gemini_api_available() and quality == "invisible")
+    agent_vlm = (vlm == "agent") or (vlm == "auto" and not gemini_api_available() and quality == "invisible")
+    eff_brand_desc = brand_desc or HUANGGUO_BRAND_DESC
     t0 = time.time()
     src = src.expanduser().resolve()
     dst = dst.expanduser().resolve()
@@ -306,7 +328,17 @@ def clean_video_invisible(
     if mode == "dual" or (mode == "auto" and banners):
         engine = "tracked_dual"
         logo_mode, sprites, traj = _run_dual_branch(
-            src, dst, info, wdir, banners, quality, hw, start_time, duration_limit
+            src,
+            dst,
+            info,
+            wdir,
+            banners,
+            quality,
+            hw,
+            start_time,
+            duration_limit,
+            use_vlm=use_vlm,
+            brand_desc=eff_brand_desc,
         )
     else:
         if not active_rois:
@@ -351,6 +383,20 @@ def clean_video_invisible(
                 or dual_m["flicker_pass"] is False
             ):
                 verdict = "FAIL"
+        if use_vlm:
+            from vidclean.vlm_audit import run_vlm_rework_loop
+
+            vlm_rep = run_vlm_rework_loop(
+                dst,
+                src,
+                clean_info,
+                wdir,
+                brand_desc=eff_brand_desc,
+                hw=hw or True,
+            )
+            metrics["vlm_audit"] = vlm_rep
+            if not vlm_rep.get("passed", False):
+                verdict = "FAIL"
         built = _build_verify_sheet(src, dst, sheet_path, start_time=start_time, banners=banners, rois=active_rois)
         out_sheet = str(built) if built.exists() else None
 
@@ -359,12 +405,19 @@ def clean_video_invisible(
         "engine": engine,
         "logo_mode": logo_mode,
         "quality": quality,
+        "vlm_mode": "api" if use_vlm else ("agent" if agent_vlm else "off"),
         "elapsed_s": round(time.time() - t0, 2),
         "input": str(src),
         "output": str(dst),
         "verify_sheet": out_sheet,
         "metrics": metrics,
     }
+    if agent_vlm:
+        result["next_step"] = "agent_sheets"
+        result["next_cmds"] = [
+            f"vidclean sheets {dst} --mode discover --out-dir {wdir / 'discover'} --json",
+            f"vidclean sheets {dst} --mode audit --fps 1.0 --out-dir {wdir / 'audit'} --json",
+        ]
     if report_json is not None:
         rpath = report_json.expanduser().resolve()
         rpath.parent.mkdir(parents=True, exist_ok=True)
