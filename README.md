@@ -1,11 +1,11 @@
 <p align="center"><img src="brand/logo-light.png" alt="CineToken" height="96"></p>
 
-# CineToken v1.8 (with Zero-API Antigravity-Native v3 Watermark Removal)
+# CineToken v1.8 (with Zero-API Antigravity-Native v3.1 Watermark Removal)
 
 **Text in, finished video out.**
 
-給 AI 用的剪輯編譯器 + **內建 v3 零漏檢無痕去浮水印引擎（`ct clean` / `vidclean`）**：
-- **預設免外部 API 金鑰（Antigravity 原生模式）**：直接用 Antigravity 內建視覺（平行 `Gemini Helium` 接觸表掃描與盲審）＋ 內建 Nano Banana（`ui-export` / `ui-apply` 修復蓋到字幕/對話框的 UI）＋ 本地 **SAM 2.1 Tiny (MPS)** 逐幀追蹤 ＋ 本地 **ProPainter / LaMa + DIS + EMA**。
+給 AI 用的剪輯編譯器 + **內建 v3.1 零漏檢、非破壞性無痕去浮水印引擎（`ct clean` / `vidclean`）**：
+- **預設免外部 API 金鑰（Antigravity 原生模式）**：一次看片標註所有目標 → 非破壞性 `CRF 10` disjoint patch chunks（絕不重編底片）→ **1:1 原解析度 `BEFORE | AFTER` 放大審核 + 全片 `1fps` 盲審** → 單次 **BT.709 `libx264 -crf 15`** 封裝 ＋ `verify_fidelity` 硬關卡（`PSNR ≥ 40 dB` / `SSIM ≥ 0.98` / `BGR drift ≤ 1.5`）。
 - **選配無人值守 API 模式**：設定 `GEMINI_API_KEY` 後可加 `--vlm on` 全自動 CLI 執行。
 
 - **AI Agent 入口（必讀）**：[AGENTS.md](AGENTS.md)（短合約：省 Token 紀律、硬體鎖、驗收標準）
@@ -30,31 +30,33 @@ bash scripts/setup-vidclean.sh
 .venv/bin/ct clean --doctor                               # 確認 ok: True（ProPainter + LaMa 就緒）
 ```
 
-## 去浮水印（v3 零 API 原生工作流）
+## 去浮水印（v3.1 非破壞性四階段工作流，零 API、零畫質劣化）
 
 ```bash
 # 0. 健康檢查（確認 ProPainter + LaMa + SAM 2.1 Tiny 就緒，zero_api_mode: true）
 .venv/bin/ct clean --doctor
 
-# 1. 本地 Stage 1+2B（靜態角標 + 漂浮浮水印 + 週期動畫轉場）
-tools/vidclean/.venv/bin/vidclean clean input.mp4 --out work.mp4 --vlm agent --hw --json
+# 1. Phase 1 (底片 + 一次掃描)：建立乾淨底片（精確 BT.709 / libx264 CRF 15）並匯出接觸表
+tools/vidclean/.venv/bin/vidclean clean input.mp4 --out base.mp4 --vlm agent --json
+tools/vidclean/.venv/bin/vidclean plan-sheets base.mp4 --out-dir _work/discover --json
 
-# 2. 產生全片 discover 接觸表 -> 派 3-4 個平行視覺子代理（Gemini Helium）找出含品牌鏡頭
-tools/vidclean/.venv/bin/vidclean sheets work.mp4 --mode discover --out-dir _work/discover --json
+# 2. Phase 2 (非破壞性 Patch Layer)：依 edit_plan.json 輸出 disjoint CRF 10 chunk（絕不重編 base.mp4）
+#    支援 sam2 / solid_lama / bumper_propainter / ref_transplant（含 ref_image PNG）
+tools/vidclean/.venv/bin/vidclean render-patches base.mp4 --plan edit_plan.json --patch-dir _work/patches --json
 
-# 3. 對標記鏡頭產生 0-1000 座標格錨點幀 -> 子代理回傳 boxes.json
-tools/vidclean/.venv/bin/vidclean sheets work.mp4 --mode anchors --shots "1016:1083,3024:3101" --stride 48 --grid --out-dir _work/anchors --json
+# 3. Phase 3 (雙軌零漏檢審核，免重編全片)：
+#    Suite A = 每個修補鏡頭 3 幀 1:1 原解析度 BEFORE|AFTER 放大圖（專抓 20px 灰尾與微殘影）
+#    Suite B = 全片 1fps 4x4 總掃描表（派 4 路平行視覺子代理盲審，有缺陷只重渲該 span）
+tools/vidclean/.venv/bin/vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit --fps 1.0 --json
+# 若某段需局部重修（秒級完成）：
+tools/vidclean/.venv/bin/vidclean render-patches base.mp4 --plan edit_plan.json --patch-dir _work/patches --only-shots "3024:3101" --extra-dilate 12 --json
 
-# 4. 本地 SAM 2.1 Tiny (MPS) 逐幀追蹤 + 類別安全擴張 + 前景手/臉保護 + LaMa/DIS/EMA
-tools/vidclean/.venv/bin/vidclean sam2-apply work.mp4 --boxes _work/boxes.json --out work.mp4 --hw --json
-
-# 5. （僅當浮水印蓋到劇情 UI 對話框）匯出 16:9 關鍵幀 -> Antigravity 內建 Nano Banana 修圖 -> 寫回
-tools/vidclean/.venv/bin/vidclean ui-export work.mp4 --start 5445 --end 5525 --roi 460,330,1040,370 --out-dir _work/ui --json
-tools/vidclean/.venv/bin/vidclean ui-apply work.mp4 --manifest _work/ui/ui_manifest.json --edited-dir _work/ui_edited --out work.mp4 --hw --json
-
-# 6. 強制全片 1fps 盲審（派 4 個平行視覺子代理審查，有任何殘留就 --extra-dilate 12 重修直到 0 缺陷）
-tools/vidclean/.venv/bin/vidclean sheets work.mp4 --mode audit --fps 1.0 --out-dir _work/audit --json
+# 4. Phase 4 (單次封裝 + 自動保真硬關卡)：單次 BT.709 CRF 15 接合 + verify_fidelity 驗證
+tools/vidclean/.venv/bin/vidclean finalize base.mp4 --patch-dir _work/patches --out final_clean.mp4 --raw-ref input.mp4 --json
 ```
+
+> 舊版單次 CLI 流程（`sheets --mode anchors --grid` / `sam2-apply` / `ui-export` / `ui-apply`）完整保留向下相容。
+> 實測（1080p 9m08s 影片）：從舊版多次重編的 `PSNR 17.82 dB / SSIM 0.6938 / BGR -28.5` 提升至 **`PSNR 46.05 dB / SSIM 0.9860 / BGR drift 0.56`**（4/4 BT.709 色彩標籤齊全）。
 
 > **選配無人值守 CLI 模式**：非 Antigravity 環境若想一鍵全自動，可 `uv pip install -e "tools/vidclean[ai,vlm-api]"`、`export GEMINI_API_KEY=...` 並改用 `--vlm on`。
 > 完整細節見 [AGENTS.md](AGENTS.md) 與 [docs/AI_AGENT_GUIDE.md](docs/AI_AGENT_GUIDE.md)。

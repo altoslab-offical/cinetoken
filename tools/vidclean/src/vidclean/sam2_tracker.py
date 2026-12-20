@@ -87,6 +87,124 @@ def _sample_points_in_mask(mask_u8: np.ndarray, max_pts: int = 4) -> np.ndarray:
     return np.stack([xs[idxs], ys[idxs]], axis=1).astype(np.float32)
 
 
+def _strict_non_pink_hand_mask(frame_bgr: np.ndarray, person_mask: np.ndarray) -> np.ndarray:
+    """Protect true warm-tan hands/fingers while excluding pink door surfaces and yellow/green brand cores."""
+    base = _get_true_hand_skin_mask(frame_bgr, person_mask)
+    if not np.any(base):
+        return base
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    ycrcb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2YCrCb)
+    hh, ss = hsv[:, :, 0], hsv[:, :, 1]
+    cr = ycrcb[:, :, 1]
+    warm_tan = (hh >= 6) & (hh <= 21) & (ss >= 35) & (ss <= 135) & (cr >= 133) & (cr <= 170)
+    pink_door = (hh >= 152) | (hh <= 5)
+    logo_core = (hh >= 18) & (hh <= 88) & (ss >= 115)
+    keep = (base > 0) & warm_tan & (~pink_door) & (~logo_core)
+    return np.where(keep, 255, 0).astype(np.uint8)
+
+
+def _brand_yg_union(frame_bgr: np.ndarray, box: tuple[int, int, int, int], category: BrandCategory) -> np.ndarray:
+    """Return bright yellow/green brand core mask inside `box` (with wider horizontal sweep for shirts)."""
+    h, w = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = box
+    bw, bh = max(8, x2 - x1), max(8, y2 - y1)
+    pad_x = max(8, int(round(0.12 * bw)))
+    pad_y = max(8, int(round(0.12 * bh)))
+    if category == "shirt":
+        sx1 = max(0, x1 - min(140, int(round(1.3 * bh))))
+        sx2 = min(w, x2 + min(140, int(round(1.0 * bh))))
+    else:
+        sx1, sx2 = max(0, x1 - pad_x), min(w, x2 + pad_x)
+    sy1, sy2 = max(0, y1 - pad_y), min(h, y2 + pad_y)
+    sub = frame_bgr[sy1:sy2, sx1:sx2]
+    out = np.zeros((h, w), dtype=np.uint8)
+    if sub.size == 0:
+        return out
+    hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+    hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    yellow = (hh >= 14) & (hh <= 42) & (ss >= 80) & (vv >= 75)
+    green = (hh >= 35) & (hh <= 88) & (ss >= 65) & (vv >= 55)
+    yg = np.where(yellow | green, 255, 0).astype(np.uint8)
+    yg = cv2.morphologyEx(yg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    out[sy1:sy2, sx1:sx2] = yg
+    return out
+
+
+def _pick_best_sam_mask(masks_p: np.ndarray, scores_p: np.ndarray, box_area: int) -> tuple[np.ndarray, float]:
+    """Pick highest-scoring mask from `multimask_output=True` within `[0.06, 0.92] * box_area`."""
+    lo, hi = 0.06 * box_area, 0.92 * box_area
+    best_i, best_sc = -1, -1.0
+    for i in range(len(masks_p)):
+        area = int(np.count_nonzero(masks_p[i] > 0.0))
+        sc = float(scores_p[i])
+        if lo <= area <= hi and sc > best_sc:
+            best_i, best_sc = i, sc
+    if best_i < 0:
+        best_i = int(np.argmax(scores_p))
+        best_sc = float(scores_p[best_i])
+    return (masks_p[best_i] > 0.0).astype(np.uint8) * 255, best_sc
+
+
+def _build_shirt_anomaly_mask(frame_bgr: np.ndarray, mask_u8: np.ndarray, extra_dilate: int = 0) -> np.ndarray:
+    """Grow a shirt badge mask over adjacent gray/metallic tails WITHOUT flooding dark straps/skin/subtitles."""
+    h, w = frame_bgr.shape[:2]
+    core = cv2.morphologyEx(mask_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    ys, xs = np.where(core > 0)
+    if len(xs) == 0:
+        return np.zeros((h, w), dtype=np.uint8)
+    y1, y2, x1, x2 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+    bh = max(12, y2 - y1)
+    core_area = int(cv2.countNonZero(core))
+    ext_x1 = max(0, x1 - min(40, int(round(0.35 * bh))))
+    ext_x2 = min(w, x2 + min(240, int(round(1.85 * bh))))
+    pad_y = min(14, max(4, int(round(0.15 * bh))))
+    ry1, ry2 = max(0, y1 - pad_y), min(h, y2 + pad_y)
+
+    roi_bgr = frame_bgr[ry1:ry2, ext_x1:ext_x2]
+    roi_hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+    roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    bright_fabric = roi_gray[(roi_hsv[:, :, 1] <= 32) & (roi_gray >= 115.0)]
+    if bright_fabric.size < 64:
+        k = 15 + extra_dilate
+        return cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k | 1, k | 1)))
+
+    ref_lum = float(np.percentile(bright_fabric, 85))
+    on_light_shirt = roi_gray >= (ref_lum - 85.0)
+    anomaly = ((roi_hsv[:, :, 1] > 32) | (np.abs(roi_gray - ref_lum) > 14.0)) & on_light_shirt
+
+    # Exclude bottom-zone crisp white subtitles with black outlines
+    if ry2 > int(0.76 * h):
+        sub_y0 = max(0, int(0.76 * h) - ry1)
+        near_black = cv2.dilate((roi_gray < 35.0).astype(np.uint8) * 255, np.ones((7, 7), np.uint8)) > 0
+        is_sub = (roi_gray > 225.0) & near_black
+        sub_mask = np.zeros_like(anomaly)
+        sub_mask[sub_y0:, :] = is_sub[sub_y0:, :]
+        anomaly &= ~sub_mask
+
+    sub_core = core[ry1:ry2, ext_x1:ext_x2] > 0
+    cand = np.where(sub_core | anomaly, 255, 0).astype(np.uint8)
+    near_core = cv2.dilate(sub_core.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (49, 49))) > 0
+
+    max_comp_area = max(2200, int(round(2.2 * core_area)))
+    max_comp_w = max(220, int(round(3.2 * bh)))
+    n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(cand)
+    keep = np.where(sub_core, 255, 0).astype(np.uint8)
+    for lid in range(1, n_lbl):
+        comp_area = int(stats[lid, cv2.CC_STAT_AREA])
+        comp_w = int(stats[lid, cv2.CC_STAT_WIDTH])
+        if comp_area > max_comp_area or comp_w > max_comp_w:
+            continue
+        comp = lbls == lid
+        if np.any(comp & near_core):
+            keep[comp] = 255
+
+    keep = cv2.morphologyEx(keep, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    out = np.zeros((h, w), dtype=np.uint8)
+    out[ry1:ry2, ext_x1:ext_x2] = keep
+    k = 13 + extra_dilate
+    return cv2.dilate(out, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k | 1, k | 1)))
+
+
 def _apply_category_margin(
     frame_bgr: np.ndarray,
     mask_u8: np.ndarray,
@@ -103,27 +221,20 @@ def _apply_category_margin(
         return np.zeros((h, w), dtype=np.uint8)
 
     if category == "wall":
-        # Union adjacent warm yellow halo pixels within 40px of wall logo (kills left semicircle rim!)
-        near = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (79, 79))) > 0
+        # Union adjacent warm yellow halo (45px) AND blurred dark brand text (24px) near wall logo
+        near = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (91, 91))) > 0
         hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
         warm = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 34) & (hsv[:, :, 1] > 88) & (hsv[:, :, 2] > 65)
-        m = np.where((m > 0) | (near & warm), 255, 0).astype(np.uint8)
+        near_dark = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (49, 49))) > 0
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        bg_vals = gray[near_dark & (m == 0)]
+        bg_p75 = float(np.percentile(bg_vals, 75)) if bg_vals.size >= 32 else 140.0
+        dark_txt = near_dark & (gray < (bg_p75 - 20.0))
+        m = np.where((m > 0) | (near & warm) | dark_txt, 255, 0).astype(np.uint8)
         k = 25 + extra_dilate
         m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k | 1, k | 1)))
     elif category == "shirt":
-        # Extend rightward 0.35*bh to eliminate gray/metallic brand text tail on white shirts!
-        ys, xs = np.where(m > 0)
-        y1, y2, x1, x2 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
-        bh = max(12, y2 - y1)
-        ext_x2 = min(w, x2 + int(round(0.35 * bh)))
-        # Capture any non-white cloth smudge inside extended strip
-        roi_hsv = cv2.cvtColor(frame_bgr[y1:y2, x1:ext_x2], cv2.COLOR_BGR2HSV)
-        roi_gray = cv2.cvtColor(frame_bgr[y1:y2, x1:ext_x2], cv2.COLOR_BGR2GRAY).astype(np.float32)
-        b_med = float(np.median(frame_bgr[max(0, y1 - 8) : min(h, y2 + 8), max(0, x1 - 8) : min(w, ext_x2 + 8)].mean(axis=2)))
-        smudge = (roi_hsv[:, :, 1] > 38) | (np.abs(roi_gray - b_med) > 20.0)
-        m[y1:y2, x1:ext_x2] = np.where((m[y1:y2, x1:ext_x2] > 0) | smudge, 255, 0).astype(np.uint8)
-        k = 19 + extra_dilate
-        m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k | 1, k | 1)))
+        m = _build_shirt_anomaly_mask(frame_bgr, m, extra_dilate=extra_dilate)
     elif category == "door":
         # Close + convex hull inside pink door panel to guarantee 0 bottom URL slivers
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
@@ -339,7 +450,7 @@ def _postprocess_obj_masks(
             if cat == "door":
                 if fi not in hand_cache:
                     pm_i = person_masks[fi] if (person_masks is not None and fi < len(person_masks)) else np.full((h, w), 255, dtype=np.uint8)
-                    hand_cache[fi] = _get_true_hand_skin_mask(frames[fi], pm_i)
+                    hand_cache[fi] = _strict_non_pink_hand_mask(frames[fi], pm_i)
                 hm = hand_cache[fi]
             elif cat in ("wall", "shirt") and has_fg:
                 if fi not in face_cache:
@@ -380,7 +491,10 @@ def track_detections_sam2_fast(
     grays_q = [cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (qw, qh), interpolation=cv2.INTER_AREA) for fr in frames]
     obj_boxes = {oid: _build_obj_boxes(frames, items, grays_q, dis, w, h) for oid, items in by_oid.items()}
 
+    has_shirt = any(v[0] == "shirt" for v in obj_meta.values())
     stride = fg_stride if any(v[1] for v in obj_meta.values()) else kf_stride
+    if has_shirt:
+        stride = min(stride, 3)
     kfs = sorted({0, n - 1} | set(range(0, n, max(1, stride))) | {fi for fi, _ in anchors})
     pred = _get_image_predictor()
     kf_masks: dict[int, dict[int, np.ndarray]] = {oid: {} for oid in obj_meta}
@@ -396,19 +510,23 @@ def track_detections_sam2_fast(
                 pts_neg, labels = None, None
                 if has_fg and cat in ("door", "wall"):
                     pm_i = person_masks[kf] if (person_masks is not None and kf < len(person_masks)) else np.zeros((h, w), dtype=np.uint8)
-                    fg_i = _get_true_hand_skin_mask(frames[kf], pm_i) if cat == "door" else _get_face_hair_mask(frames[kf])
+                    fg_i = _strict_non_pink_hand_mask(frames[kf], pm_i) if cat == "door" else _get_face_hair_mask(frames[kf])
                     sub_fg = np.zeros_like(fg_i)
                     sub_fg[y1:y2, x1:x2] = fg_i[y1:y2, x1:x2]
                     pts_raw = _sample_points_in_mask(sub_fg, max_pts=4)
                     if len(pts_raw) > 0:
                         pts_neg, labels = pts_raw, np.zeros((len(pts_raw),), dtype=np.int32)
                 masks_p, scores_p, _ = pred.predict(
-                    point_coords=pts_neg, point_labels=labels, box=box_arr[None, :], multimask_output=False
+                    point_coords=pts_neg, point_labels=labels, box=box_arr[None, :], multimask_output=True
                 )
-                m_u8 = (masks_p[0] > 0.0).astype(np.uint8) * 255
                 box_area = max(1, (x2 - x1) * (y2 - y1))
-                if float(scores_p[0]) < 0.40 or int(cv2.countNonZero(m_u8)) < int(0.10 * box_area):
+                m_u8, best_sc = _pick_best_sam_mask(masks_p, scores_p, box_area)
+                if best_sc < 0.35 or int(cv2.countNonZero(m_u8)) < int(0.06 * box_area):
                     m_u8 = _fallback_ellipse_mask(h, w, box)
+                # Always union bright yellow/green logo core so disconnected mango+text logos never lose one half
+                yg_u = _brand_yg_union(frames[kf], box, cat)
+                if np.any(yg_u):
+                    m_u8 = cv2.bitwise_or(m_u8, yg_u)
                 kf_masks[oid][kf] = m_u8
     release_sam2_cache()
 

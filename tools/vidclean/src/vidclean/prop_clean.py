@@ -22,7 +22,7 @@ from vidclean.brand_ocr import (
     is_partial_brand_near_yellow,
     ocr_frame,
 )
-from vidclean.encode import build_audio_copy_args, build_video_encode_args
+from vidclean.encode import build_audio_copy_args, build_decode_vf, build_encode_vf, build_video_encode_args
 from vidclean.engines.roi_inpaint import harmonize_inpaint_patch
 from vidclean.engines.tracked_dual import _BatchedLamaMPS, _round64_clamped
 from vidclean.probe import VideoInfo
@@ -830,15 +830,17 @@ def _inpaint_prop_track(
 
 
 def _write_shot_chunk(frames: list[np.ndarray], info: VideoInfo, dst_mp4: Path) -> None:
-    """Persist one cleaned prop shot to disk (near-lossless CRF 10) so RAM stays flat on 16GB Macs."""
+    """Persist one cleaned prop shot to disk (near-lossless CRF 10, exact BT.709) so RAM stays flat."""
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = dst_mp4.with_suffix(".part.mp4")
     enc = subprocess.Popen(
         [
             "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
             "-s", f"{info.width}x{info.height}", "-r", info.r_frame_rate,
-            "-i", "pipe:0", "-c:v", "libx264", "-crf", "10", "-preset", "ultrafast",
-            "-pix_fmt", "yuv420p", str(tmp_p),
+            "-i", "pipe:0",
+            *build_encode_vf(info),
+            *build_video_encode_args(info, hw=False, crf=10, preset="ultrafast"),
+            str(tmp_p),
         ],
         stdin=subprocess.PIPE,
     )
@@ -854,23 +856,34 @@ def _write_shot_chunk(frames: list[np.ndarray], info: VideoInfo, dst_mp4: Path) 
     tmp_p.replace(dst_mp4)
 
 
+def _open_chunk_reader(chunk_mp4: Path, info: VideoInfo) -> subprocess.Popen:
+    return subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-i", str(chunk_mp4), *build_decode_vf(info), "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"],
+        stdout=subprocess.PIPE,
+    )
+
+
+def _close_chunk_reader(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    if proc.stdout:
+        proc.stdout.close()
+    proc.wait()
+
+
 def _stream_replace_prop_chunks(
     clean_path: Path,
     info: VideoInfo,
     chunk_spans: list[tuple[int, int, Path]],
     tmp_path: Path,
     *,
-    hw: bool = True,
+    hw: bool = False,
 ) -> None:
-    """Splice disk-backed cleaned shot MP4 chunks sequentially into `tmp_path` (<200MB RAM)."""
+    """Splice disk-backed cleaned shot MP4 chunks sequentially into `tmp_path` with exact BT.709 color."""
     ordered = sorted(chunk_spans, key=lambda x: x[0])
-    v_args = (
-        ["-c:v", "h264_videotoolbox", "-b:v", "5M", "-maxrate", "8M", "-bufsize", "10M", "-pix_fmt", "yuv420p"]
-        if (hw and _IS_MACOS)
-        else build_video_encode_args(info, hw=False)
-    )
+    v_args = build_video_encode_args(info, hw=hw)
     dec = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-i", str(clean_path), "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"],
+        ["ffmpeg", "-v", "error", "-i", str(clean_path), *build_decode_vf(info), "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"],
         stdout=subprocess.PIPE,
     )
     enc = subprocess.Popen(
@@ -878,6 +891,7 @@ def _stream_replace_prop_chunks(
             "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
             "-s", f"{info.width}x{info.height}", "-r", info.r_frame_rate,
             "-i", "pipe:0", "-i", str(clean_path), "-map", "0:v:0", "-map", "1:a?",
+            *build_encode_vf(info),
             *v_args, *build_audio_copy_args(info),
             "-movflags", "+faststart", str(tmp_path),
         ],
@@ -886,7 +900,7 @@ def _stream_replace_prop_chunks(
     assert dec.stdout is not None and enc.stdin is not None
     frame_bytes = info.width * info.height * 3
     ci = 0
-    cur_cap: cv2.VideoCapture | None = None
+    cur_proc: subprocess.Popen | None = None
     idx = 0
     try:
         while True:
@@ -894,21 +908,20 @@ def _stream_replace_prop_chunks(
             if len(buf) < frame_bytes:
                 break
             while ci < len(ordered) and idx >= ordered[ci][1]:
-                if cur_cap is not None:
-                    cur_cap.release()
-                    cur_cap = None
+                _close_chunk_reader(cur_proc)
+                cur_proc = None
                 ci += 1
             if ci < len(ordered) and ordered[ci][0] <= idx < ordered[ci][1]:
-                if cur_cap is None:
-                    cur_cap = cv2.VideoCapture(str(ordered[ci][2]))
-                ok_r, fr = cur_cap.read()
-                enc.stdin.write(fr.tobytes() if (ok_r and fr is not None) else buf)
+                if cur_proc is None:
+                    cur_proc = _open_chunk_reader(ordered[ci][2], info)
+                assert cur_proc.stdout is not None
+                cbuf = cur_proc.stdout.read(frame_bytes)
+                enc.stdin.write(cbuf if len(cbuf) == frame_bytes else buf)
             else:
                 enc.stdin.write(buf)
             idx += 1
     finally:
-        if cur_cap is not None:
-            cur_cap.release()
+        _close_chunk_reader(cur_proc)
         if enc.stdin:
             enc.stdin.close()
         dec.wait()

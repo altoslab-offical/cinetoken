@@ -73,7 +73,42 @@ Use this whenever source footage has corner banners, drifting semi-transparent l
 
 MCP equivalent: `ct_clean(video, quality="invisible", mode="auto", rois=..., start=..., duration=..., force=...)`.
 
-### v3 Zero-API Antigravity-Native Workflow (PRIMARY — No `GEMINI_API_KEY` Required)
+### v3.1 Non-Destructive 4-Phase SOP (PRIMARY — Zero API, Zero Quality Loss)
+
+Always prefer the v3.1 Patch Layer workflow over repeated in-place re-encodes (repeated `5M` VideoToolbox passes caused `PSNR 17.82 dB / SSIM 0.6938 / -28.5` darkening, whereas v3.1 preserves **`PSNR 46.05 dB / SSIM 0.9860 / BGR drift 0.56`** with full `bt709/bt709/bt709/tv` metadata):
+
+1. **Build `base.mp4` once** with exact BT.709 pipes (`scale=flags=accurate_rnd+full_chroma_int` + `setparams=` + `libx264 -crf 15 -preset fast`; `hw` floor `max(12M, 2.5× bitrate)`):
+   ```bash
+   tools/vidclean/.venv/bin/vidclean clean input.mp4 --out base.mp4 --vlm agent --json
+   ```
+2. **Phase 1 — Discover once (`plan-sheets`)**:
+   ```bash
+   tools/vidclean/.venv/bin/vidclean plan-sheets base.mp4 --out-dir _work/discover --json
+   ```
+   Fan out sheets across 3–4 parallel vision subagents (`Gemini Helium (Medium)`) and emit `edit_plan.json` (modes: `sam2`, `solid_lama`, `bumper_propainter`, `ref_transplant` with optional `ref_image` PNG for Nano Banana cleaned UI frames).
+3. **Phase 2 — Render disjoint `CRF 10` patch chunks (`render-patches`)**:
+   ```bash
+   PYTORCH_ENABLE_MPS_FALLBACK=1 PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.25 \
+     tools/vidclean/.venv/bin/vidclean render-patches base.mp4 --plan edit_plan.json --patch-dir _work/patches --json
+   ```
+   - Merges overlapping shots by `(layer, order)` into single disjoint spans (never double-encodes or touches `base.mp4`).
+   - Uses single-pass `iter_frame_spans_exact` (`select=` batches of 20) + `multimask_output=True` + bright yellow/green logo core union + safe non-flooding `shirt` anomaly mask (`kf_stride=3`, runaway area/width cap, subtitle guard) + `door` strict non-pink hand guard + `wall` 45px warm halo & 24px dark text union + `clean_bumper_entry_swirls` (`start+8..start+23`) with `union_all <= 95000` face-safety cap.
+   - Rework any single span in seconds via `--only-shots "a:b,..." --extra-dilate 12`.
+4. **Phase 3 — Dual-Tier Blind Audit (`audit-patches`, ZERO full encode)**:
+   ```bash
+   tools/vidclean/.venv/bin/vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit --fps 1.0 --json
+   ```
+   - **Suite A (`zoom_sheet_*.jpg`)**: 1:1 native-resolution `480×360` `BEFORE | AFTER` crops (3 frames per patched shot) so even 20px gray shirt tails or tiny edge tips are unmistakable.
+   - **Suite B (`audit_sheet_*.jpg`)**: full-video 1fps `4×4` contact sheets composited on the fly from `base.mp4 + chunks/*.mp4`.
+   - Use `--skip-full` during targeted `--only-shots` rework loops.
+5. **Phase 4 — Single-Pass Finalize + Fidelity Hard Gate (`finalize`)**:
+   ```bash
+   tools/vidclean/.venv/bin/vidclean finalize base.mp4 --patch-dir _work/patches --out final_clean.mp4 --raw-ref input.mp4 --json
+   ```
+   - Splices all chunks ONCE via exact BT.709 decode/encode + `libx264 -crf 15 -preset fast` + `-c:a copy` + `+faststart`.
+   - Automatically runs `verify_fidelity` (`untouched_tiles_4x4_best60` with `max_lag=1` auto-alignment) and fails non-zero if `PSNR < 39 dB`, `SSIM < 0.975`, or `max_bgr_drift > 3.0`.
+
+### v3 Zero-API Antigravity-Native Workflow (Legacy Compat — No `GEMINI_API_KEY` Required)
 
 Use this recipe whenever a video has in-scene brand props (doors, shirt badges, bokeh wall signs, halos, UI-overlap dialog text) inside Antigravity:
 

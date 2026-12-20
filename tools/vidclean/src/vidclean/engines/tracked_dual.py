@@ -23,7 +23,7 @@ from vidclean.brand_ocr import (
     is_brand,
     ocr_frame,
 )
-from vidclean.encode import build_audio_copy_args, build_video_encode_args
+from vidclean.encode import build_audio_copy_args, build_decode_vf, build_encode_vf, build_video_encode_args
 from vidclean.engines.roi_inpaint import (
     LAMA_WEIGHT_PATH,
     LAMA_WEIGHT_URL,
@@ -1807,7 +1807,7 @@ def run_tracked_dual(
     dec_cmd.extend(["-i", str(src)])
     if duration_limit is not None:
         dec_cmd.extend(["-t", f"{duration_limit:.3f}"])
-    dec_cmd.extend(["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
+    dec_cmd.extend([*build_decode_vf(info), "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
 
     enc_cmd = [
         "ffmpeg",
@@ -1835,6 +1835,7 @@ def run_tracked_dual(
     else:
         enc_cmd.extend(["-map", "0:v:0"])
 
+    enc_cmd.extend(build_encode_vf(info))
     enc_cmd.extend(build_video_encode_args(info, hw=hw))
     enc_cmd.extend(build_audio_copy_args(info))
     enc_cmd.extend(["-movflags", "+faststart", str(dst)])

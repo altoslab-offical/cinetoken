@@ -1,0 +1,878 @@
+"""Universal non-destructive v3.1 patch layer & 1:1 native-resolution crop-zoom audit.
+
+4-Phase SOP (zero multi-pass re-encode loss):
+1. `plan-sheets`    -> export discover contact sheets once
+2. `render-patches` -> decode exact BT.709 frames from `base.mp4`, render disjoint CRF 10 chunks
+3. `audit-patches`  -> Suite A: 1:1 pixel-native BEFORE|AFTER zoom crops + Suite B: 1fps full scan
+4. `finalize`       -> single-pass BT.709 `libx264 -crf 15` splice + automatic `verify_fidelity` gate
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+import cv2
+import numpy as np
+
+from vidclean.agent_bridge import generate_sheets, parse_detection_item, parse_shots_spec
+from vidclean.bumper import (
+    _MovingProPainterRunner,
+    _inpaint_window_outside_in,
+    calibrate_bumper_masks_multi,
+    calibrate_bumper_masks_single,
+)
+from vidclean.encode import _read_exact_frames, build_decode_vf, verify_fidelity
+from vidclean.engines.roi_inpaint import harmonize_inpaint_patch
+from vidclean.engines.tracked_dual import _BatchedLamaMPS
+from vidclean.probe import VideoInfo, probe_video
+from vidclean.prop_clean import (
+    _clear_mps,
+    _compute_shot_person_masks,
+    _get_face_hair_mask,
+    _inpaint_sam2_masks,
+    _stream_replace_prop_chunks,
+    _write_shot_chunk,
+)
+from vidclean.sam2_tracker import _strict_non_pink_hand_mask, track_detections_sam2
+from vidclean.vlm_detect import build_contact_sheet
+
+
+def _count_frames(path: Path) -> int:
+    cap = cv2.VideoCapture(str(path))
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    cap.release()
+    return n
+
+
+def read_frame_range_exact(path: Path, info: VideoInfo, start: int, end: int) -> list[np.ndarray]:
+    """Decode exact frame slice `[start, end)` via BT.709 color-calibrated FFmpeg pipe."""
+    if end <= start:
+        return []
+    vf_arg = build_decode_vf(info)[1]
+    vf = f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,{vf_arg}"
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(path),
+        "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+    frame_bytes = info.width * info.height * 3
+    frames: list[np.ndarray] = []
+    try:
+        while len(frames) < (end - start):
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            frames.append(np.frombuffer(buf, dtype=np.uint8).reshape((info.height, info.width, 3)).copy())
+    finally:
+        proc.stdout.close()
+        err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
+        proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg range decode failed ({proc.returncode}) [{start}:{end}]: {err[:240]}")
+    return frames
+
+
+def _read_single_frame_exact(path: Path, info: VideoInfo, frame_idx: int) -> np.ndarray:
+    got = read_frame_range_exact(path, info, frame_idx, frame_idx + 1)
+    if not got:
+        raise RuntimeError(f"Could not decode frame {frame_idx} from {path}")
+    return got[0]
+
+
+def iter_frame_spans_exact(
+    path: Path,
+    info: VideoInfo,
+    spans: list[tuple[int, int]],
+    *,
+    batch_size: int = 20,
+) -> Iterator[tuple[int, int, list[np.ndarray]]]:
+    """Decode sorted disjoint `[start, end)` spans in minimal sequential FFmpeg `select=` passes."""
+    clean = sorted((int(a), int(b)) for a, b in spans if int(b) > int(a))
+    if not clean:
+        return
+    vf_color = build_decode_vf(info)[1]
+    frame_bytes = info.width * info.height * 3
+    for bi in range(0, len(clean), max(1, batch_size)):
+        batch = clean[bi : bi + max(1, batch_size)]
+        expr = "+".join(f"between(n\\,{a}\\,{b - 1})" for a, b in batch)
+        vf = f"select='{expr}',setpts=N/FRAME_RATE/TB,{vf_color}"
+        cmd = [
+            "ffmpeg", "-v", "error", "-i", str(path),
+            "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdout is not None
+        try:
+            for a, b in batch:
+                frames: list[np.ndarray] = []
+                for _ in range(b - a):
+                    buf = proc.stdout.read(frame_bytes)
+                    if len(buf) < frame_bytes:
+                        break
+                    frames.append(np.frombuffer(buf, dtype=np.uint8).reshape((info.height, info.width, 3)).copy())
+                yield a, b, frames
+        finally:
+            proc.stdout.close()
+            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            if proc.stderr:
+                proc.stderr.close()
+            proc.wait()
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg batch span decode failed ({proc.returncode}): {err[:240]}")
+
+
+def _clamp_box(box: list[int] | tuple[int, int, int, int], w: int, h: int) -> tuple[int, int, int, int]:
+    x1 = max(0, min(w - 1, int(box[0])))
+    y1 = max(0, min(h - 1, int(box[1])))
+    x2 = max(x1 + 1, min(w, int(box[2])))
+    y2 = max(y1 + 1, min(h, int(box[3])))
+    return (x1, y1, x2, y2)
+
+
+def _union_boxes(boxes: list[tuple[int, int, int, int]], w: int, h: int, pad: int = 36) -> tuple[int, int, int, int]:
+    if not boxes:
+        return (0, 0, w, h)
+    x1 = max(0, min(b[0] for b in boxes) - pad)
+    y1 = max(0, min(b[1] for b in boxes) - pad)
+    x2 = min(w, max(b[2] for b in boxes) + pad)
+    y2 = min(h, max(b[3] for b in boxes) + pad)
+    return (x1, y1, max(x1 + 1, x2), max(y1 + 1, y2))
+
+
+def _group_disjoint_spans(shots: list[dict[str, Any]]) -> list[tuple[int, int, list[dict[str, Any]]]]:
+    """Merge overlapping shots into disjoint `[start, end)` spans sorted by `(layer, orig_idx)`."""
+    indexed = []
+    for i, s in enumerate(shots):
+        a, b = int(s["start"]), int(s["end"])
+        if b <= a:
+            continue
+        mode = str(s.get("mode", "sam2")).strip().lower()
+        default_layer = 10 if mode == "ref_transplant" else (5 if mode == "solid_lama" else 0)
+        layer = int(s.get("layer", default_layer))
+        indexed.append((a, b, layer, i, s))
+    indexed.sort(key=lambda x: (x[0], x[1]))
+
+    groups: list[tuple[int, int, list[tuple[int, int, dict[str, Any]]]]] = []
+    for a, b, layer, idx, s in indexed:
+        if groups and a < groups[-1][1]:
+            ga, gb, items = groups[-1]
+            items.append((layer, idx, s))
+            groups[-1] = (ga, max(gb, b), items)
+        else:
+            groups.append((a, b, [(layer, idx, s)]))
+
+    return [
+        (ga, gb, [it[2] for it in sorted(items, key=lambda x: (x[0], x[1]))])
+        for ga, gb, items in groups
+    ]
+
+
+def _build_solid_mask(crop_bgr: np.ndarray, mask_mode: str, dilate_px: int) -> np.ndarray:
+    """Build targeted mask inside a `solid_lama` ROI."""
+    ch, cw = crop_bgr.shape[:2]
+    if mask_mode == "rect":
+        return np.full((ch, cw), 255, dtype=np.uint8)
+    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    if mask_mode == "white_swirl":
+        m = ((hsv[:, :, 1] < 58) & (hsv[:, :, 2] > 185)).astype(np.uint8) * 255
+    elif mask_mode == "dark_blob":
+        med = float(np.percentile(gray, 75))
+        m = (gray < max(45.0, med - 32.0)).astype(np.uint8) * 255
+    elif mask_mode == "bright_and_warm":
+        white = (hsv[:, :, 1] < 60) & (hsv[:, :, 2] > 190)
+        warm = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] > 65) & (hsv[:, :, 2] > 65)
+        green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 50)
+        m = np.where(white | warm | green, 255, 0).astype(np.uint8)
+    else:  # brand_hsv
+        warm = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] > 65) & (hsv[:, :, 2] > 60)
+        green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 50)
+        m = np.where(warm | green, 255, 0).astype(np.uint8)
+    if np.any(m):
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        k = max(3, dilate_px | 1)
+        m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    return m
+
+
+def _apply_sam2_shot(
+    lama: _BatchedLamaMPS,
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    w: int,
+    h: int,
+    *,
+    extra_dilate: int,
+    tracker: str,
+) -> list[tuple[int, int, int, int]]:
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    sub_frames = frames[rel_a:rel_b]
+    if not sub_frames:
+        return []
+    rel_anchors = []
+    for anch in shot.get("anchors") or []:
+        fi_rel = int(anch["frame"]) - shot_a
+        if 0 <= fi_rel < len(sub_frames):
+            dets = [parse_detection_item(d, w, h) for d in (anch.get("detections") or [])]
+            if dets:
+                rel_anchors.append((fi_rel, dets))
+    if not rel_anchors:
+        return []
+    pms = _compute_shot_person_masks(sub_frames, step=2)
+    dil = int(shot.get("extra_dilate", 0)) + extra_dilate
+    tracked = track_detections_sam2(sub_frames, rel_anchors, person_masks=pms, extra_dilate=dil, mode=tracker)
+    rois_hit: list[tuple[int, int, int, int]] = []
+    for tm in tracked:
+        if tm.category == "ui_overlap":
+            continue
+        cnt = _inpaint_sam2_masks(lama, sub_frames, tm.masks)
+        if cnt > 0 and tm.raw_boxes:
+            rois_hit.append(_union_boxes(list(tm.raw_boxes.values()), w, h, pad=0))
+    return rois_hit
+
+
+def _apply_solid_lama_shot(
+    lama: _BatchedLamaMPS,
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    w: int,
+    h: int,
+    *,
+    extra_dilate: int,
+) -> list[tuple[int, int, int, int]]:
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    rois_raw = shot.get("rois_px") or ([shot["roi_px"]] if "roi_px" in shot else [])
+    mask_mode = str(shot.get("mask_mode", "brand_hsv"))
+    dil = int(shot.get("dilate_px", 15)) + extra_dilate
+    fg_protect = str(shot.get("fg_protect", "none"))
+    rois_hit: list[tuple[int, int, int, int]] = []
+
+    for r_raw in rois_raw:
+        x1, y1, x2, y2 = _clamp_box(r_raw, w, h)
+        rois_hit.append((x1, y1, x2, y2))
+        pad = 48
+        cx1, cy1 = max(0, x1 - pad), max(0, y1 - pad)
+        cx2, cy2 = min(w, x2 + pad), min(h, y2 + pad)
+        sub_idxs: list[int] = []
+        crops: list[np.ndarray] = []
+        masks: list[np.ndarray] = []
+        for rel in range(rel_a, rel_b):
+            fr = frames[rel]
+            crop = fr[cy1:cy2, cx1:cx2]
+            m_local = np.zeros((cy2 - cy1, cx2 - cx1), dtype=np.uint8)
+            m_sub = _build_solid_mask(fr[y1:y2, x1:x2], mask_mode, dilate_px=dil)
+            if not np.any(m_sub):
+                continue
+            m_local[y1 - cy1 : y2 - cy1, x1 - cx1 : x2 - cx1] = m_sub
+            if fg_protect == "face":
+                fm = _get_face_hair_mask(fr)[cy1:cy2, cx1:cx2]
+                m_local[fm > 0] = 0
+            elif fg_protect == "hand":
+                pm = np.full(fr.shape[:2], 255, dtype=np.uint8)
+                hm = _strict_non_pink_hand_mask(fr, pm)[cy1:cy2, cx1:cx2]
+                m_local[hm > 0] = 0
+            if np.any(m_local):
+                sub_idxs.append(rel)
+                crops.append(crop)
+                masks.append(m_local)
+        if not crops:
+            continue
+        preds = lama.inpaint_batch(crops, masks, max_subbatch=6)
+        prev_ema: np.ndarray | None = None
+        for rel, orig_c, rep, m_u8 in zip(sub_idxs, crops, preds, masks):
+            rep_h = harmonize_inpaint_patch(orig_c.astype(np.float32), rep.astype(np.float32), m_u8)
+            if prev_ema is not None:
+                rep_h = 0.45 * prev_ema + 0.55 * rep_h
+            prev_ema = rep_h
+            fth = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), (11, 11), 2.5)
+            fth = np.clip(np.maximum(fth, (m_u8 > 0).astype(np.float32) * 0.94), 0.0, 1.0)[:, :, None]
+            frames[rel][cy1:cy2, cx1:cx2] = np.clip(
+                rep_h * fth + orig_c.astype(np.float32) * (1.0 - fth), 0, 255
+            ).astype(np.uint8)
+    return rois_hit
+
+
+def _apply_ref_transplant_shot(
+    base_video: Path,
+    info: VideoInfo,
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    ref_cache: dict[int, np.ndarray],
+) -> list[tuple[int, int, int, int]]:
+    w, h = info.width, info.height
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    ref_image = shot.get("ref_image")
+    if ref_image:
+        ref_fr = cv2.imread(str(Path(str(ref_image)).expanduser().resolve()), cv2.IMREAD_COLOR)
+        if ref_fr is None:
+            raise RuntimeError(f"Could not read ref_image: {ref_image}")
+        if ref_fr.shape[:2] != (h, w):
+            ref_fr = cv2.resize(ref_fr, (w, h), interpolation=cv2.INTER_CUBIC)
+    else:
+        ref_fi = int(shot["ref_frame"])
+        if ref_fi not in ref_cache:
+            ref_cache[ref_fi] = _read_single_frame_exact(base_video, info, ref_fi)
+        ref_fr = ref_cache[ref_fi]
+    x1, y1, x2, y2 = _clamp_box(shot["roi_px"], w, h)
+    blend_mode = str(shot.get("blend_mode", "brand_and_smear"))
+    feather_k = max(3, int(shot.get("feather_px", 15)) | 1)
+    fade_rng = shot.get("fade_in_range")
+    line_roi = _clamp_box(shot["fade_roi_px"], w, h) if shot.get("fade_roi_px") else None
+
+    for rel in range(rel_a, rel_b):
+        fi = span_start + rel
+        cur_c = frames[rel][y1:y2, x1:x2].astype(np.float32)
+        ref_c = ref_fr[y1:y2, x1:x2].astype(np.float32)
+        if blend_mode == "full_roi":
+            m_u8 = np.full((y2 - y1, x2 - x1), 255, dtype=np.uint8)
+        else:
+            diff = np.mean(np.abs(cur_c - ref_c), axis=2)
+            hsv = cv2.cvtColor(frames[rel][y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+            warm = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] > 55) & (hsv[:, :, 2] > 55)
+            green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 55) & (hsv[:, :, 2] > 50)
+            m_u8 = np.where((diff > 18.0) | warm | green, 255, 0).astype(np.uint8)
+            m_u8 = cv2.dilate(m_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+        alpha = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), (feather_k, feather_k), 3.0)
+        if fade_rng and line_roi and len(fade_rng) == 2:
+            f0, f1 = int(fade_rng[0]), int(fade_rng[1])
+            if fi <= f1:
+                weight = 1.0 if fi <= f0 else max(0.0, 1.0 - (fi - f0) / float(max(1, f1 - f0)))
+                lx1, ly1, lx2, ly2 = line_roi
+                oy1, oy2 = max(0, ly1 - y1), min(y2 - y1, ly2 - y1)
+                ox1, ox2 = max(0, lx1 - x1), min(x2 - x1, lx2 - x1)
+                if oy2 > oy1 and ox2 > ox1:
+                    alpha[oy1:oy2, ox1:ox2] *= (1.0 - weight)
+        alpha3 = np.clip(alpha, 0.0, 1.0)[:, :, None]
+        frames[rel][y1:y2, x1:x2] = np.clip(ref_c * alpha3 + cur_c * (1.0 - alpha3), 0, 255).astype(np.uint8)
+    return [(x1, y1, x2, y2)]
+
+
+def _precompute_bumper_masks(
+    base_video: Path,
+    info: VideoInfo,
+    bumper_shots: list[dict[str, Any]],
+) -> dict[str, tuple[tuple[int, int, int, int], list[np.ndarray]]]:
+    """Calibrate per-frame bumper masks grouped by `group` key (multi-occurrence when >=3 windows)."""
+    by_group: dict[str, list[dict[str, Any]]] = {}
+    for s in bumper_shots:
+        by_group.setdefault(str(s.get("group", "default")), []).append(s)
+
+    out: dict[str, tuple[tuple[int, int, int, int], list[np.ndarray]]] = {}
+    for gname, gshots in by_group.items():
+        gshots_s = sorted(gshots, key=lambda x: int(x["start"]))
+        roi_raw = gshots_s[0].get("roi_px", [int(info.width * 0.10), int(info.height * 0.02), int(info.width * 0.84), int(info.height * 0.72)])
+        roi = _clamp_box(roi_raw, info.width, info.height)
+        rel_len = max(int(s["end"]) - int(s["start"]) for s in gshots_s)
+        g_spans = [(int(s["start"]), int(s["end"])) for s in gshots_s]
+        raw_by_occ: list[dict[int, np.ndarray]] = []
+        for _, _, frs in iter_frame_spans_exact(base_video, info, g_spans):
+            raw_by_occ.append({i: fr for i, fr in enumerate(frs)})
+        if len(raw_by_occ) >= 3:
+            gmasks = calibrate_bumper_masks_multi(raw_by_occ, rel_len, roi)
+            for s in gshots_s:
+                sid = str(s.get("id", f"{s['start']}_{s['end']}"))
+                slen = int(s["end"]) - int(s["start"])
+                out[sid] = (roi, gmasks[:slen])
+        else:
+            for s, d in zip(gshots_s, raw_by_occ):
+                sid = str(s.get("id", f"{s['start']}_{s['end']}"))
+                frs = [d[i] for i in range(len(d))]
+                out[sid] = (roi, calibrate_bumper_masks_single(frs, roi))
+    return out
+
+
+def _apply_bumper_shot(
+    pp: _MovingProPainterRunner | None,
+    lama: _BatchedLamaMPS,
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    bmask_entry: tuple[tuple[int, int, int, int], list[np.ndarray]],
+) -> list[tuple[int, int, int, int]]:
+    roi, masks = bmask_entry
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    sub_frames = frames[rel_a:rel_b]
+    if not sub_frames or not masks:
+        return []
+    sub_masks = masks[: len(sub_frames)]
+    if pp is not None:
+        _inpaint_window_outside_in(pp, sub_frames, sub_masks, roi)
+    else:
+        bx1, by1, bx2, by2 = roi
+        active = [i for i, m in enumerate(sub_masks) if np.any(m)]
+        if active:
+            crops = [sub_frames[i][by1:by2, bx1:bx2] for i in active]
+            ms = [sub_masks[i] for i in active]
+            preds = lama.inpaint_batch(crops, ms, max_subbatch=6)
+            for idx_i, orig_c, rep, m_u8 in zip(active, crops, preds, ms):
+                rep_h = harmonize_inpaint_patch(orig_c.astype(np.float32), rep.astype(np.float32), m_u8)
+                fth = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), (11, 11), 2.5)[:, :, None]
+                sub_frames[idx_i][by1:by2, bx1:bx2] = np.clip(
+                    rep_h * fth + orig_c.astype(np.float32) * (1.0 - fth), 0, 255
+                ).astype(np.uint8)
+    return [roi]
+
+
+def build_plan_sheets(base_video: Path, out_dir: Path, *, cols: int = 4) -> dict[str, Any]:
+    """Phase 1: export labeled discover contact sheets once for a video."""
+    return generate_sheets(base_video, out_dir, mode="discover", cols=cols)
+
+
+def _render_one_span(
+    src: Path,
+    info: VideoInfo,
+    ga: int,
+    gb: int,
+    slist: list[dict[str, Any]],
+    frames: list[np.ndarray],
+    *,
+    chunks_dir: Path,
+    lama: _BatchedLamaMPS | None,
+    pp_runner: _MovingProPainterRunner | None,
+    bumper_masks: dict[str, tuple[tuple[int, int, int, int], list[np.ndarray]]],
+    ref_cache: dict[int, np.ndarray],
+    extra_dilate: int,
+    tracker: str,
+) -> dict[str, Any] | None:
+    span_id = f"span_{ga:06d}_{gb:06d}"
+    if not frames:
+        return None
+    rois_all: list[tuple[int, int, int, int]] = []
+    modes_used: list[str] = []
+    shot_rois: list[dict[str, Any]] = []
+    for s in slist:
+        m = str(s["mode"]).lower()
+        modes_used.append(m)
+        hits = _dispatch_shot_mode(
+            src, info, frames, ga, s, m,
+            lama=lama, pp_runner=pp_runner, bumper_masks=bumper_masks,
+            ref_cache=ref_cache, extra_dilate=extra_dilate, tracker=tracker,
+        )
+        rois_all.extend(hits)
+        if hits:
+            shot_rois.append({
+                "id": str(s["id"]),
+                "mode": m,
+                "start": int(s["start"]),
+                "end": int(s["end"]),
+                "audit_roi_px": list(_union_boxes(hits, info.width, info.height, pad=40)),
+            })
+
+    chunk_mp4 = chunks_dir / f"{span_id}.mp4"
+    _write_shot_chunk(frames, info, chunk_mp4)
+    _clear_mps()
+    return {
+        "span_id": span_id,
+        "start": ga,
+        "end": ga + len(frames),
+        "chunk_path": str(chunk_mp4),
+        "modes": sorted(set(modes_used)),
+        "audit_roi_px": list(_union_boxes(rois_all, info.width, info.height, pad=48)),
+        "shots": shot_rois,
+    }
+
+
+def _dispatch_shot_mode(
+    src: Path,
+    info: VideoInfo,
+    frames: list[np.ndarray],
+    ga: int,
+    shot: dict[str, Any],
+    mode: str,
+    *,
+    lama: _BatchedLamaMPS | None,
+    pp_runner: _MovingProPainterRunner | None,
+    bumper_masks: dict[str, tuple[tuple[int, int, int, int], list[np.ndarray]]],
+    ref_cache: dict[int, np.ndarray],
+    extra_dilate: int,
+    tracker: str,
+) -> list[tuple[int, int, int, int]]:
+    if mode == "sam2":
+        assert lama is not None
+        return _apply_sam2_shot(lama, frames, ga, shot, info.width, info.height, extra_dilate=extra_dilate, tracker=tracker)
+    if mode == "solid_lama":
+        assert lama is not None
+        return _apply_solid_lama_shot(lama, frames, ga, shot, info.width, info.height, extra_dilate=extra_dilate)
+    if mode == "ref_transplant":
+        return _apply_ref_transplant_shot(src, info, frames, ga, shot, ref_cache)
+    if mode == "bumper_propainter":
+        sid = str(shot["id"])
+        if sid not in bumper_masks:
+            return []
+        return _apply_bumper_shot(pp_runner, lama, frames, ga, shot, bumper_masks[sid])
+    raise ValueError(f"Unsupported patch mode: {mode!r}")
+
+
+def render_patches(
+    base_video: Path,
+    plan_json: Path,
+    patch_dir: Path,
+    *,
+    only_shots: list[tuple[int, int]] | None = None,
+    extra_dilate: int = 0,
+    tracker: str = "fast",
+) -> dict[str, Any]:
+    """Phase 2: render disjoint near-lossless CRF 10 patch chunks without re-encoding `base_video`."""
+    t0 = time.time()
+    src = base_video.expanduser().resolve()
+    pdir = patch_dir.expanduser().resolve()
+    chunks_dir = pdir / "chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    idx_path = pdir / "patch_index.json"
+
+    plan = json.loads(plan_json.expanduser().resolve().read_text(encoding="utf-8"))
+    info = probe_video(src)
+    total_frames = _count_frames(src)
+    shots = list(plan.get("shots") or [])
+    for si, s in enumerate(shots):
+        s.setdefault("id", f"shot_{si:03d}")
+        s.setdefault("mode", "sam2")
+        s["start"] = max(0, int(s["start"]))
+        s["end"] = min(total_frames, int(s["end"]))
+
+    spans = _group_disjoint_spans(shots)
+    target_spans = (
+        [sp for sp in spans if any(sp[0] < tb and sp[1] > ta for ta, tb in only_shots)]
+        if only_shots
+        else spans
+    )
+    prev_entries: dict[str, dict[str, Any]] = {}
+    if idx_path.exists():
+        prev_entries = {e["span_id"]: e for e in (json.loads(idx_path.read_text(encoding="utf-8")).get("spans") or [])}
+
+    bumper_needed = [s for _, _, sl in target_spans for s in sl if s["mode"] == "bumper_propainter"]
+    bumper_masks = _precompute_bumper_masks(src, info, bumper_needed) if bumper_needed else {}
+    pp_runner: _MovingProPainterRunner | None = None
+    if bumper_needed:
+        try:
+            pp_runner = _MovingProPainterRunner()
+        except Exception as exc:
+            print(f"[vidclean:patch] ProPainter unavailable ({exc}); falling back to LaMa", flush=True)
+
+    needs_lama = any(s["mode"] in ("sam2", "solid_lama") for _, _, sl in target_spans for s in sl)
+    lama = _BatchedLamaMPS(target_hw=(256, 384)) if (needs_lama or (bumper_needed and pp_runner is None)) else None
+    ref_idxs = sorted({
+        int(s["ref_frame"])
+        for _, _, sl in target_spans for s in sl
+        if s["mode"] == "ref_transplant" and "ref_frame" in s
+    })
+    ref_cache: dict[int, np.ndarray] = _read_exact_frames(src, info, ref_idxs) if ref_idxs else {}
+    by_bounds = {(ga, gb): sl for ga, gb, sl in target_spans}
+    rendered = 0
+    try:
+        for ga, gb, frames in iter_frame_spans_exact(src, info, list(by_bounds.keys())):
+            slist = by_bounds[(ga, gb)]
+            entry = _render_one_span(
+                src, info, ga, gb, slist, frames,
+                chunks_dir=chunks_dir, lama=lama, pp_runner=pp_runner,
+                bumper_masks=bumper_masks, ref_cache=ref_cache,
+                extra_dilate=extra_dilate, tracker=tracker,
+            )
+            del frames
+            if entry is None:
+                continue
+            prev_entries[entry["span_id"]] = entry
+            rendered += 1
+            print(f"[vidclean:patch] {rendered}/{len(target_spans)} {entry['span_id']} ({gb - ga}f) modes={entry['modes']}", flush=True)
+    finally:
+        if lama is not None:
+            del lama
+        if pp_runner is not None:
+            del pp_runner
+        _clear_mps()
+
+    merged_spans = sorted(prev_entries.values(), key=lambda e: int(e["start"]))
+    out_index = {
+        "base_video": str(src),
+        "plan_json": str(plan_json.expanduser().resolve()),
+        "width": info.width,
+        "height": info.height,
+        "fps": round(info.fps, 3),
+        "total_frames": total_frames,
+        "spans": merged_spans,
+    }
+    idx_path.write_text(json.dumps(out_index, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "spans_rendered": rendered,
+        "spans_total": len(merged_spans),
+        "patch_index": str(idx_path),
+        "elapsed_s": round(time.time() - t0, 2),
+    }
+
+
+def _native_crop_tile(bgr: np.ndarray, roi_px: tuple[int, int, int, int], tw: int = 480, th: int = 360) -> np.ndarray:
+    """Return 1:1 native-resolution crop centered on `roi_px` (only downscales if ROI exceeds tile)."""
+    h, w = bgr.shape[:2]
+    x1, y1, x2, y2 = roi_px
+    rw, rh = x2 - x1, y2 - y1
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    if rw <= tw and rh <= th:
+        cw, ch = min(tw, w), min(th, h)
+        sx1 = max(0, min(w - cw, cx - cw // 2))
+        sy1 = max(0, min(h - ch, cy - ch // 2))
+        crop = bgr[sy1 : sy1 + ch, sx1 : sx1 + cw]
+        if cw == tw and ch == th:
+            return crop.copy()
+        canvas = np.zeros((th, tw, 3), dtype=np.uint8)
+        ox, oy = (tw - cw) // 2, (th - ch) // 2
+        canvas[oy : oy + ch, ox : ox + cw] = crop
+        return canvas
+    scale = min(tw / float(max(1, rw)), th / float(max(1, rh)))
+    crop = bgr[y1:y2, x1:x2]
+    nw, nh = max(1, int(round(rw * scale))), max(1, int(round(rh * scale)))
+    resized = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
+    canvas = np.zeros((th, tw, 3), dtype=np.uint8)
+    ox, oy = (tw - nw) // 2, (th - nh) // 2
+    canvas[oy : oy + nh, ox : ox + nw] = resized
+    return canvas
+
+
+def _build_zoom_sheets(
+    base_video: Path,
+    info: VideoInfo,
+    entries: list[dict[str, Any]],
+    out_dir: Path,
+    *,
+    rows_per_sheet: int = 4,
+    tw: int = 480,
+    th: int = 360,
+) -> list[str]:
+    """Suite A: 1:1 pixel-native BEFORE | AFTER crop-zoom sheets (single-pass base decode)."""
+    targets: list[tuple[dict[str, Any], dict[str, Any], int, int, tuple[int, int, int, int]]] = []
+    all_base_fis: set[int] = set()
+    rel_by_chunk: dict[Path, set[int]] = {}
+    for ent in entries:
+        ga = int(ent["start"])
+        cpath = Path(ent["chunk_path"])
+        if not cpath.exists():
+            continue
+        shots = ent.get("shots") or [
+            {"id": ent["span_id"], "start": ent["start"], "end": ent["end"], "audit_roi_px": ent["audit_roi_px"]}
+        ]
+        for sh in shots:
+            sa, sb = int(sh["start"]), int(sh["end"])
+            slen = sb - sa
+            if slen <= 0:
+                continue
+            picks = sorted({
+                min(slen - 1, max(0, int(round(slen * 0.2)))),
+                slen // 2,
+                min(slen - 1, max(0, int(round(slen * 0.8)))),
+            })
+            roi = _clamp_box(sh["audit_roi_px"], info.width, info.height)
+            for p_off in picks:
+                fi = sa + p_off
+                rel = fi - ga
+                if rel < 0:
+                    continue
+                targets.append((ent, sh, fi, rel, roi))
+                all_base_fis.add(fi)
+                rel_by_chunk.setdefault(cpath, set()).add(rel)
+
+    if not targets:
+        return []
+    base_map = _read_exact_frames(base_video, info, sorted(all_base_fis))
+    chunk_maps = {cp: _read_exact_frames(cp, info, sorted(rels)) for cp, rels in rel_by_chunk.items()}
+
+    rows: list[np.ndarray] = []
+    for ent, sh, fi, rel, roi in targets:
+        cpath = Path(ent["chunk_path"])
+        b_fr = base_map.get(fi)
+        a_fr = chunk_maps.get(cpath, {}).get(rel)
+        if b_fr is None or a_fr is None:
+            continue
+        tile_b = _native_crop_tile(b_fr, roi, tw=tw, th=th)
+        tile_a = _native_crop_tile(a_fr, roi, tw=tw, th=th)
+        cv2.rectangle(tile_b, (0, 0), (tw, 26), (0, 0, 0), -1)
+        cv2.rectangle(tile_a, (0, 0), (tw, 26), (0, 0, 0), -1)
+        lbl = f"{sh['id']} f={fi} ({sh.get('mode', 'patch')})"
+        cv2.putText(tile_b, f"BEFORE {lbl}", (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (80, 120, 255), 1, cv2.LINE_AA)
+        cv2.putText(tile_a, f"AFTER  {lbl}", (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (80, 255, 120), 1, cv2.LINE_AA)
+        rows.append(np.hstack([tile_b, tile_a]))
+
+    paths: list[str] = []
+    for bi in range(0, len(rows), rows_per_sheet):
+        batch = rows[bi : bi + rows_per_sheet]
+        sheet = np.vstack(batch)
+        sp = out_dir / f"zoom_sheet_{bi // rows_per_sheet:03d}.jpg"
+        cv2.imwrite(str(sp), sheet, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        paths.append(str(sp))
+    return paths
+
+
+def _build_full_audit_sheets(
+    base_video: Path,
+    info: VideoInfo,
+    all_entries: list[dict[str, Any]],
+    out_dir: Path,
+    *,
+    fps: float = 1.0,
+    cols: int = 4,
+) -> list[str]:
+    """Suite B: full-video 1fps 4x4 contact sheets composited on the fly from `base + patches`."""
+    total = _count_frames(base_video)
+    step = max(1, int(round((info.fps or 30.0) / max(0.1, fps))))
+    sample_idxs = list(range(0, total, step))
+    ordered_spans = sorted(all_entries, key=lambda e: int(e["start"]))
+
+    # Map each sampled frame to its chunk if patched
+    span_by_fi: dict[int, tuple[int, Path]] = {}
+    for e in ordered_spans:
+        ea, eb = int(e["start"]), int(e["end"])
+        cp = Path(e["chunk_path"])
+        if cp.exists():
+            for fi in sample_idxs:
+                if ea <= fi < eb:
+                    span_by_fi[fi] = (ea, cp)
+
+    # Grab base frames in one pass via select filter
+    base_needed = [fi for fi in sample_idxs if fi not in span_by_fi]
+    tiles_map: dict[int, np.ndarray] = {}
+    tw, th = max(240, 1920 // cols), max(135, 1080 // cols)
+    if base_needed:
+        expr = "+".join(f"eq(n\\,{i})" for i in base_needed)
+        vf = f"select='{expr}',scale={tw}:{th}:flags=area"
+        cmd = ["ffmpeg", "-v", "error", "-i", str(base_video), "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        assert proc.stdout is not None
+        fb = tw * th * 3
+        for fi in base_needed:
+            buf = proc.stdout.read(fb)
+            if len(buf) < fb:
+                break
+            tiles_map[fi] = np.frombuffer(buf, dtype=np.uint8).reshape((th, tw, 3)).copy()
+        proc.stdout.close()
+        proc.wait()
+
+    # Grab patched frames directly from chunks
+    by_chunk: dict[Path, list[tuple[int, int]]] = {}
+    for fi, (ea, cp) in span_by_fi.items():
+        by_chunk.setdefault(cp, []).append((fi, fi - ea))
+    for cp, pairs in by_chunk.items():
+        pairs.sort(key=lambda x: x[1])
+        expr = "+".join(f"eq(n\\,{rel})" for _, rel in pairs)
+        vf = f"select='{expr}',scale={tw}:{th}:flags=area"
+        cmd = ["ffmpeg", "-v", "error", "-i", str(cp), "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        assert proc.stdout is not None
+        fb = tw * th * 3
+        for fi, _ in pairs:
+            buf = proc.stdout.read(fb)
+            if len(buf) < fb:
+                break
+            tiles_map[fi] = np.frombuffer(buf, dtype=np.uint8).reshape((th, tw, 3)).copy()
+        proc.stdout.close()
+        proc.wait()
+
+    per_sheet = max(1, cols * cols)
+    paths: list[str] = []
+    ordered_ok = [fi for fi in sample_idxs if fi in tiles_map]
+    for bi in range(0, len(ordered_ok), per_sheet):
+        batch = ordered_ok[bi : bi + per_sheet]
+        tiles = [(f"f={fi} {'P' if fi in span_by_fi else 'B'}", tiles_map[fi]) for fi in batch]
+        sheet = build_contact_sheet(tiles, cols=cols, tile_w=tw, tile_h=th)
+        sp = out_dir / f"audit_sheet_{bi // per_sheet:03d}.jpg"
+        cv2.imwrite(str(sp), sheet, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        paths.append(str(sp))
+    return paths
+
+
+def audit_patches(
+    base_video: Path,
+    patch_dir: Path,
+    out_dir: Path,
+    *,
+    only_shots: list[tuple[int, int]] | None = None,
+    fps: float = 1.0,
+    cols: int = 4,
+    skip_full: bool = False,
+) -> dict[str, Any]:
+    """Phase 3: build 1:1 crop-zoom sheets (Suite A) + 1fps full-video sheets (Suite B) with ZERO full encode."""
+    t0 = time.time()
+    src = base_video.expanduser().resolve()
+    pdir = patch_dir.expanduser().resolve()
+    odir = out_dir.expanduser().resolve()
+    odir.mkdir(parents=True, exist_ok=True)
+    idx_data = json.loads((pdir / "patch_index.json").read_text(encoding="utf-8"))
+    info = probe_video(src)
+    all_entries = list(idx_data.get("spans") or [])
+    zoom_entries = (
+        [e for e in all_entries if any(int(e["start"]) < tb and int(e["end"]) > ta for ta, tb in only_shots)]
+        if only_shots
+        else all_entries
+    )
+
+    zoom_paths = _build_zoom_sheets(src, info, zoom_entries, odir)
+    audit_paths = [] if skip_full else _build_full_audit_sheets(src, info, all_entries, odir, fps=fps, cols=cols)
+    manifest = {
+        "base_video": str(src),
+        "patch_index": str(pdir / "patch_index.json"),
+        "zoom_sheets": zoom_paths,
+        "audit_sheets": audit_paths,
+        "spans_zoomed": [e["span_id"] for e in zoom_entries],
+        "elapsed_s": round(time.time() - t0, 2),
+    }
+    mpath = odir / "audit_manifest.json"
+    mpath.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {**manifest, "manifest_path": str(mpath)}
+
+
+def finalize_video(
+    base_video: Path,
+    patch_dir: Path,
+    out_path: Path,
+    *,
+    raw_ref: Path | None = None,
+    hw: bool = False,
+    min_ssim: float = 0.975,
+    min_psnr: float = 39.0,
+    max_bgr_drift: float = 3.0,
+) -> dict[str, Any]:
+    """Phase 4: single-pass BT.709 `libx264 -crf 15` splice + automatic `verify_fidelity` hard gate."""
+    t0 = time.time()
+    src = base_video.expanduser().resolve()
+    pdir = patch_dir.expanduser().resolve()
+    dst = out_path.expanduser().resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    idx_data = json.loads((pdir / "patch_index.json").read_text(encoding="utf-8"))
+    info = probe_video(src)
+    spans = [
+        (int(e["start"]), int(e["end"]), Path(e["chunk_path"]))
+        for e in (idx_data.get("spans") or [])
+        if Path(e["chunk_path"]).exists()
+    ]
+    tmp = dst.with_name(f".{dst.stem}.final_tmp.mp4")
+    _stream_replace_prop_chunks(src, info, spans, tmp, hw=hw)
+    tmp.replace(dst)
+
+    ref = raw_ref.expanduser().resolve() if raw_ref else src
+    fidelity = verify_fidelity(
+        ref,
+        dst,
+        min_ssim=min_ssim,
+        min_psnr=min_psnr,
+        max_bgr_drift=max_bgr_drift,
+    )
+    fid_path = dst.with_suffix(".fidelity.json")
+    fid_path.write_text(json.dumps(fidelity, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "output": str(dst),
+        "chunks_spliced": len(spans),
+        "fidelity": fidelity,
+        "fidelity_json": str(fid_path),
+        "elapsed_s": round(time.time() - t0, 2),
+    }

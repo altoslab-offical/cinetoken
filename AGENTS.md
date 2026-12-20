@@ -39,8 +39,12 @@ Read this before touching any media file. Violating rule #1 burned **383k input 
 | Job | Exact command / MCP tool |
 |---|---|
 | Watermark removal doctor | `ct clean --doctor` |
-| Watermark Stage 1+2B (zero-API) | `tools/vidclean/.venv/bin/vidclean clean in.mp4 --out work.mp4 --vlm agent --hw --json` |
-| Export discover/anchor/audit sheets | `vidclean sheets work.mp4 --mode discover\|anchors\|audit [--grid] --out-dir <dir> --json` |
+| Watermark Stage 1 (BT.709 CRF 15 base) | `tools/vidclean/.venv/bin/vidclean clean in.mp4 --out base.mp4 --vlm agent --json` |
+| **v3.1 Phase 1**: Export discover sheets | `vidclean plan-sheets base.mp4 --out-dir _work/discover --json` |
+| **v3.1 Phase 2**: Non-destructive CRF 10 patches | `vidclean render-patches base.mp4 --plan edit_plan.json --patch-dir _work/patches [--only-shots "a:b"] [--extra-dilate 12] --json` |
+| **v3.1 Phase 3**: 1:1 crop-zoom + 1fps audit | `vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit [--only-shots "a:b"] [--skip-full] --fps 1.0 --json` |
+| **v3.1 Phase 4**: Single-pass CRF 15 + fidelity gate | `vidclean finalize base.mp4 --patch-dir _work/patches --out final.mp4 --raw-ref in.mp4 --json` |
+| Export discover/anchor/audit sheets (v3 compat) | `vidclean sheets work.mp4 --mode discover\|anchors\|audit [--grid] --out-dir <dir> --json` |
 | Apply local SAM 2.1 Tiny (MPS) | `vidclean sam2-apply work.mp4 --boxes boxes.json --out work.mp4 [--extra-dilate 12] --hw --json` |
 | UI-overlap Nano Banana roundtrip | `vidclean ui-export ...` -> built-in `image-generator` -> `vidclean ui-apply ...` |
 | Watermark removal (single-call CLI) | `ct clean input.mp4 --quality invisible --json` (`ct_clean`) |
@@ -69,12 +73,12 @@ Full deep playbook (quality standards, caption presets, tracking reframe, `C6` l
 
 ## 5. Definition of Done (Never Skip)
 
-- **Watermark removal v3 (Zero-API Antigravity-Native — MANDATORY before shipping)**:
-  1. Never stop at Stage 1+2B alone when a video contains in-scene brand props (pink doors, shirt-pocket badges + gray metallic tail, bokeh wall signs + yellow halo arcs, mirrored stone reliefs, or overlapping UI dialog text).
-  2. Run `vidclean sheets --mode discover` -> fan out across **3–4 parallel vision subagents** (`Gemini Helium (Medium)` / equivalent) -> generate gridded anchors (`--mode anchors --grid`) -> run local **`vidclean sam2-apply`** (single MPS process).
-  3. For `ui_overlap` windows (watermark overlapping plot-critical dialog text), prefer **clean unoccluded same-shot reference frame alignment** (`PRE`) or **`vidclean ui-export` + built-in Nano Banana `image-generator` + `vidclean ui-apply`**. Never exempt white/dark pixels inside a brand bumper mask!
-  4. **Mandatory full-video 1fps blind audit**: run `vidclean sheets --mode audit --fps 1.0 --extra-frames <all bumper/prop edge frames>` -> fan out ALL audit sheets across 4 parallel vision subagents without telling them what was patched -> rework ANY flagged defect with `--extra-dilate 12` until **0 visual defects**.
-  5. Also inspect `*_verify.jpg` / `*_flicker_strip.jpg` and verify `ffprobe` (`width/height` exact, audio intact, `dur_diff <= 1.0s`).
+- **Watermark removal v3.1 (Non-Destructive Zero-API SOP — MANDATORY before shipping)**:
+  1. **NEVER repeatedly re-encode the full video** (destroys sharpness and drifts BT.709 color). Build `base.mp4` once with exact BT.709 pipes (`scale=flags=accurate_rnd+full_chroma_int` + `setparams=` + `libx264 -crf 15`).
+  2. **Plan once**: run `vidclean plan-sheets` -> fan out across 3–4 parallel vision subagents (`Gemini Helium (Medium)`) to produce `edit_plan.json` covering all `sam2` (props), `solid_lama` (swirls/seams/blobs), `bumper_propainter` (periodic bumpers), and `ref_transplant` (`ui_overlap` clean frame or Nano Banana `ref_image` PNG).
+  3. **Render disjoint CRF 10 chunks**: run `vidclean render-patches` (supports `--only-shots` for fast single-shot rework). Category precision masks in `sam2_tracker.py` automatically run `multimask_output=True` + bright yellow/green logo core union (prevents dropping half of two-part logos), non-flooding `shirt` anomaly growth (`kf_stride=3`, runaway guard, subtitle protection), `door` strict non-pink warm-tan hand guard, and `wall` 45px warm halo + 24px dark text capture.
+  4. **Dual-tier blind audit (ZERO full-video encode)**: run `vidclean audit-patches` -> fan out **ALL Suite A 1:1 native `BEFORE | AFTER` crop-zoom sheets AND Suite B 1fps full-video sheets** across 4 parallel vision subagents. Rework ONLY failing spans via `--only-shots ... --extra-dilate 12` until 0 HIGH defects and 0 visible watermarks/gray tails/face erasures.
+  5. **Finalize once + hard fidelity gate**: run `vidclean finalize ... --raw-ref input.mp4`. Must print **`fidelity.passed: true`** (`untouched_tiles_4x4_best60` with `max_lag=1`, `PSNR >= 39 dB`, `SSIM >= 0.975`, `max_bgr_drift <= 3.0`; target `>= 41 dB / >= 0.980 / <= 1.5`) and `ffprobe` must show all 4 BT.709 tags (`bt709/bt709/bt709/tv`).
 - **Edited video (`ct qa --render`)**:
   1. `ct qa` prints `PASS` (including `C6` layout overlap & facecam-top check, loudness `-14 LUFS`, `<= -1 dBTP`).
   2. Visually inspect the `ct review` contact sheet before reporting done or staging.

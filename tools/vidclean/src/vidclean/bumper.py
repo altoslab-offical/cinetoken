@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from vidclean.encode import build_audio_copy_args, build_video_encode_args
+from vidclean.encode import build_audio_copy_args, build_decode_vf, build_encode_vf, build_video_encode_args
 from vidclean.engines.roi_inpaint import harmonize_inpaint_patch
 from vidclean.engines.tracked_dual import _BatchedLamaMPS, _MovingProPainterRunner, _round64_clamped
 from vidclean.probe import VideoInfo
@@ -299,13 +299,13 @@ def calibrate_bumper_masks_multi(
             hsv = cv2.cvtColor(crop_u8, cv2.COLOR_BGR2HSV)
             warm_rgb = (crop_f[:, :, 0] < crop_f[:, :, 2] - 15.0) & (crop_f[:, :, 1] > crop_f[:, :, 0] + 10.0)
             warm_hsv = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 135)
-            white_swirl = (hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 205)
-            cand = (diff_b > 18.0) & (warm_rgb | warm_hsv | white_swirl)
+            white_swirl = (hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 185)
+            cand = (diff_b > 16.0) & (warm_rgb | warm_hsv | white_swirl)
             dot_votes += cand.astype(np.int32)
             dot_n += 1
         m_dot = np.zeros((bh, bw), dtype=np.uint8)
         if dot_n >= 3:
-            need = max(2, int(np.ceil(0.60 * dot_n)))
+            need = max(2, int(np.ceil(0.55 * dot_n)))
             m_dot = ((dot_votes >= need) & (st < 72.0)).astype(np.uint8) * 255
             m_dot = _remove_small_cc(m_dot, 12)
 
@@ -326,7 +326,7 @@ def calibrate_bumper_masks_multi(
             if dt + 1 < len(masks) and int((masks[dt + 1] > 0).sum()) < 15000:
                 m = cv2.bitwise_or(m, masks[dt + 1])
         if np.any(m):
-            m = cv2.dilate(_fill_holes(m) if int((m > 0).sum()) < 25000 else m, k17)
+            m = cv2.dilate(_fill_holes(m) if area_m < 25000 else m, k17)
         out_masks.append(m)
 
     active_dts = [dt for dt, m in enumerate(out_masks) if np.any(m)]
@@ -334,10 +334,12 @@ def calibrate_bumper_masks_multi(
         union_all = np.zeros((bh, bw), dtype=np.uint8)
         for dt in active_dts:
             union_all = cv2.bitwise_or(union_all, out_masks[dt])
-        max_env = cv2.dilate(union_all, k21)
-        edge_dts = set(active_dts[:3]) | set(active_dts[-3:])
-        for dt in edge_dts:
-            out_masks[dt] = cv2.bitwise_or(out_masks[dt], max_env)
+        # Never stamp a giant full-frame envelope across actor faces when bumper area is large
+        if int((union_all > 0).sum()) <= 95000:
+            max_env = cv2.dilate(union_all, k21)
+            edge_dts = set(active_dts[:3]) | set(active_dts[-3:])
+            for dt in edge_dts:
+                out_masks[dt] = cv2.bitwise_or(out_masks[dt], max_env)
     return out_masks
 
 
@@ -468,9 +470,52 @@ def _inpaint_window_outside_in(
             _clear_mps()
 
 
+def clean_bumper_entry_swirls(
+    pp: _MovingProPainterRunner,
+    frames: list[np.ndarray],
+    roi: tuple[int, int, int, int],
+    *,
+    start_off: int = 8,
+    end_off: int = 23,
+    dilate_px: int = 21,
+) -> int:
+    """Erase animated white/yellow/green entry swirls strictly on `frames[start_off:end_off]` using neighboring clean anchors."""
+    n = len(frames)
+    sa = max(0, int(start_off))
+    sb = min(n, int(end_off))
+    if sb <= sa:
+        return 0
+    bx1, by1, bx2, by2 = roi
+    bw, bh = bx2 - bx1, by2 - by1
+    k = max(3, dilate_px | 1)
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    masks: list[np.ndarray] = [np.zeros((bh, bw), dtype=np.uint8) for _ in range(n)]
+    active = 0
+    for i in range(sa, sb):
+        crop = frames[i][by1:by2, bx1:bx2]
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        warm = (hh >= 12) & (hh <= 42) & (ss >= 65) & (vv >= 95)
+        green = (hh >= 35) & (hh <= 88) & (ss >= 60) & (vv >= 70)
+        white = (ss < 62) & (vv > 188)
+        m = np.where(warm | green | white, 255, 0).astype(np.uint8)
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        if int(cv2.countNonZero(m)) > 0:
+            masks[i] = cv2.dilate(m, kern)
+            active += 1
+    if active == 0:
+        return 0
+    ctx_a, ctx_b = max(0, sa - 5), min(n, sb + 5)
+    sub_frames = frames[ctx_a:ctx_b]
+    sub_masks = masks[ctx_a:ctx_b]
+    _inpaint_window_outside_in(pp, sub_frames, sub_masks, roi, max_chunk=18)
+    frames[ctx_a:ctx_b] = sub_frames
+    return active
+
+
 def _stream_replace(clean_path: Path, info: VideoInfo, patched: dict[int, np.ndarray], tmp_path: Path) -> None:
     dec = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-i", str(clean_path), "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"],
+        ["ffmpeg", "-v", "error", "-i", str(clean_path), *build_decode_vf(info), "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"],
         stdout=subprocess.PIPE,
     )
     enc = subprocess.Popen(
@@ -478,6 +523,7 @@ def _stream_replace(clean_path: Path, info: VideoInfo, patched: dict[int, np.nda
             "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
             "-s", f"{info.width}x{info.height}", "-r", info.r_frame_rate,
             "-i", "pipe:0", "-i", str(clean_path), "-map", "0:v:0", "-map", "1:a?",
+            *build_encode_vf(info),
             *build_video_encode_args(info, hw=False), *build_audio_copy_args(info),
             "-movflags", "+faststart", str(tmp_path),
         ],

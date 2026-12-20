@@ -445,6 +445,97 @@ def cmd_ui_apply(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_plan_sheets(args: argparse.Namespace) -> int:
+    from vidclean.patch_layer import build_plan_sheets
+
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = build_plan_sheets(Path(args.input), Path(args.out_dir), cols=args.cols)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(f"[vidclean:plan-sheets] shots={res['shots_total']} manifest={res['manifest_path']}")
+    return 0
+
+
+def cmd_render_patches(args: argparse.Namespace) -> int:
+    from vidclean.agent_bridge import parse_shots_spec
+    from vidclean.patch_layer import render_patches
+
+    only = parse_shots_spec(args.only_shots) if args.only_shots else None
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = render_patches(
+            Path(args.input),
+            Path(args.plan),
+            Path(args.patch_dir),
+            only_shots=only,
+            extra_dilate=args.extra_dilate,
+            tracker=args.tracker,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(
+            f"[vidclean:render-patches] rendered={res['spans_rendered']}/{res['spans_total']} "
+            f"elapsed={res['elapsed_s']}s index={res['patch_index']}"
+        )
+    return 0
+
+
+def cmd_audit_patches(args: argparse.Namespace) -> int:
+    from vidclean.agent_bridge import parse_shots_spec
+    from vidclean.patch_layer import audit_patches
+
+    only = parse_shots_spec(args.only_shots) if args.only_shots else None
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = audit_patches(
+            Path(args.input),
+            Path(args.patch_dir),
+            Path(args.out_dir),
+            only_shots=only,
+            fps=args.fps,
+            cols=args.cols,
+            skip_full=args.skip_full,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(
+            f"[vidclean:audit-patches] zoom={len(res['zoom_sheets'])} full={len(res['audit_sheets'])} "
+            f"elapsed={res['elapsed_s']}s manifest={res['manifest_path']}"
+        )
+    return 0
+
+
+def cmd_finalize(args: argparse.Namespace) -> int:
+    from vidclean.patch_layer import finalize_video
+
+    raw_ref = Path(args.raw_ref) if args.raw_ref else None
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = finalize_video(
+            Path(args.input),
+            Path(args.patch_dir),
+            Path(args.out),
+            raw_ref=raw_ref,
+            hw=args.hw,
+            min_ssim=args.min_ssim,
+            min_psnr=args.min_psnr,
+            max_bgr_drift=args.max_bgr_drift,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        fid = res["fidelity"]
+        print(
+            f"[vidclean:finalize] passed={fid['passed']} psnr={fid['avg_psnr']} ssim={fid['avg_ssim']} "
+            f"drift={fid['max_bgr_drift']} out={res['output']}"
+        )
+    return 0 if res["fidelity"]["passed"] else 1
+
+
 def cmd_setup_ai(_: argparse.Namespace) -> int:
     res = setup_ai()
     print("[vidclean] AI environment ready:", res)
@@ -541,6 +632,46 @@ def build_parser() -> argparse.ArgumentParser:
     uia_p.add_argument("--hw", action="store_true", help="Use Apple VideoToolbox hardware encoder")
     uia_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
     uia_p.set_defaults(func=cmd_ui_apply)
+
+    ps_p = sub.add_parser("plan-sheets", help="Phase 1 (v3.1): export discover contact sheets once")
+    ps_p.add_argument("input", help="Base video file path")
+    ps_p.add_argument("--out-dir", required=True, help="Output directory for discover sheets + manifest.json")
+    ps_p.add_argument("--cols", type=int, default=4, help="Grid columns")
+    ps_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    ps_p.set_defaults(func=cmd_plan_sheets)
+
+    rp_p = sub.add_parser("render-patches", help="Phase 2 (v3.1): render disjoint CRF 10 patch chunks from edit_plan.json")
+    rp_p.add_argument("input", help="Base video file path")
+    rp_p.add_argument("--plan", required=True, help="Path to edit_plan.json")
+    rp_p.add_argument("--patch-dir", required=True, help="Directory holding chunks/ and patch_index.json")
+    rp_p.add_argument("--only-shots", help="Optional comma-separated start:end filter for targeted rework")
+    rp_p.add_argument("--extra-dilate", type=int, default=0, help="Extra dilation pixels for rework passes")
+    rp_p.add_argument("--tracker", default="fast", choices=["fast", "video"])
+    rp_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    rp_p.set_defaults(func=cmd_render_patches)
+
+    ap_p = sub.add_parser("audit-patches", help="Phase 3 (v3.1): Suite A 1:1 crop zooms + Suite B 1fps full scan")
+    ap_p.add_argument("input", help="Base video file path")
+    ap_p.add_argument("--patch-dir", required=True, help="Directory holding chunks/ and patch_index.json")
+    ap_p.add_argument("--out-dir", required=True, help="Output directory for zoom/audit sheets")
+    ap_p.add_argument("--only-shots", help="Optional comma-separated start:end filter for targeted zoom audit")
+    ap_p.add_argument("--fps", type=float, default=1.0, help="Full-video audit sampling fps")
+    ap_p.add_argument("--cols", type=int, default=4, help="Grid columns for full-video audit sheets")
+    ap_p.add_argument("--skip-full", action="store_true", help="Only build 1:1 crop-zoom sheets (fast rework check)")
+    ap_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    ap_p.set_defaults(func=cmd_audit_patches)
+
+    fn_p = sub.add_parser("finalize", help="Phase 4 (v3.1): single-pass BT.709 CRF 15 splice + fidelity gate")
+    fn_p.add_argument("input", help="Base video file path")
+    fn_p.add_argument("--patch-dir", required=True, help="Directory holding chunks/ and patch_index.json")
+    fn_p.add_argument("--out", required=True, help="Final output MP4 path")
+    fn_p.add_argument("--raw-ref", help="Optional raw source MP4 for verify_fidelity comparison")
+    fn_p.add_argument("--hw", action="store_true", help="Use VideoToolbox hardware encoder (12M+ / 2.5x floor)")
+    fn_p.add_argument("--min-ssim", type=float, default=0.975)
+    fn_p.add_argument("--min-psnr", type=float, default=39.0)
+    fn_p.add_argument("--max-bgr-drift", type=float, default=3.0)
+    fn_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    fn_p.set_defaults(func=cmd_finalize)
 
     ai_p = sub.add_parser("setup-ai", help="Download ProPainter & LaMa weights after uv sync --extra ai")
     ai_p.set_defaults(func=cmd_setup_ai)
