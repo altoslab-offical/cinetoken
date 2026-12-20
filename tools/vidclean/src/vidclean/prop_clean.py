@@ -262,9 +262,19 @@ def decide_prop_protect_mask(
         prot = cv2.dilate((person_mask > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
 
     if non_brand_boxes:
-        sub_prot = build_dark_outline_protect_mask(frame_bgr, non_brand_boxes, solid_rect=True)
-        if np.any(sub_prot):
-            prot = np.maximum(prot, sub_prot)
+        eff_nb = non_brand_boxes
+        if rule in ("pink_door", "clothing"):
+            # Never let a garbled OCR misread of the brand URL inside prop_box self-protect as a subtitle!
+            eff_nb = [
+                (bx1, by1, bx2, by2)
+                for bx1, by1, bx2, by2 in non_brand_boxes
+                if (by1 >= int(0.76 * h) or by2 <= int(0.16 * h))
+                or (min(bx2, x2) <= max(bx1, x1) or min(by2, y2) <= max(by1, y1))
+            ]
+        if eff_nb:
+            sub_prot = build_dark_outline_protect_mask(frame_bgr, eff_nb, solid_rect=True)
+            if np.any(sub_prot):
+                prot = np.maximum(prot, sub_prot)
     return prot, rule
 
 
