@@ -193,27 +193,32 @@ def _get_face_hair_mask(frame_bgr: np.ndarray) -> np.ndarray:
 
 
 def _get_true_hand_skin_mask(frame_bgr: np.ndarray, person_mask: np.ndarray) -> np.ndarray:
-    """Razor-tight hand/skin mask strictly excluding pink doors (H>=152), white shirts (S<35), and mango yellow (S>155)."""
+    """Razor-tight hand/skin mask using RGB+Hue physics rejecting pink/magenta doors (B>=G-6) and yellow logos."""
     pm_bin = person_mask > 127
     if not np.any(pm_bin):
         return np.zeros(frame_bgr.shape[:2], dtype=np.uint8)
-    ycrcb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2YCrCb)
-    y_ch, cr, cb = ycrcb[:, :, 0], ycrcb[:, :, 1], ycrcb[:, :, 2]
+    b_c = frame_bgr[:, :, 0].astype(np.int16)
+    g_c = frame_bgr[:, :, 1].astype(np.int16)
+    r_c = frame_bgr[:, :, 2].astype(np.int16)
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    hh, hs = hsv[:, :, 0], hsv[:, :, 1]
+    hh, hs, hv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
     skin = (
         pm_bin
-        & (cr >= 136)
-        & (cr <= 172)
-        & (cb >= 82)
-        & (cb <= 125)
-        & (y_ch > 55)
-        & (hh >= 3)
-        & (hh <= 22)
-        & (hs >= 35)
-        & (hs <= 155)
-    )
-    return skin.astype(np.uint8) * 255
+        & (r_c - g_c >= 12)
+        & (g_c - b_c >= 14)
+        & (hh >= 9)
+        & (hh <= 17)
+        & (hs >= 30)
+        & (hs <= 130)
+        & (hv > 55)
+    ).astype(np.uint8) * 255
+    skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    n_cc, lbl, stats, _ = cv2.connectedComponentsWithStats(skin)
+    out = np.zeros_like(skin)
+    for idx in range(1, n_cc):
+        if stats[idx, cv2.CC_STAT_AREA] >= 2500:
+            out[lbl == idx] = 255
+    return out
 
 
 def decide_prop_protect_mask(
@@ -245,11 +250,10 @@ def decide_prop_protect_mask(
 
     if pink_frac >= 0.20:
         rule = "pink_door"
-        face_hair = _get_face_hair_mask(frame_bgr)
         hand_skin = _get_true_hand_skin_mask(frame_bgr, person_mask)
         if np.any(hand_skin):
             hand_skin = cv2.dilate(hand_skin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-        prot = np.maximum(face_hair, hand_skin)
+        prot = hand_skin
     elif person_overlap >= 0.72 and area_frac <= 0.025:
         rule = "clothing"
         prot = _get_face_hair_mask(frame_bgr)
@@ -589,8 +593,17 @@ def _build_tight_prop_mask(
     pink_frac_border = float(np.mean((((bh_pix >= 152) | (bh_pix <= 8)) & (bs_pix >= 35) & (bv_pix >= 75)))) if bh_pix.size else 0.0
 
     if pink_frac_border >= 0.25:
-        text_m = (np.abs(gray - bg_med) > 20.0) | ((ch >= 10) & (ch <= 85) & (cs > 65)) | (cv_ < 115)
-        dil_k = (9, 9)
+        text_m = (np.abs(gray - bg_med) > 16.0) | ((ch >= 10) & (ch <= 85) & (cs > 55)) | (cv_ < 130)
+        comb = np.maximum(filled_logo, text_m.astype(np.uint8) * 255)
+        comb = cv2.morphologyEx(comb, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
+        hull_cnts, _ = cv2.findContours(comb, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        hull_m = np.zeros_like(comb)
+        for hc in hull_cnts:
+            if cv2.contourArea(hc) >= 24:
+                cv2.drawContours(hull_m, [cv2.convexHull(hc)], -1, 255, cv2.FILLED)
+        comb = cv2.dilate(hull_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+        mask[y1:y2, x1:x2] = comb
+        return mask
     elif bg_med > 165.0:
         # If box is on white shirt (bg_med > 165), avoid masking plain shirt folds
         text_m = (np.abs(gray - bg_med) > 28.0) | (cs > 75) | (cv_ < 120)
