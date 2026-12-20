@@ -1430,13 +1430,14 @@ def propainter_adaptive_clip(
     if len(kf) < 2:
         kf = [0, t_len - 1]
 
-    min_h = 160 if rh >= 160 else 128
+    # Guard against ProPainter/RAFT NaN when crop height < 192 on MPS (Video 12 v3 fix)
+    min_h = 192 if rh >= 192 else max(128, (rh // 8) * 8)
     dw = max(128, min(max_w, ((int(round(rw * scale)) + 7) // 8) * 8))
     dh = max(min_h, min(max_h, ((int(round(rh * scale)) + 7) // 8) * 8))
     if dw > rw:
         dw = max(64, (rw // 8) * 8)
     if dh > rh:
-        dh = max(64, (rh // 8) * 8)
+        dh = max(min_h if rh >= min_h else 64, (rh // 8) * 8)
 
     crops_sm = [
         cv2.resize(crops_full[k], (dw, dh), interpolation=cv2.INTER_AREA) if (dw, dh) != (rw, rh) else crops_full[k]
@@ -1461,14 +1462,41 @@ def propainter_adaptive_clip(
         if c1 - c0 < 2:
             c0 = max(0, c1 - 2)
             ov = max(0, pos - c0)
-        sub_out = pp.inpaint_clip(
-            crops_sm[c0:c1],
-            masks_sm[c0:c1],
-            raft_iters=raft_iters,
-            neighbor_len=neighbor_len,
-            neighbor_stride=neighbor_stride,
-            ref_stride=ref_stride,
-        )
+        try:
+            sub_out = pp.inpaint_clip(
+                crops_sm[c0:c1],
+                masks_sm[c0:c1],
+                raft_iters=raft_iters,
+                neighbor_len=neighbor_len,
+                neighbor_stride=neighbor_stride,
+                ref_stride=ref_stride,
+            )
+        except RuntimeError as exc:
+            if "non-finite" not in str(exc).lower():
+                raise
+            # Safe MPS fallback: retry chunk at min_h>=192 or fall back to LaMa on degenerate mask/crop
+            if dh < 192:
+                retry_crops = [cv2.resize(c, (max(192, dw), 192), interpolation=cv2.INTER_CUBIC) for c in crops_sm[c0:c1]]
+                retry_masks = [cv2.resize(m, (max(192, dw), 192), interpolation=cv2.INTER_NEAREST) for m in masks_sm[c0:c1]]
+                try:
+                    raw_r = pp.inpaint_clip(retry_crops, retry_masks, raft_iters=4, neighbor_len=8, neighbor_stride=8, ref_stride=12)
+                    sub_out = [cv2.resize(r, (dw, dh), interpolation=cv2.INTER_AREA) for r in raw_r]
+                except RuntimeError:
+                    lama_fb = _BatchedLamaMPS(target_hw=(max(192, _round64_clamped(dh, 512)), max(192, _round64_clamped(dw, 512))))
+                    sub_out = lama_fb.inpaint_batch(
+                        crops_sm[c0:c1],
+                        [(m > 127).astype(np.float32) for m in masks_sm[c0:c1]],
+                        max_subbatch=8,
+                    )
+                    del lama_fb
+            else:
+                lama_fb = _BatchedLamaMPS(target_hw=(max(192, _round64_clamped(dh, 512)), max(192, _round64_clamped(dw, 512))))
+                sub_out = lama_fb.inpaint_batch(
+                    crops_sm[c0:c1],
+                    [(m > 127).astype(np.float32) for m in masks_sm[c0:c1]],
+                    max_subbatch=8,
+                )
+                del lama_fb
         for ii, idx_kf in enumerate(range(c0, c1)):
             cur_arr = sub_out[ii].astype(np.float32)
             if not np.all(np.isfinite(cur_arr)):
@@ -1918,17 +1946,40 @@ def run_tracked_dual(
                 if raw_sides[i - 1] == raw_sides[i + 1] and raw_sides[i] != raw_sides[i - 1]:
                     sides[i] = raw_sides[i - 1]
 
-        # 1. Banner removal FIRST (at 0.6x crop scale by default)
+        # 1. Banner removal FIRST — check BOTH L and R directly inside bin_mask (never miss inverted traj["side"]!)
         tb0 = time.time()
-        run_start = 0
-        while run_start < n:
-            sd = sides[run_start]
-            run_end = run_start + 1
-            while run_end < n and sides[run_end] == sd:
-                run_end += 1
+        banner_targets: dict[str, list[int]] = {}
+        for sd_chk, ban_chk in banners.items():
+            m_b = ban_chk.bin_mask > 0.5
+            act: list[int] = []
+            for fk in range(n):
+                if sides[fk] == sd_chk:
+                    act.append(fk)
+                    continue
+                sub_chk = batch[fk][ban_chk.y : ban_chk.y + ban_chk.h, ban_chk.x : ban_chk.x + ban_chk.w]
+                if sub_chk.shape[:2] != m_b.shape:
+                    continue
+                hsv_c = cv2.cvtColor(sub_chk, cv2.COLOR_BGR2HSV)
+                y_c = int(((hsv_c[:, :, 0] >= 15) & (hsv_c[:, :, 0] <= 36) & (hsv_c[:, :, 1] >= 165) & (hsv_c[:, :, 2] >= 175) & m_b).sum())
+                g_c = int(((hsv_c[:, :, 0] >= 36) & (hsv_c[:, :, 0] <= 84) & (hsv_c[:, :, 1] >= 130) & (hsv_c[:, :, 2] >= 100) & m_b).sum())
+                if y_c >= 800 and g_c >= 50:
+                    act.append(fk)
+            if act:
+                banner_targets[sd_chk] = act
 
+        for sd, active_fks in banner_targets.items():
             ban = banners.get(sd)
-            if ban is not None:
+            if ban is None:
+                continue
+            # Split active_fks into contiguous runs
+            runs_b: list[list[int]] = []
+            for fk in active_fks:
+                if not runs_b or fk != runs_b[-1][-1] + 1:
+                    runs_b.append([fk])
+                else:
+                    runs_b[-1].append(fk)
+            for run_b in runs_b:
+                run_start, run_end = run_b[0], run_b[-1] + 1
                 shot_spans: list[list[int]] = []
                 cur_s: list[int] = []
                 for fk in range(run_start, run_end):
@@ -1945,7 +1996,7 @@ def run_tracked_dual(
                 f3 = ban.feather[:, :, None]
 
                 if logo_mode == "propainter" and propainter is not None:
-                    # Fast ultra-smooth static corner banners: LaMa keyframes (stride=4 static / 2 motion)
+                    # Fast ultra-smooth static corner banners: LaMa keyframes (stride=6 static / 3 motion)
                     # + bidirectional DIS optical-flow midpoint interpolation + border-gated EMA (<0.85x flicker, 6x faster)
                     ban_target = (
                         (ban.h, ban.w)
@@ -2152,8 +2203,6 @@ def run_tracked_dual(
                             ).astype(np.uint8)
                         if prev_raw_ban is not None and prev_ema_ban is not None:
                             banner_ema_state[sd] = (prev_raw_ban, prev_ema_ban)
-
-            run_start = run_end
         stage_t["banner"] += time.time() - tb0
 
         # 2. Collect lookahead async OCR + mango-icon futures & compute shot cuts

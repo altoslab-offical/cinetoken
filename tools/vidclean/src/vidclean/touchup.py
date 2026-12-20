@@ -11,15 +11,17 @@ import numpy as np
 from vidclean.brand_ocr import (
     brand_span_box,
     build_dark_outline_protect_mask,
-    detect_mango_leaf_icons,
+    detect_strict_mango_emblems,
     expand_block,
     group_brand_boxes,
     is_brand,
     ocr_frame,
 )
 from vidclean.encode import build_audio_copy_args
+from vidclean.engines.roi_inpaint import harmonize_inpaint_patch
 from vidclean.engines.tracked_dual import _BatchedLamaMPS
 from vidclean.probe import probe_video
+from vidclean.prop_clean import _build_tight_prop_mask, decide_prop_protect_mask, get_person_mask
 
 
 def _bucket_512_hw(rcw: int, rch: int) -> tuple[int, int]:
@@ -40,7 +42,7 @@ def touch_up(
     raw_path: Path,
     audit_result: dict,
     out_path: Path,
-    dilate_px: int = 25,
+    dilate_px: int = 9,
 ) -> Path:
     """Re-process only frames within ±6 of OCR/icon audit hits (CRF 14) + audio cleanly."""
     hits = list(audit_result.get("hits", [])) + list(audit_result.get("icon_details", []))
@@ -174,7 +176,7 @@ def touch_up(
             ]
             cur_icons = [
                 b
-                for b in detect_mango_leaf_icons(f)
+                for b in detect_strict_mango_emblems(f)
                 if b[1] >= top_y and (b[2] - b[0]) * (b[3] - b[1]) <= max_icon_area
             ]
             non_b = [box for txt, _, box in ocr_hits if not is_brand(txt)]
@@ -190,11 +192,18 @@ def touch_up(
             if not boxes:
                 continue
 
+            pm = get_person_mask(f, accurate=False)
             raw_mask = np.zeros((info.height, info.width), dtype=np.uint8)
+            prot = build_dark_outline_protect_mask(f, non_b, solid_rect=True)
             for b in boxes:
                 ex = expand_block(f, b)
-                raw_mask[ex[1] : ex[3], ex[0] : ex[2]] = 255
-            mask_d = cv2.dilate(raw_mask, dilate_kern)
+                tight_m = _build_tight_prop_mask(f, ex)
+                box_prot, _ = decide_prop_protect_mask(f, ex, pm, non_b)
+                if np.any(box_prot):
+                    tight_m = np.where(box_prot > 0, 0, tight_m).astype(np.uint8)
+                    prot = np.maximum(prot, np.where(_build_tight_prop_mask(f, ex) > 0, box_prot, 0).astype(np.uint8))
+                raw_mask = np.maximum(raw_mask, tight_m)
+            mask_d = cv2.dilate(raw_mask, dilate_kern) if dilate_px > 0 else raw_mask
             prot_solid = build_dark_outline_protect_mask(f, non_b, solid_rect=True)
             prot_glyph = build_dark_outline_protect_mask(f, non_b, solid_rect=False)
             sub_zone = (prot_solid > 0) & (prot_glyph == 0)
@@ -211,7 +220,6 @@ def touch_up(
                 if np.any(telea_m):
                     repaired_t = cv2.inpaint(f, telea_m, 5, cv2.INPAINT_TELEA)
                     f[telea_m > 0] = repaired_t[telea_m > 0]
-            prot = prot_solid
             if np.any(prot):
                 mask_d[prot > 0] = 0
             if not np.any(mask_d):
@@ -248,13 +256,14 @@ def touch_up(
             b_masks = [it[6] for it in items]
             rep_list = lama.inpaint_batch(b_crops, b_masks, target_hw=(inf_h, inf_w), max_subbatch=16)
             for (fi, rcx1, rcy1, rcw, rch, _, r_mask, r_prot), rep in zip(items, rep_list):
-                r_feather = cv2.GaussianBlur(r_mask, (9, 9), 2.5)
-                r_feather = np.clip(np.maximum(r_feather, r_mask), 0.0, 1.0)
+                cur_patch = batch[fi][rcy1 : rcy1 + rch, rcx1 : rcx1 + rcw].astype(np.float32)
+                rep_h = harmonize_inpaint_patch(cur_patch, rep.astype(np.float32), (r_mask > 0.5).astype(np.uint8) * 255)
+                r_feather = cv2.GaussianBlur(r_mask, (11, 11), 2.5)
+                r_feather = np.clip(np.maximum(r_feather, r_mask * 0.92), 0.0, 1.0)
                 if np.any(r_prot):
                     r_feather = np.where(r_prot > 0, 0.0, r_feather)
                 rf3 = r_feather[:, :, None]
-                cur_patch = batch[fi][rcy1 : rcy1 + rch, rcx1 : rcx1 + rcw].astype(np.float32)
-                comp = rep.astype(np.float32) * rf3 + cur_patch * (1.0 - rf3)
+                comp = rep_h * rf3 + cur_patch * (1.0 - rf3)
                 batch[fi][rcy1 : rcy1 + rch, rcx1 : rcx1 + rcw] = np.clip(comp, 0, 255).astype(np.uint8)
 
         for f in batch:

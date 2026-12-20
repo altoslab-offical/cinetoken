@@ -6,6 +6,7 @@ import gc
 import platform
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -21,10 +22,9 @@ from vidclean.brand_ocr import (
     is_partial_brand_near_yellow,
     ocr_frame,
 )
-from vidclean.bumper import _inpaint_window_outside_in
 from vidclean.encode import build_audio_copy_args, build_video_encode_args
 from vidclean.engines.roi_inpaint import harmonize_inpaint_patch
-from vidclean.engines.tracked_dual import _BatchedLamaMPS, _MovingProPainterRunner, _round64_clamped, propainter_adaptive_clip
+from vidclean.engines.tracked_dual import _BatchedLamaMPS, _round64_clamped
 from vidclean.probe import VideoInfo
 
 _IS_MACOS = platform.system() == "Darwin"
@@ -158,18 +158,77 @@ def get_face_skin_mask(bgr: np.ndarray, person_mask: np.ndarray | None = None) -
     return prot
 
 
+def _get_face_hair_mask(frame_bgr: np.ndarray) -> np.ndarray:
+    """Protect Apple Vision detected faces expanded +28% top (hair) and +14% sides/bottom."""
+    h, w = frame_bgr.shape[:2]
+    prot = np.zeros((h, w), dtype=np.uint8)
+    if not _IS_MACOS:
+        return prot
+    try:
+        import Vision
+        from CoreFoundation import NSData
+
+        ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if ok:
+            data = NSData.dataWithBytes_length_(buf.tobytes(), len(buf))
+            handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
+            req = Vision.VNDetectFaceRectanglesRequest.alloc().initWithCompletionHandler_(None)
+            ok_r, _ = handler.performRequests_error_([req], None)
+            if ok_r and req.results():
+                for face in req.results():
+                    bb = face.boundingBox()
+                    fx1 = int(round(bb.origin.x * w))
+                    fy1 = int(round((1.0 - bb.origin.y - bb.size.height) * h))
+                    fx2 = int(round((bb.origin.x + bb.size.width) * w))
+                    fy2 = int(round((1.0 - bb.origin.y) * h))
+                    fw = max(8, fx2 - fx1)
+                    fh = max(8, fy2 - fy1)
+                    px = int(round(0.14 * fw))
+                    pt = int(round(0.28 * fh))
+                    pb = int(round(0.14 * fh))
+                    prot[max(0, fy1 - pt) : min(h, fy2 + pb), max(0, fx1 - px) : min(w, fx2 + px)] = 255
+    except Exception:
+        pass
+    return prot
+
+
+def _get_true_hand_skin_mask(frame_bgr: np.ndarray, person_mask: np.ndarray) -> np.ndarray:
+    """Razor-tight hand/skin mask strictly excluding pink doors (H>=152), white shirts (S<35), and mango yellow (S>155)."""
+    pm_bin = person_mask > 127
+    if not np.any(pm_bin):
+        return np.zeros(frame_bgr.shape[:2], dtype=np.uint8)
+    ycrcb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2YCrCb)
+    y_ch, cr, cb = ycrcb[:, :, 0], ycrcb[:, :, 1], ycrcb[:, :, 2]
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    hh, hs = hsv[:, :, 0], hsv[:, :, 1]
+    skin = (
+        pm_bin
+        & (cr >= 136)
+        & (cr <= 172)
+        & (cb >= 82)
+        & (cb <= 125)
+        & (y_ch > 55)
+        & (hh >= 3)
+        & (hh <= 22)
+        & (hs >= 35)
+        & (hs <= 155)
+    )
+    return skin.astype(np.uint8) * 255
+
+
 def decide_prop_protect_mask(
     frame_bgr: np.ndarray,
     prop_box: tuple[int, int, int, int],
     person_mask: np.ndarray,
     non_brand_boxes: list[tuple[int, int, int, int]] | None = None,
 ) -> tuple[np.ndarray, str]:
-    """Apply background-vs-clothing foreground protection rule + subtitle protection.
+    """Apply pink-door, clothing, and background foreground protection rules + subtitle protection.
 
-    - Rule 1 (Background / Object prop — wall sign, pink door): overlap < 0.72 OR area > 2.5% ->
-      subtract dilated full person mask (protects heads, hair, hands grabbing doorknobs).
+    - Rule 1 (Pink-door prop): pink_frac >= 0.20 inside prop_box ->
+      protect face/hair + razor-tight true hand skin (never zero out pink door panel!).
     - Rule 2 (On-clothing prop — shirt pocket badge): overlap >= 0.72 AND area <= 2.5% ->
-      subtract ONLY face/skin mask so shirt fabric can be cleanly inpainted.
+      subtract ONLY face/hair mask so shirt fabric can be cleanly inpainted.
+    - Rule 3 (Background wall signs): subtract dilated full person mask (protects heads, hair, hands).
     """
     h, w = frame_bgr.shape[:2]
     x1, y1, x2, y2 = [max(0, int(v)) for v in prop_box]
@@ -178,36 +237,25 @@ def decide_prop_protect_mask(
     roi_pm = person_mask[y1:y2, x1:x2] if (x2 > x1 and y2 > y1) else np.zeros((1, 1), dtype=np.uint8)
     person_overlap = float(np.mean(roi_pm > 127))
 
-    if person_overlap >= 0.72 and area_frac <= 0.025:
-        rule = "clothing"
-        # Protect actual detected faces/heads ONLY (YCrCb skin heuristic false-positives on pink doors & warm badges)
-        prot = np.zeros((h, w), dtype=np.uint8)
-        if _IS_MACOS:
-            try:
-                import Vision
-                from CoreFoundation import NSData
+    pink_frac = 0.0
+    if x2 > x1 and y2 > y1:
+        roi_hsv = cv2.cvtColor(frame_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+        rh, rs, rv = roi_hsv[:, :, 0], roi_hsv[:, :, 1], roi_hsv[:, :, 2]
+        pink_frac = float(np.mean((((rh >= 152) | (rh <= 8)) & (rs >= 35) & (rv >= 75))))
 
-                ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                if ok:
-                    data = NSData.dataWithBytes_length_(buf.tobytes(), len(buf))
-                    handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
-                    req = Vision.VNDetectFaceRectanglesRequest.alloc().initWithCompletionHandler_(None)
-                    ok_r, _ = handler.performRequests_error_([req], None)
-                    if ok_r and req.results():
-                        for face in req.results():
-                            bb = face.boundingBox()
-                            fx1 = int(round(bb.origin.x * w))
-                            fy1 = int(round((1.0 - bb.origin.y - bb.size.height) * h))
-                            fx2 = int(round((bb.origin.x + bb.size.width) * w))
-                            fy2 = int(round((1.0 - bb.origin.y) * h))
-                            pw = int(round(0.18 * max(8, fx2 - fx1)))
-                            ph = int(round(0.18 * max(8, fy2 - fy1)))
-                            prot[max(0, fy1 - ph) : min(h, fy2 + ph), max(0, fx1 - pw) : min(w, fx2 + pw)] = 255
-            except Exception:
-                pass
+    if pink_frac >= 0.20:
+        rule = "pink_door"
+        face_hair = _get_face_hair_mask(frame_bgr)
+        hand_skin = _get_true_hand_skin_mask(frame_bgr, person_mask)
+        if np.any(hand_skin):
+            hand_skin = cv2.dilate(hand_skin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        prot = np.maximum(face_hair, hand_skin)
+    elif person_overlap >= 0.72 and area_frac <= 0.025:
+        rule = "clothing"
+        prot = _get_face_hair_mask(frame_bgr)
     else:
         rule = "background"
-        prot = cv2.dilate((person_mask > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        prot = cv2.dilate((person_mask > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
 
     if non_brand_boxes:
         sub_prot = build_dark_outline_protect_mask(frame_bgr, non_brand_boxes, solid_rect=True)
@@ -376,6 +424,28 @@ def discover_prop_shots(
     return flagged
 
 
+def _compute_shot_person_masks(frames: list[np.ndarray], *, step: int = 2) -> list[np.ndarray]:
+    """Compute Apple Vision person masks on strided frames in parallel and fill intermediates."""
+    n = len(frames)
+    if n == 0:
+        return []
+    eff_step = max(1, int(step))
+    picks = sorted(set(list(range(0, n, eff_step)) + [n - 1]))
+    results: dict[int, np.ndarray] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(picks))) as ex:
+        futs = {k: ex.submit(get_person_mask, frames[k], accurate=False) for k in picks}
+        for k, fut in futs.items():
+            results[k] = fut.result()
+    out: list[np.ndarray] = []
+    for i in range(n):
+        if i in results:
+            out.append(results[i])
+        else:
+            nearest = min(picks, key=lambda k: abs(k - i))
+            out.append(results[nearest])
+    return out
+
+
 def _build_tracks_for_shot(
     frames: list[np.ndarray],
     *,
@@ -383,17 +453,22 @@ def _build_tracks_for_shot(
     templates: list[np.ndarray] | None = None,
     anchor_step: int = 5,
 ) -> tuple[list[dict[int, tuple[int, int, int, int]]], dict[int, list[tuple[int, int, int, int]]]]:
-    """Run anchor detection every `anchor_step` frames and bidirectionally track each prop cluster."""
+    """Run anchor detection every `anchor_step` frames (parallelized Vision) and bidirectionally track each prop."""
     n = len(frames)
     h, w = frames[0].shape[:2]
     picks = sorted(set(list(range(0, n, anchor_step)) + [n - 1]))
     anchors: dict[int, list[tuple[int, int, int, int]]] = {}
     non_brands: dict[int, list[tuple[int, int, int, int]]] = {}
-    for k in picks:
-        bs, nb = _detect_props_in_frame(frames[k], top_ignore_y=top_ignore_y, templates=templates)
-        if bs:
-            anchors[k] = bs
-        non_brands[k] = nb
+    with ThreadPoolExecutor(max_workers=min(6, len(picks))) as ex:
+        futs = {
+            k: ex.submit(_detect_props_in_frame, frames[k], top_ignore_y=top_ignore_y, templates=templates)
+            for k in picks
+        }
+        for k in picks:
+            bs, nb = futs[k].result()
+            if bs:
+                anchors[k] = bs
+            non_brands[k] = nb
 
     if not anchors:
         return [], non_brands
@@ -508,26 +583,37 @@ def _build_tight_prop_mask(
     # Border median estimates background wall/door/shirt luminance cleanly
     b_pix = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
     bg_med = float(np.median(b_pix)) if b_pix.size else float(np.median(gray))
-    text_m = (np.abs(gray - bg_med) > 22.0) | (cs > 65) | (cv_ < 115)
-    # If box is on white shirt (bg_med > 165), avoid masking plain shirt folds
-    if bg_med > 165.0:
+    bh_pix = np.concatenate([ch[0, :], ch[-1, :], ch[:, 0], ch[:, -1]])
+    bs_pix = np.concatenate([cs[0, :], cs[-1, :], cs[:, 0], cs[:, -1]])
+    bv_pix = np.concatenate([cv_[0, :], cv_[-1, :], cv_[:, 0], cv_[:, -1]])
+    pink_frac_border = float(np.mean((((bh_pix >= 152) | (bh_pix <= 8)) & (bs_pix >= 35) & (bv_pix >= 75)))) if bh_pix.size else 0.0
+
+    if pink_frac_border >= 0.25:
+        text_m = (np.abs(gray - bg_med) > 20.0) | ((ch >= 10) & (ch <= 85) & (cs > 65)) | (cv_ < 115)
+        dil_k = (9, 9)
+    elif bg_med > 165.0:
+        # If box is on white shirt (bg_med > 165), avoid masking plain shirt folds
         text_m = (np.abs(gray - bg_med) > 28.0) | (cs > 75) | (cv_ < 120)
+        dil_k = (13, 13)
+    else:
+        text_m = (np.abs(gray - bg_med) > 22.0) | (cs > 65) | (cv_ < 115)
+        dil_k = (13, 13)
 
     comb = np.maximum(filled_logo, text_m.astype(np.uint8) * 255)
     comb = cv2.morphologyEx(comb, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-    comb = cv2.dilate(comb, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    comb = cv2.dilate(comb, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, dil_k))
     mask[y1:y2, x1:x2] = comb
     return mask
 
 
 def _inpaint_prop_track(
-    pp: _MovingProPainterRunner,
+    lama: _BatchedLamaMPS,
     frames: list[np.ndarray],
     track_boxes: dict[int, tuple[int, int, int, int]],
     person_masks: list[np.ndarray],
     non_brands: dict[int, list[tuple[int, int, int, int]]],
 ) -> tuple[int, str]:
-    """Inpaint a single prop track across all frames of one shot with foreground protection."""
+    """Inpaint a single prop track across one shot via LaMa keyframes + 0.5x DIS flow + border-gated EMA."""
     n = len(frames)
     h, w = frames[0].shape[:2]
     all_b = list(track_boxes.values())
@@ -557,8 +643,8 @@ def _inpaint_prop_track(
         nearest_nb = non_brands.get(min(non_brands, key=lambda k: abs(k - i)), []) if non_brands else []
         m_full = _build_tight_prop_mask(frames[i], box)
         prot_full, rule = decide_prop_protect_mask(frames[i], box, person_masks[i], nearest_nb)
-        if rule == "clothing":
-            rule_used = "clothing"
+        if rule in ("clothing", "pink_door"):
+            rule_used = rule
         m_crop = m_full[ry1 : ry1 + bh, rx1 : rx1 + bw]
         p_crop = prot_full[ry1 : ry1 + bh, rx1 : rx1 + bw]
         if np.any(p_crop):
@@ -567,70 +653,194 @@ def _inpaint_prop_track(
         masks_full.append(m_crop)
         prots_crop.append(p_crop)
 
-    if not any(np.any(m) for m in masks_full):
+    active = [i for i in range(n) if np.any(masks_full[i])]
+    if not active:
         return 0, rule_used
 
-    roi = (rx1, ry1, rx1 + bw, ry1 + bh)
-    if n >= 2:
-        # Preserve exact protected pixels during blending
-        orig_crops = [fr[ry1 : ry1 + bh, rx1 : rx1 + bw].copy() for fr in frames]
-        dw = max(128, min(384, ((int(round(bw * 0.65)) + 7) // 8) * 8))
-        dh = max(128, min(208, ((int(round(bh * 0.65)) + 7) // 8) * 8))
-        if dw > bw:
-            dw = max(64, (bw // 8) * 8)
-        if dh > bh:
-            dh = max(64, (bh // 8) * 8)
-
-        if n > 16:
-            rep_list = propainter_adaptive_clip(
-                pp,
-                orig_crops,
-                masks_full,
-                max_w=dw,
-                max_h=dh,
-                scale=1.0,
-                base_step=(3 if n > 30 else 2),
-                max_kf_chunk=18,
-                raft_iters=4,
-                neighbor_len=8,
-                neighbor_stride=8,
-                ref_stride=12,
-            )
-            for i in range(n):
-                m_u8 = masks_full[i]
-                if not np.any(m_u8):
-                    continue
-                fth = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), (11, 11), 2.5)
-                fth = np.clip(np.maximum(fth, (m_u8 > 0).astype(np.float32) * 0.92), 0.0, 1.0)
-                if np.any(prots_crop[i]):
-                    fth = np.where(prots_crop[i] > 0, 0.0, fth)
-                f3 = fth[:, :, None]
-                orig_f = orig_crops[i].astype(np.float32)
-                frames[i][ry1 : ry1 + bh, rx1 : rx1 + bw] = np.clip(rep_list[i] * f3 + orig_f * (1.0 - f3), 0, 255).astype(np.uint8)
+    # Group active indices into contiguous frame runs so EMA never bleeds across gaps
+    runs: list[list[int]] = [[active[0]]]
+    for idx_a in active[1:]:
+        if idx_a == runs[-1][-1] + 1:
+            runs[-1].append(idx_a)
         else:
-            _inpaint_window_outside_in(pp, frames, masks_full, roi, max_chunk=18)
-            for i in range(n):
-                if np.any(prots_crop[i]):
-                    pm_c = prots_crop[i] > 0
-                    frames[i][ry1 : ry1 + bh, rx1 : rx1 + bw][pm_c] = orig_crops[i][pm_c]
-    else:
-        lama = _BatchedLamaMPS(target_hw=(_round64_clamped(bh * 0.7, 512), _round64_clamped(bw * 0.7, 640)))
-        orig_c = frames[0][ry1 : ry1 + bh, rx1 : rx1 + bw]
-        rep_c = lama.inpaint_batch([orig_c], (masks_full[0] > 0).astype(np.float32), max_subbatch=1)[0]
-        rep_h = harmonize_inpaint_patch(orig_c.astype(np.float32), rep_c.astype(np.float32), masks_full[0])
-        fth = cv2.GaussianBlur((masks_full[0] > 0).astype(np.float32), (11, 11), 2.5)
-        if np.any(prots_crop[0]):
-            fth = np.where(prots_crop[0] > 0, 0.0, fth)
-        frames[0][ry1 : ry1 + bh, rx1 : rx1 + bw] = np.clip(
-            rep_h * fth[:, :, None] + orig_c.astype(np.float32) * (1.0 - fth[:, :, None]), 0, 255
-        ).astype(np.uint8)
-        del lama
-        _clear_mps()
+            runs.append([idx_a])
 
-    return sum(1 for m in masks_full if np.any(m)), rule_used
+    # Outer border ring for motion/lighting estimation unaffected by logo interior
+    b_px = min(12, max(4, min(bh, bw) // 8))
+    border_band = np.zeros((bh, bw), dtype=bool)
+    border_band[:b_px, :] = True
+    border_band[-b_px:, :] = True
+    border_band[:, :b_px] = True
+    border_band[:, -b_px:] = True
+
+    scale = min(1.0, 512.0 / float(max(bw, bh)))
+    inf_w = min(512, max(64, _round64_clamped(bw * scale, 512)))
+    inf_h = min(384, max(64, _round64_clamped(bh * scale, 384)))
+
+    dis: cv2.DISOpticalFlow | None = None
+    gx: np.ndarray | None = None
+    gy: np.ndarray | None = None
+
+    for run in runs:
+        r_len = len(run)
+        orig_crops = [frames[fk][ry1 : ry1 + bh, rx1 : rx1 + bw].copy() for fk in run]
+
+        # Adaptive keyframe selection: stride=5 static (mad<2.2), stride=3 motion, cut>14.0, max gap 18
+        kf_pos = [0]
+        last_kf = 0
+        for p in range(1, r_len - 1):
+            mad = float(
+                np.mean(
+                    np.abs(
+                        orig_crops[p][border_band].astype(np.float32)
+                        - orig_crops[last_kf][border_band].astype(np.float32)
+                    )
+                )
+            )
+            step_ok = (p - last_kf >= 5 and mad < 2.2) or (p - last_kf >= 3 and mad >= 2.2)
+            if mad > 14.0 or step_ok or (p - last_kf >= 18):
+                kf_pos.append(p)
+                last_kf = p
+        if r_len > 1 and (r_len - 1) not in kf_pos:
+            kf_pos.append(r_len - 1)
+
+        kf_crops = [orig_crops[p] for p in kf_pos]
+        kf_masks = [(masks_full[run[p]] > 0).astype(np.float32) for p in kf_pos]
+        repaired_kf = lama.inpaint_batch(
+            kf_crops,
+            kf_masks,
+            target_hw=(inf_h, inf_w),
+            max_subbatch=8,
+        )
+        harmonized_kf = [
+            harmonize_inpaint_patch(orig_crops[p].astype(np.float32), rep_k.astype(np.float32), masks_full[run[p]])
+            for p, rep_k in zip(kf_pos, repaired_kf)
+        ]
+
+        interp_reps: list[np.ndarray] = [np.empty(0, dtype=np.float32)] * r_len
+        for seg_i, k0 in enumerate(kf_pos):
+            rep0 = harmonized_kf[seg_i]
+            interp_reps[k0] = rep0
+            if seg_i == len(kf_pos) - 1:
+                continue
+            k1 = kf_pos[seg_i + 1]
+            rep1 = harmonized_kf[seg_i + 1]
+            span = max(1, k1 - k0)
+            if span <= 1:
+                continue
+            kf_mad = float(
+                np.mean(
+                    np.abs(
+                        orig_crops[k1][border_band].astype(np.float32)
+                        - orig_crops[k0][border_band].astype(np.float32)
+                    )
+                )
+            )
+            if kf_mad < 2.2:
+                for kk in range(k0 + 1, k1):
+                    w1 = (kk - k0) / float(span)
+                    interp_reps[kk] = rep0 * (1.0 - w1) + rep1 * w1
+                continue
+            if dis is None:
+                dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+                gx, gy = np.meshgrid(np.arange(bw, dtype=np.float32), np.arange(bh, dtype=np.float32))
+            fw, fh = max(64, bw // 2), max(64, bh // 2)
+            g0 = cv2.resize(cv2.cvtColor(np.clip(rep0, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+            g1 = cv2.resize(cv2.cvtColor(np.clip(rep1, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+            fl_f = cv2.resize(dis.calc(g0, g1, None), (bw, bh), interpolation=cv2.INTER_LINEAR)
+            fl_b = cv2.resize(dis.calc(g1, g0, None), (bw, bh), interpolation=cv2.INTER_LINEAR)
+            sx, sy = float(bw) / float(fw), float(bh) / float(fh)
+            fl_f[:, :, 0] *= sx
+            fl_f[:, :, 1] *= sy
+            fl_b[:, :, 0] *= sx
+            fl_b[:, :, 1] *= sy
+            assert gx is not None and gy is not None
+            for kk in range(k0 + 1, k1):
+                w1 = (kk - k0) / float(span)
+                w0_img = cv2.remap(
+                    rep0,
+                    gx - w1 * fl_f[:, :, 0],
+                    gy - w1 * fl_f[:, :, 1],
+                    cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+                w1_img = cv2.remap(
+                    rep1,
+                    gx - (1.0 - w1) * fl_b[:, :, 0],
+                    gy - (1.0 - w1) * fl_b[:, :, 1],
+                    cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+                blend = (1.0 - w1) * w0_img + w1 * w1_img
+                interp_reps[kk] = harmonize_inpaint_patch(orig_crops[kk].astype(np.float32), blend, masks_full[run[kk]])
+
+        prev_raw: np.ndarray | None = None
+        prev_ema: np.ndarray | None = None
+        for p, fk in enumerate(run):
+            cur_raw = orig_crops[p].astype(np.float32)
+            rep = interp_reps[p]
+            if prev_raw is not None and prev_ema is not None:
+                bm = float(np.mean(np.abs(cur_raw[border_band] - prev_raw[border_band])))
+                if bm > 22.0:
+                    prev_raw = prev_ema = None
+                elif bm < 1.8:
+                    rep = 0.80 * prev_ema + 0.20 * rep
+                elif bm < 4.5:
+                    rep = 0.55 * prev_ema + 0.45 * rep
+            prev_raw = cur_raw
+            prev_ema = rep
+
+            m_u8 = masks_full[fk]
+            fth = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), (11, 11), 2.5)
+            fth = np.clip(np.maximum(fth, (m_u8 > 0).astype(np.float32) * 0.92), 0.0, 1.0)
+            if np.any(prots_crop[fk]):
+                fth = np.where(prots_crop[fk] > 0, 0.0, fth)
+            f3 = fth[:, :, None]
+            frames[fk][ry1 : ry1 + bh, rx1 : rx1 + bw] = np.clip(rep * f3 + cur_raw * (1.0 - f3), 0, 255).astype(np.uint8)
+
+    return len(active), rule_used
 
 
-def _stream_replace_props(clean_path: Path, info: VideoInfo, patched: dict[int, np.ndarray], tmp_path: Path) -> None:
+def _write_shot_chunk(frames: list[np.ndarray], info: VideoInfo, dst_mp4: Path) -> None:
+    """Persist one cleaned prop shot to disk (near-lossless CRF 10) so RAM stays flat on 16GB Macs."""
+    dst_mp4.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dst_mp4.with_suffix(".part.mp4")
+    enc = subprocess.Popen(
+        [
+            "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{info.width}x{info.height}", "-r", info.r_frame_rate,
+            "-i", "pipe:0", "-c:v", "libx264", "-crf", "10", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", str(tmp_p),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    assert enc.stdin is not None
+    try:
+        for fr in frames:
+            enc.stdin.write(fr.tobytes())
+    finally:
+        enc.stdin.close()
+        enc.wait()
+    if enc.returncode != 0:
+        raise RuntimeError(f"ffmpeg chunk write failed ({enc.returncode}): {dst_mp4}")
+    tmp_p.replace(dst_mp4)
+
+
+def _stream_replace_prop_chunks(
+    clean_path: Path,
+    info: VideoInfo,
+    chunk_spans: list[tuple[int, int, Path]],
+    tmp_path: Path,
+    *,
+    hw: bool = True,
+) -> None:
+    """Splice disk-backed cleaned shot MP4 chunks sequentially into `tmp_path` (<200MB RAM)."""
+    ordered = sorted(chunk_spans, key=lambda x: x[0])
+    v_args = (
+        ["-c:v", "h264_videotoolbox", "-b:v", "5M", "-maxrate", "8M", "-bufsize", "10M", "-pix_fmt", "yuv420p"]
+        if (hw and _IS_MACOS)
+        else build_video_encode_args(info, hw=False)
+    )
     dec = subprocess.Popen(
         ["ffmpeg", "-v", "error", "-i", str(clean_path), "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"],
         stdout=subprocess.PIPE,
@@ -640,22 +850,37 @@ def _stream_replace_props(clean_path: Path, info: VideoInfo, patched: dict[int, 
             "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
             "-s", f"{info.width}x{info.height}", "-r", info.r_frame_rate,
             "-i", "pipe:0", "-i", str(clean_path), "-map", "0:v:0", "-map", "1:a?",
-            *build_video_encode_args(info, hw=False), *build_audio_copy_args(info),
+            *v_args, *build_audio_copy_args(info),
             "-movflags", "+faststart", str(tmp_path),
         ],
         stdin=subprocess.PIPE,
     )
     assert dec.stdout is not None and enc.stdin is not None
     frame_bytes = info.width * info.height * 3
+    ci = 0
+    cur_cap: cv2.VideoCapture | None = None
     idx = 0
     try:
         while True:
             buf = dec.stdout.read(frame_bytes)
             if len(buf) < frame_bytes:
                 break
-            enc.stdin.write(patched[idx].tobytes() if idx in patched else buf)
+            while ci < len(ordered) and idx >= ordered[ci][1]:
+                if cur_cap is not None:
+                    cur_cap.release()
+                    cur_cap = None
+                ci += 1
+            if ci < len(ordered) and ordered[ci][0] <= idx < ordered[ci][1]:
+                if cur_cap is None:
+                    cur_cap = cv2.VideoCapture(str(ordered[ci][2]))
+                ok_r, fr = cur_cap.read()
+                enc.stdin.write(fr.tobytes() if (ok_r and fr is not None) else buf)
+            else:
+                enc.stdin.write(buf)
             idx += 1
     finally:
+        if cur_cap is not None:
+            cur_cap.release()
         if enc.stdin:
             enc.stdin.close()
         dec.wait()
@@ -671,24 +896,48 @@ def remove_inscene_props(
     *,
     templates: list[np.ndarray] | None = None,
     top_ignore_frac: float = 0.10,
+    explicit_shots: list[tuple[int, int]] | None = None,
+    anchor_step: int = 8,
+    hw: bool = True,
 ) -> dict:
-    """Discover and temporally remove in-scene brand props (shirts, doors, wall signs) atomically."""
+    """Discover and temporally remove in-scene brand props (shirts, doors, wall signs) atomically.
+
+    Streams each cleaned shot to disk (`work_dir/prop_chunks_<stem>/`) so peak RAM stays flat
+    on 16 GB machines and interrupted long runs resume automatically without redoing finished shots.
+    """
+    import shutil
+
     t0 = time.time()
-    shots = detect_shots(clean_path)
-    if not shots:
-        return {"shots_total": 0, "prop_shots": 0, "patched_frames": 0, "elapsed_s": 0.0}
-    flagged = discover_prop_shots(clean_path, shots, top_ignore_frac=top_ignore_frac, templates=templates)
-    print(f"[vidclean:prop] Scanned {len(shots)} shot(s) -> {len(flagged)} prop shot(s) flagged ({time.time() - t0:.1f}s)")
+    if explicit_shots is not None:
+        shots = list(explicit_shots)
+        flagged = list(explicit_shots)
+        print(f"[vidclean:prop] Using {len(flagged)} explicit prop shot(s) (skipping full scan)")
+    else:
+        shots = detect_shots(clean_path)
+        if not shots:
+            return {"shots_total": 0, "prop_shots": 0, "patched_frames": 0, "elapsed_s": 0.0}
+        flagged = discover_prop_shots(clean_path, shots, top_ignore_frac=top_ignore_frac, templates=templates)
+        print(f"[vidclean:prop] Scanned {len(shots)} shot(s) -> {len(flagged)} prop shot(s) flagged ({time.time() - t0:.1f}s)")
     if not flagged:
         return {"shots_total": len(shots), "prop_shots": 0, "patched_frames": 0, "elapsed_s": round(time.time() - t0, 2)}
 
     top_ignore_y = int(round(info.height * top_ignore_frac))
-    pp = _MovingProPainterRunner()
+    chunk_dir = work_dir / f"prop_chunks_{clean_path.stem}"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    lama = _BatchedLamaMPS(target_hw=(256, 384))
     cap = cv2.VideoCapture(str(clean_path))
-    patched: dict[int, np.ndarray] = {}
+    chunk_spans: list[tuple[int, int, Path]] = []
     shot_summaries: list[dict] = []
+    patched_frames = 0
 
     for si, (a, b) in enumerate(flagged):
+        chunk_mp4 = chunk_dir / f"{a:06d}_{b:06d}.mp4"
+        if chunk_mp4.exists() and chunk_mp4.stat().st_size > 1000:
+            chunk_spans.append((a, b, chunk_mp4))
+            patched_frames += b - a
+            shot_summaries.append({"start": a, "end": b, "resumed": True})
+            print(f"  - prop shot {si + 1}/{len(flagged)} f={a}..{b} ({b - a}f): resumed cached chunk")
+            continue
         cap.set(cv2.CAP_PROP_POS_FRAMES, a)
         frames: list[np.ndarray] = []
         for _ in range(b - a):
@@ -698,60 +947,54 @@ def remove_inscene_props(
             frames.append(fr)
         if not frames:
             continue
-        tracks, non_brands = _build_tracks_for_shot(frames, top_ignore_y=top_ignore_y, templates=templates)
+        tracks, non_brands = _build_tracks_for_shot(frames, top_ignore_y=top_ignore_y, templates=templates, anchor_step=anchor_step)
         if not tracks:
+            del frames
             continue
-        person_masks = [get_person_mask(fr, accurate=False) for fr in frames]
+        person_masks = _compute_shot_person_masks(frames, step=2)
         rules: list[str] = []
         n_pf = 0
         for tr in tracks:
-            cnt, rule = _inpaint_prop_track(pp, frames, tr, person_masks, non_brands)
+            cnt, rule = _inpaint_prop_track(lama, frames, tr, person_masks, non_brands)
             if cnt > 0:
                 n_pf = max(n_pf, cnt)
                 rules.append(rule)
-        # Fast Pass-2 clothing re-check on shot midpoint (catches small shirt badges inside triple-threat wall shots!)
+        # Pass-2 midpoint re-check catches both small shirt badges AND missed emblems inside triple-threat shots!
         mid_i = len(frames) // 2
-        rem_embs = detect_strict_mango_emblems(frames[mid_i])
-        area_lim = 0.025 * float(info.width * info.height)
-        small_rem = [
-            b
-            for b in rem_embs
-            if b[3] > top_ignore_y
-            and (b[2] - b[0]) * (b[3] - b[1]) <= area_lim
-            and float(np.mean(person_masks[mid_i][b[1] : b[3], b[0] : b[2]] > 127)) >= 0.72
-        ]
-        if small_rem:
-            tracks_c, _ = _build_tracks_for_shot(frames, top_ignore_y=top_ignore_y, templates=templates, anchor_step=max(5, len(frames) // 6))
+        rem_embs = [b for b in detect_strict_mango_emblems(frames[mid_i]) if b[3] > top_ignore_y]
+        if rem_embs:
+            tracks_c, _ = _build_tracks_for_shot(frames, top_ignore_y=top_ignore_y, templates=templates, anchor_step=anchor_step)
             for tr_c in tracks_c:
-                # Keep only small clothing tracks matching remaining badges
-                sample_b = tr_c.get(mid_i) or next(iter(tr_c.values()))
-                if (sample_b[2] - sample_b[0]) * (sample_b[3] - sample_b[1]) > area_lim:
-                    continue
-                cnt_c, rule_c = _inpaint_prop_track(pp, frames, tr_c, person_masks, non_brands)
+                cnt_c, rule_c = _inpaint_prop_track(lama, frames, tr_c, person_masks, non_brands)
                 if cnt_c > 0:
                     n_pf = max(n_pf, cnt_c)
                     rules.append(rule_c)
         if n_pf > 0:
-            for i, fr in enumerate(frames):
-                patched[a + i] = fr
+            _write_shot_chunk(frames, info, chunk_mp4)
+            chunk_spans.append((a, a + len(frames), chunk_mp4))
+            patched_frames += len(frames)
             shot_summaries.append({"start": a, "end": a + len(frames), "tracks": len(tracks), "rules": sorted(set(rules))})
             print(f"  - prop shot {si + 1}/{len(flagged)} f={a}..{b} ({len(frames)}f): {len(tracks)} track(s), rules={sorted(set(rules))}")
+        del frames, person_masks
+        _clear_mps()
     cap.release()
-    del pp
+    del lama
     _clear_mps()
 
-    if not patched:
+    if not chunk_spans:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
         return {"shots_total": len(shots), "prop_shots": len(flagged), "patched_frames": 0, "elapsed_s": round(time.time() - t0, 2)}
 
     tmp = work_dir / f"{clean_path.stem}.prop_tmp.mp4"
-    _stream_replace_props(clean_path, info, patched, tmp)
+    _stream_replace_prop_chunks(clean_path, info, chunk_spans, tmp, hw=hw)
     tmp.replace(clean_path)
+    shutil.rmtree(chunk_dir, ignore_errors=True)
     elapsed = round(time.time() - t0, 2)
-    print(f"[vidclean:prop] Cleaned {len(patched)} frame(s) across {len(shot_summaries)} shot(s) in {elapsed:.1f}s")
+    print(f"[vidclean:prop] Cleaned {patched_frames} frame(s) across {len(shot_summaries)} shot(s) in {elapsed:.1f}s")
     return {
         "shots_total": len(shots),
         "prop_shots": len(shot_summaries),
-        "patched_frames": len(patched),
+        "patched_frames": patched_frames,
         "shots": shot_summaries,
         "elapsed_s": elapsed,
     }

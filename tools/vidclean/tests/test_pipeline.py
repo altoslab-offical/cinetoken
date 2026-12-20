@@ -283,6 +283,65 @@ class PipelineSmokeTest(unittest.TestCase):
             self.assertLessEqual(wins[0][0], 30)
             self.assertGreaterEqual(wins[0][1], 54)
 
+    def test_pink_door_protection_rule(self) -> None:
+        import numpy as np
+        from vidclean.prop_clean import decide_prop_protect_mask
+
+        # Pink door panel (BGR pink ~ (160, 120, 210)) fully covered by person_mask must use pink_door rule
+        # and NOT protect the pink panel itself.
+        img = np.full((360, 640, 3), (160, 120, 210), dtype=np.uint8)
+        pm = np.full((360, 640), 255, dtype=np.uint8)
+        prot, rule = decide_prop_protect_mask(img, (180, 80, 440, 300), pm)
+        self.assertEqual(rule, "pink_door")
+        self.assertEqual(int((prot[120:260, 220:400] > 0).sum()), 0)
+
+    def test_mirrored_mango_and_plant_immunity(self) -> None:
+        import numpy as np
+        from vidclean.brand_ocr import detect_strict_mango_emblems
+
+        # Synthetic mirrored (left-pointing) play triangle inside yellow mango with green leaf on top
+        img = np.full((360, 640, 3), (170, 180, 190), dtype=np.uint8)
+        cv2.circle(img, (320, 180), 48, (0, 195, 245), -1)
+        # Left-pointing gray desaturated play triangle
+        tri = np.array([[338, 158], [338, 202], [298, 180]], dtype=np.int32)
+        cv2.fillConvexPoly(img, tri, (130, 130, 130))
+        # Green leaf above mango
+        cv2.ellipse(img, (328, 122), (16, 10), -30, 0, 360, (40, 145, 55), -1)
+        hits = detect_strict_mango_emblems(img)
+        self.assertGreaterEqual(len(hits), 1, f"Expected mirrored mango hit, got {hits}")
+
+        # Same mango surrounded by dense green foliage MUST be ignored (plant immunity)
+        plant = np.full((360, 640, 3), (45, 130, 55), dtype=np.uint8)
+        cv2.circle(plant, (320, 180), 48, (0, 195, 245), -1)
+        cv2.fillConvexPoly(plant, tri, (130, 130, 130))
+        self.assertEqual(detect_strict_mango_emblems(plant), [])
+
+    def test_corner_banner_sunlit_leaf_immunity(self) -> None:
+        import numpy as np
+        from vidclean.engines.tracked_dual import BannerSpec
+        from vidclean.verify import corner_banner_audit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            raw_v = tdir / "raw.mp4"
+            cln_v = tdir / "cln.mp4"
+            # Sunlit yellow-green foliage (HSV H~34) must NOT trigger corner_banner_audit
+            bgr_leaf = np.full((120, 200, 3), (40, 190, 165), dtype=np.uint8)  # yellow-green ~ H=34
+            raw_b = np.full((120, 200, 3), (0, 200, 250), dtype=np.uint8)
+            for p, arr in ((raw_v, raw_b), (cln_v, bgr_leaf)):
+                vw = cv2.VideoWriter(str(p), cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (200, 120))
+                for _ in range(3):
+                    vw.write(arr)
+                vw.release()
+            spec = BannerSpec(
+                side="R", x=0, y=0, w=200, h=120,
+                feather=np.ones((120, 200), dtype=np.float32),
+                bin_mask=np.ones((120, 200), dtype=np.float32),
+            )
+            res = corner_banner_audit(cln_v, {"R": spec}, raw_path=raw_v)
+            self.assertEqual(res["corner_hits"], 0)
+            self.assertTrue(res["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

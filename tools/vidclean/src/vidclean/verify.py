@@ -322,7 +322,7 @@ def corner_banner_audit(
     *,
     raw_path: Path | None = None,
     start_time: float = 0.0,
-    min_yellow_px: int = 120,
+    min_yellow_px: int = 220,
 ) -> dict:
     """Fast every-frame scan of top L/R banner ROIs checking residual saturated yellow+green pixels."""
     if not banners:
@@ -354,17 +354,18 @@ def corner_banner_audit(
             if not np.any(m):
                 continue
             hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-            ym = (hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 36) & (hsv[:, :, 1] >= 165) & (hsv[:, :, 2] >= 165) & m
+            ym = (hsv[:, :, 0] >= 16) & (hsv[:, :, 0] <= 30) & (hsv[:, :, 1] >= 165) & (hsv[:, :, 2] >= 165) & m
             gm = (hsv[:, :, 0] >= 36) & (hsv[:, :, 0] <= 84) & (hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 100) & m
             y_cnt, g_cnt = int(ym.sum()), int(gm.sum())
             if y_cnt >= min_yellow_px and g_cnt >= 20:
-                # Only count as residual banner if raw actually had stronger/similar banner yellow (avoids sunlit hair)
+                # Only count as residual banner when raw actually contained a strong banner (avoids sunlit leaves)
                 if fr is not None:
                     sub_r = fr[ban.y : ban.y + ban.h, ban.x : ban.x + ban.w]
                     if sub_r.shape == sub.shape:
                         hsv_r = cv2.cvtColor(sub_r, cv2.COLOR_BGR2HSV)
-                        yr = (hsv_r[:, :, 0] >= 15) & (hsv_r[:, :, 0] <= 36) & (hsv_r[:, :, 1] >= 165) & (hsv_r[:, :, 2] >= 165) & m
-                        if int(yr.sum()) < max(min_yellow_px, y_cnt):
+                        yr = (hsv_r[:, :, 0] >= 16) & (hsv_r[:, :, 0] <= 30) & (hsv_r[:, :, 1] >= 165) & (hsv_r[:, :, 2] >= 165) & m
+                        yr_cnt = int(yr.sum())
+                        if yr_cnt < 500 or y_cnt < int(0.35 * yr_cnt):
                             continue
                 hit_frames.append(checked)
                 break
@@ -530,16 +531,15 @@ def flicker_and_dropout_audit(
                         if mo < 18.0 and not raw_bumper_spike:
                             logo_in_ds.append(mi)
                             logo_out_ds.append(mo)
-                            if mo >= 0.8:
-                                logo_jumps.append(mi / mo)
-                            elif mi >= 6.0:
-                                logo_jumps.append(mi / 0.8)
+                            if mo >= 0.8 or mi >= 6.0:
+                                denom = max(mo, r_mi, 0.8)
+                                logo_jumps.append(mi / denom)
                 prev_gray_c = g_c
                 prev_gray_r = g_r
                 prev_box = cur_box
 
-            # Save one 6-frame consecutive strip around the opening burst (f=150..155 if available)
-            if strip_jpg is not None and not strip_saved and len(c_frames) >= 16:
+            # Save one 6-frame consecutive strip around the opening burst (f=150..155 when available)
+            if strip_jpg is not None and not strip_saved and len(c_frames) >= 16 and (bs == 140 or bs == starts[-1]):
                 off_s = 10 if (bs == 140 and len(c_frames) >= 16) else 0
                 raw_tiles, cln_tiles = [], []
                 for k in range(off_s, min(len(c_frames), off_s + 6)):
