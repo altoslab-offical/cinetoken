@@ -603,7 +603,7 @@ def _build_tight_prop_mask(
     pink_frac_border = float(np.mean((((bh_pix >= 152) | (bh_pix <= 8)) & (bs_pix >= 35) & (bv_pix >= 75)))) if bh_pix.size else 0.0
 
     if pink_frac_border >= 0.25:
-        text_m = (np.abs(gray - bg_med) > 16.0) | ((ch >= 10) & (ch <= 85) & (cs > 55)) | (cv_ < 130)
+        text_m = (np.abs(gray - bg_med) > 14.0) | ((ch >= 10) & (ch <= 85) & (cs > 45)) | (cv_ < 135)
         comb = np.maximum(filled_logo, text_m.astype(np.uint8) * 255)
         comb = cv2.morphologyEx(comb, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
         hull_cnts, _ = cv2.findContours(comb, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -644,10 +644,11 @@ def _inpaint_prop_track(
         return 0, "none"
 
     pad = 48
+    pad_bottom = 96
     rx1 = max(0, ((min(b[0] for b in all_b) - pad) // 8) * 8)
     ry1 = max(0, ((min(b[1] for b in all_b) - pad) // 8) * 8)
     rx2 = min((w // 8) * 8, ((max(b[2] for b in all_b) + pad + 7) // 8) * 8)
-    ry2 = min((h // 8) * 8, ((max(b[3] for b in all_b) + pad + 7) // 8) * 8)
+    ry2 = min((h // 8) * 8, ((max(b[3] for b in all_b) + pad_bottom + 7) // 8) * 8)
     bw, bh = max(64, rx2 - rx1), max(64, ry2 - ry1)
     if rx1 + bw > w:
         rx1 = max(0, w - bw)
@@ -664,8 +665,12 @@ def _inpaint_prop_track(
             prots_crop.append(np.zeros((bh, bw), dtype=np.uint8))
             continue
         nearest_nb = non_brands.get(min(non_brands, key=lambda k: abs(k - i)), []) if non_brands else []
-        m_full = _build_tight_prop_mask(frames[i], box)
         prot_full, rule = decide_prop_protect_mask(frames[i], box, person_masks[i], nearest_nb)
+        box_eff = box
+        if rule == "pink_door":
+            ext_y2 = min(ry1 + bh, min(h, box[3] + max(36, int(round(0.42 * (box[3] - box[1]))))))
+            box_eff = (box[0], box[1], box[2], ext_y2)
+        m_full = _build_tight_prop_mask(frames[i], box_eff)
         if rule in ("clothing", "pink_door"):
             rule_used = rule
         m_crop = m_full[ry1 : ry1 + bh, rx1 : rx1 + bw]
