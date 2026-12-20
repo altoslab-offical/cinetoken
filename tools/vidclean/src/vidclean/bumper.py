@@ -478,6 +478,8 @@ def clean_bumper_entry_swirls(
     start_off: int = 8,
     end_off: int = 23,
     dilate_px: int = 21,
+    max_area_px: int = 95000,
+    touched_out: set[int] | None = None,
 ) -> int:
     """Erase animated white/yellow/green entry swirls strictly on `frames[start_off:end_off]` using neighboring clean anchors."""
     n = len(frames)
@@ -501,8 +503,13 @@ def clean_bumper_entry_swirls(
         m = np.where(warm | green | white, 255, 0).astype(np.uint8)
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
         if int(cv2.countNonZero(m)) > 0:
-            masks[i] = cv2.dilate(m, kern)
+            md = cv2.dilate(m, kern)
+            if max_area_px > 0 and int(cv2.countNonZero(md)) > max_area_px:
+                continue
+            masks[i] = md
             active += 1
+            if touched_out is not None:
+                touched_out.add(i)
     if active == 0:
         return 0
     ctx_a, ctx_b = max(0, sa - 5), min(n, sb + 5)
@@ -646,12 +653,22 @@ def remove_center_bumpers(
                 masks.append(base_m)
         else:
             masks = calibrate_bumper_masks_single(frames, roi)
+        swirl_touched: set[int] = set()
         if len(frames) == 1 and np.any(masks[0]):
             fallback_single.append((fids[0], masks[0]))
         else:
+            first_active = next((i for i, m in enumerate(masks) if np.any(m)), None)
             _inpaint_window_outside_in(pp, frames, masks, roi)
-        for fid, fr, m in zip(fids, frames, masks):
-            if np.any(m):
+            if first_active is not None and len(frames) >= 20:
+                sw_start = max(0, first_active - 16)
+                sw_end = min(len(frames), max(first_active + 2, 23 if pad_pre >= 32 else 15))
+                clean_bumper_entry_swirls(
+                    pp, frames, roi,
+                    start_off=sw_start, end_off=sw_end, dilate_px=21,
+                    touched_out=swirl_touched,
+                )
+        for idx_in_win, (fid, fr, m) in enumerate(zip(fids, frames, masks)):
+            if np.any(m) or idx_in_win in swirl_touched:
                 patched[fid] = fr
     cap_c.release()
     del pp

@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -56,8 +57,9 @@ def find_vidclean_python() -> Path | None:
 
 
 def doctor() -> dict[str, Any]:
-    """Check vidclean runtime availability, ProPainter/LaMa/SAM 2.1 weights, and optional API key."""
+    """Check vidclean runtime availability, ffmpeg, ProPainter/LaMa/SAM 2.1 weights, and optional API key."""
     py = find_vidclean_python()
+    ffmpeg_ready = shutil.which("ffmpeg") is not None
     pp_dir = WEIGHTS_DIR / "ProPainter" / "weights"
     pp_ready = all((pp_dir / f).exists() for f in ("ProPainter.pth", "recurrent_flow_completion.pth", "raft-things.pth"))
     lama_ready = (WEIGHTS_DIR / "weights" / "big-lama.pt").exists()
@@ -70,12 +72,13 @@ def doctor() -> dict[str, Any]:
     return {
         "runtime": str(py) if py else None,
         "weights_dir": str(WEIGHTS_DIR),
+        "ffmpeg_ready": ffmpeg_ready,
         "propainter_ready": pp_ready,
         "lama_ready": lama_ready,
         "sam2_ready": sam2_ready,
         "gemini_api_configured": gemini_api,
         "zero_api_mode": True,
-        "ok": bool(py is not None and pp_ready and lama_ready),
+        "ok": bool(py is not None and ffmpeg_ready and pp_ready and lama_ready and sam2_ready),
     }
 
 
@@ -283,6 +286,22 @@ def format_report(res: CleanResult) -> str:
             f"residual_p95={m.get('residual_p95')} max={m.get('residual_max')} "
             f"flicker={m.get('flicker_ratio')}"
         )
+    fid = m.get("fidelity")
+    if isinstance(fid, dict):
+        lines.append(
+            f"  fidelity: passed={fid.get('passed')} psnr={fid.get('avg_psnr')} "
+            f"ssim={fid.get('avg_ssim')} drift={fid.get('max_bgr_drift')}"
+        )
+    if res.report_path and res.report_path.exists():
+        try:
+            side = json.loads(res.report_path.read_text(encoding="utf-8"))
+            if side.get("vlm_mode") == "agent":
+                lines.append(
+                    "  next (v3.2 SOP): plan-sheets -> validate-plan -> render-patches -> "
+                    "audit-patches -> finalize (see docs/VIDCLEAN_HANDOFF_SOP.md)"
+                )
+        except (OSError, json.JSONDecodeError):
+            pass
     lines.append(f"  out: {res.output}")
     if res.verify_sheet:
         lines.append(f"  sheet: {res.verify_sheet}")

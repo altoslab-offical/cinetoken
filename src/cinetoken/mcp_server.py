@@ -19,7 +19,7 @@ edit.cine:
   Chinese streamer Shorts: burn_subs zh + a zh column per row ('ray:不行|kai:你才不是|*笑瘋*'), bench ref_glaze
   meta lines: title, rig (essay_noir|essay_warm|thriller_dark|studio_clean|cinemastix_3a_noir|<learned>), stage_3d darkroom_fog_v1|noir_board_v1, aspect 16:9|9:16|1:1|4:5, fps 24|30, pace tight|natural, guard strict|rights|off, bgm <music id>|duck=carve|snap=beat (cuts land on the beat),
        burn_subs none|cinema|trailer|pop|pop:bold|pop:clean|pop:neon|pop:cinema|tag|zh (pop* = word-by-word Shorts captions), denoise on (phone/room voice), bench <profile> (QA B1 vs top creators)
-  clean: ct_clean removes corner banners & floating watermarks (Video 12 v3 invisible-grade ProPainter/LaMa + OCR/residual QA + 1 sheet).
+  clean: ct_clean builds base.mp4 (BT.709 CRF 15 + fidelity gate); for zero-leak v3.2 rework follow docs/VIDCLEAN_HANDOFF_SOP.md: plan-sheets -> validate-plan -> render-patches (spec_hash incremental cache) -> audit-patches (1:1 zoom + 1fps + suspicious_frames) -> finalize (single-pass BT.709 CRF 15 + verify_fidelity).
   shots[N]{at,vis,cam,cut,mg,sfx}:   one row per shot, cells comma-separated, quote cells containing commas
   at : s05 | s05-s07 | s05:2/3 (part 2 of sentence s05 split at word pauses) | _~1.8 (gap seconds, for quotes/cards)
        | @<film>@44:02~3.5 LINE BEAT: narrator silent, the actor's line plays clean (score removed: |stem:vocal_only is the default, |stem:full keeps the mix); vis=line
@@ -296,7 +296,7 @@ def _register_media_tools(srv, Image) -> None:
 
         return await anyio.to_thread.run_sync(run)
 
-    @srv.tool(name="ct_clean", description="Remove watermarks from a video using Video 12 v3 invisible-grade ProPainter/LaMa + boundary harmonization + OCR/residual QA. Cached by content hash; returns compact report + 1 verification sheet image.")
+    @srv.tool(name="ct_clean", description="Remove watermarks via vidclean v3.2 (BT.709 CRF 15 + fidelity gate + OCR/residual QA). For zero-API in-scene prop/UI rework without re-encoding base.mp4, follow docs/VIDCLEAN_HANDOFF_SOP.md: plan-sheets -> validate-plan -> render-patches (spec_hash incremental cache) -> audit-patches (1:1 zoom + 1fps) -> finalize.")
     async def ct_clean(video: str, project: str = "", out: str = "", mode: str = "auto", quality: str = "invisible",
                        rois: str = "", verify: bool = True, start: float = 0.0, duration: float = 0.0) -> list:
         def run():

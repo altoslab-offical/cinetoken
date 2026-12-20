@@ -73,34 +73,38 @@ Use this whenever source footage has corner banners, drifting semi-transparent l
 
 MCP equivalent: `ct_clean(video, quality="invisible", mode="auto", rois=..., start=..., duration=..., force=...)`.
 
-### v3.1 Non-Destructive 4-Phase SOP (PRIMARY — Zero API, Zero Quality Loss)
+### v3.2 Non-Destructive 4-Phase SOP (PRIMARY — Zero API, Zero Quality Loss)
 
-Always prefer the v3.1 Patch Layer workflow over repeated in-place re-encodes (repeated `5M` VideoToolbox passes caused `PSNR 17.82 dB / SSIM 0.6938 / -28.5` darkening, whereas v3.1 preserves **`PSNR 46.05 dB / SSIM 0.9860 / BGR drift 0.56`** with full `bt709/bt709/bt709/tv` metadata):
+> **Full handoff manual, 7-root-cause postmortem, `edit_plan.json` template & troubleshooting tree:** **[VIDCLEAN_HANDOFF_SOP.md](VIDCLEAN_HANDOFF_SOP.md)**.
 
-1. **Build `base.mp4` once** with exact BT.709 pipes (`scale=flags=accurate_rnd+full_chroma_int` + `setparams=` + `libx264 -crf 15 -preset fast`; `hw` floor `max(12M, 2.5× bitrate)`):
+Always prefer the v3.2 Patch Layer workflow over repeated in-place re-encodes (repeated `5M` VideoToolbox passes caused `PSNR 17.82 dB / SSIM 0.6938 / -28.5` darkening, whereas v3.1/v3.2 preserves **`PSNR 46.05 dB / SSIM 0.9860 / BGR drift 0.56`** with full `bt709/bt709/bt709/tv` metadata):
+
+1. **Build `base.mp4` once** with exact BT.709 pipes (`scale=flags=accurate_rnd+full_chroma_int` + `setparams=` + `libx264 -crf 15 -preset fast`; `hw` floor `max(12M, 2.5× bitrate)`). In `--vlm agent` mode, heuristic `remove_inscene_props` and secondary `touch_up` are skipped automatically to prevent extra full-video re-encodes, and `clean_bumper_entry_swirls` runs automatically with `max_area_px=95000` face safety:
    ```bash
    tools/vidclean/.venv/bin/vidclean clean input.mp4 --out base.mp4 --vlm agent --json
    ```
-2. **Phase 1 — Discover once (`plan-sheets`)**:
+2. **Phase 1 — Discover once (`plan-sheets`) + Fail-fast `validate-plan`**:
    ```bash
    tools/vidclean/.venv/bin/vidclean plan-sheets base.mp4 --out-dir _work/discover --json
+   tools/vidclean/.venv/bin/vidclean validate-plan base.mp4 --plan edit_plan.json --json
    ```
-   Fan out sheets across 3–4 parallel vision subagents (`Gemini Helium (Medium)`) and emit `edit_plan.json` (modes: `sam2`, `solid_lama`, `bumper_propainter`, `ref_transplant` with optional `ref_image` PNG for Nano Banana cleaned UI frames).
+   Fan out sheets across 3–4 parallel vision subagents (`Gemini Helium (Medium)`) and emit `edit_plan.json` (modes: `sam2`, `solid_lama`, `bumper_propainter`, `ref_transplant` with optional `ref_image` PNG for Nano Banana cleaned UI frames). All 4 modes accept `roi_px`/`rois_px`/`roi_2d`/`rois_2d`/`box_2d`; `validate-plan` catches inverted boxes, bad modes, out-of-range frames, and missing `ref_frame`/`ref_image` before rendering.
 3. **Phase 2 — Render disjoint `CRF 10` patch chunks (`render-patches`)**:
    ```bash
    PYTORCH_ENABLE_MPS_FALLBACK=1 PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.25 \
      tools/vidclean/.venv/bin/vidclean render-patches base.mp4 --plan edit_plan.json --patch-dir _work/patches --json
    ```
    - Merges overlapping shots by `(layer, order)` into single disjoint spans (never double-encodes or touches `base.mp4`).
-   - Uses single-pass `iter_frame_spans_exact` (`select=` batches of 20) + `multimask_output=True` + bright yellow/green logo core union + safe non-flooding `shirt` anomaly mask (`kf_stride=3`, runaway area/width cap, subtitle guard) + `door` strict non-pink hand guard + `wall` 45px warm halo & 24px dark text union + `clean_bumper_entry_swirls` (`start+8..start+23`) with `union_all <= 95000` face-safety cap.
-   - Rework any single span in seconds via `--only-shots "a:b,..." --extra-dilate 12`.
+   - **Incremental `spec_hash` cache + stale-span pruning**: re-running after editing `edit_plan.json` skips unchanged chunks (`spans_cached`), re-renders only modified spans (15–45s), and deletes removed chunks (`spans_pruned`). Pass `--force` to bypass cache.
+   - Uses single-pass `iter_frame_spans_exact` (`select=` batches of 20) + `multimask_output=True` + bright yellow/green logo core union + safe non-flooding `shirt` anomaly mask (`kf_stride=3`, runaway area/width cap, subtitle guard) + `door` strict non-pink hand guard + `wall` 45px warm halo & 24px dark text union + automatic `clean_bumper_entry_swirls` (`start+8..start+23`, `max_area_px=95000`).
 4. **Phase 3 — Dual-Tier Blind Audit (`audit-patches`, ZERO full encode)**:
    ```bash
-   tools/vidclean/.venv/bin/vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit --fps 1.0 --json
+   tools/vidclean/.venv/bin/vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit --fps 1.0 --extra-frames "60,120" --json
    ```
+   - **0-token `suspicious_frames`**: `audit_manifest.json` flags top yellow+green brand clusters across top corners and mid-frame before you even fan out.
    - **Suite A (`zoom_sheet_*.jpg`)**: 1:1 native-resolution `480×360` `BEFORE | AFTER` crops (3 frames per patched shot) so even 20px gray shirt tails or tiny edge tips are unmistakable.
-   - **Suite B (`audit_sheet_*.jpg`)**: full-video 1fps `4×4` contact sheets composited on the fly from `base.mp4 + chunks/*.mp4`.
-   - Use `--skip-full` during targeted `--only-shots` rework loops.
+   - **Suite B (`audit_sheet_*.jpg`)**: full-video 1fps `4×4` contact sheets composited on the fly in bounded `select=` batches (`<= 120` frames per call so long videos never hit `ARG_MAX`).
+   - Use `--only-shots "a:b" --skip-full` during targeted rework loops (max 2 rounds).
 5. **Phase 4 — Single-Pass Finalize + Fidelity Hard Gate (`finalize`)**:
    ```bash
    tools/vidclean/.venv/bin/vidclean finalize base.mp4 --patch-dir _work/patches --out final_clean.mp4 --raw-ref input.mp4 --json

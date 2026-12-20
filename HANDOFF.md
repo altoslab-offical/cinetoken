@@ -1,5 +1,16 @@
 # HANDOFF — CineToken
 
+## v1.8.1（2026-12-21）：vidclean v3.2 非破壞性 Patch Layer 與交接 SOP
+- 針對交接開箱、修正效率與零漏檢畫質全面稽核，補齊 7 項真實缺口：
+  1. `clean_bumper_entry_swirls` 接線進 `remove_center_bumpers` 與 `patch_layer._apply_bumper_shot`（預設自動清除，加 `max_area_px=95000` 人臉安全上限與 `touched_out` 記錄）。
+  2. `patch_layer.py` 全 4 種模式統一支援 `roi_px / rois_px / roi_2d / rois_2d / box_2d`，並新增 `validate-plan` CLI 秒級預檢（擋下顛倒框、越界幀、缺參考幀、未知模式）。
+  3. `render-patches` 新增 per-span `spec_hash` 增量快取與自動清理已刪 span（改動少數鏡頭只需 15–45 秒；`--force` 可強制全重算）。
+  4. `audit-patches` 新增 `--extra-frames`、長片 `select=` 分批（每批 `<= 120` 幀防 `ARG_MAX`）、以及 0-token `suspicious_frames` 黃綠叢集預篩。
+  5. `pipeline.py` 在 `--vlm agent` 模式自動跳過啟發式 `remove_inscene_props` 與二次 `touch_up` 保護 `base.mp4`；完整影片自動執行 `verify_fidelity` 並寫入 report（`format_report` 同步顯示）。
+  6. `clean.doctor()` 改將 `ffmpeg_ready` 與 `sam2_ready` 納入 `ok` 判定（不再假綠燈）；`scripts/setup-vidclean.sh` 加入 preflight 檢查與結尾 import/CLI smoke test。
+  7. 新增完整繁體中文交接手冊 [docs/VIDCLEAN_HANDOFF_SOP.md](docs/VIDCLEAN_HANDOFF_SOP.md)（5 分鐘開箱、7 大踩坑復盤、4 階段高速返工 SOP、`edit_plan.json` 範本、絕對品質紅線、30 秒排錯表），同步更新 `AGENTS.md` / `README.md` / `docs/AI_AGENT_GUIDE.md` / `mcp_server.py`。
+- 實測對照基準（1080p 9m08s 複雜多浮水印影片）：`PSNR 17.82 dB → 46.05 dB`、`SSIM 0.6938 → 0.9860`、`max_bgr_drift -28.5 → 0.56`、4/4 `bt709/tv`。
+
 ## v1.5 對標頂級創作者（2026-12-09）
 - **設計與結果**：`docs/UPGRADE_v1.5.md`。
 - **新模組**：`bench.py`（+ `vision.swift`）、`focus.py`、`hype.py`、`beats.py`、`stills.py`（+ `cutout.swift`）、`bench_profiles/`。

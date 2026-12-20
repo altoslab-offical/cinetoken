@@ -13,6 +13,13 @@ if [ ! -f "$VC_DIR/pyproject.toml" ]; then
   exit 1
 fi
 
+for cmd in ffmpeg git; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: '$cmd' is required. Install via Homebrew (macOS: brew install $cmd) or apt (Linux: sudo apt install $cmd)." >&2
+    exit 1
+  fi
+done
+
 echo "[1/4] Creating isolated Python 3.12 environment at $VENV_DIR ..."
 if command -v uv >/dev/null 2>&1; then
   uv venv --python 3.12 "$VENV_DIR"
@@ -32,7 +39,9 @@ echo "[2/4] Downloading ProPainter & LaMa weights to ~/.cache/vidclean ..."
 echo "[3/4] Downloading SAM 2.1 Tiny checkpoint (149 MB, Apple Silicon MPS) ..."
 "$VENV_DIR/bin/python" -c "from vidclean.sam2_tracker import ensure_sam2_checkpoint; print('SAM2 ready:', ensure_sam2_checkpoint())"
 
-echo "[4/4] Checking CineToken bridge status (NO external Gemini API key required for Antigravity native mode) ..."
+echo "[4/4] Verifying imports, CLI, and CineToken bridge (NO external Gemini API key required) ..."
+"$VENV_DIR/bin/vidclean" --help >/dev/null
+"$VENV_DIR/bin/python" -c "import cv2, torch, sam2, simple_lama_inpainting, vidclean.patch_layer; print('vidclean v3.2 imports OK (mps=' + str(torch.backends.mps.is_available()) + ')')"
 if [ -x "$ROOT/.venv/bin/ct" ]; then
   "$ROOT/.venv/bin/ct" clean --doctor
 else

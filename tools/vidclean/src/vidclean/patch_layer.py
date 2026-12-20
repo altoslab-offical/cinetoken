@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import time
@@ -24,6 +25,7 @@ from vidclean.bumper import (
     _inpaint_window_outside_in,
     calibrate_bumper_masks_multi,
     calibrate_bumper_masks_single,
+    clean_bumper_entry_swirls,
 )
 from vidclean.encode import _read_exact_frames, build_decode_vf, verify_fidelity
 from vidclean.engines.roi_inpaint import harmonize_inpaint_patch
@@ -134,6 +136,111 @@ def _clamp_box(box: list[int] | tuple[int, int, int, int], w: int, h: int) -> tu
     x2 = max(x1 + 1, min(w, int(box[2])))
     y2 = max(y1 + 1, min(h, int(box[3])))
     return (x1, y1, x2, y2)
+
+
+_VALID_PATCH_MODES = {"sam2", "solid_lama", "ref_transplant", "bumper_propainter"}
+
+
+def _resolve_roi_px(raw: list[int | float] | tuple[int | float, ...], w: int, h: int, *, normalized: bool = False) -> tuple[int, int, int, int]:
+    """Validate and convert pixel `[x1, y1, x2, y2]` or normalized 0..1000 `[ymin, xmin, ymax, xmax]` ROI."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        raise ValueError(f"ROI must have 4 numbers, got {raw!r}")
+    a, b, c, d = (float(v) for v in raw)
+    if normalized:
+        if not (0.0 <= a < c <= 1000.0 and 0.0 <= b < d <= 1000.0):
+            raise ValueError(f"Normalized box_2d/roi_2d [ymin,xmin,ymax,xmax] out of bounds or inverted: {raw!r}")
+        x1, y1 = int(round(b * w / 1000.0)), int(round(a * h / 1000.0))
+        x2, y2 = int(round(d * w / 1000.0)), int(round(c * h / 1000.0))
+        return _clamp_box((x1, y1, max(x1 + 1, x2), max(y1 + 1, y2)), w, h)
+    if c <= a or d <= b:
+        raise ValueError(f"Pixel ROI [x1,y1,x2,y2] must satisfy x2>x1 and y2>y1, got {raw!r}")
+    return _clamp_box((int(round(a)), int(round(b)), int(round(c)), int(round(d))), w, h)
+
+
+def _extract_shot_rois_px(shot: dict[str, Any], w: int, h: int) -> list[tuple[int, int, int, int]]:
+    """Extract validated pixel ROIs from `rois_px`/`roi_px`/`rois_2d`/`roi_2d`/`box_2d`."""
+    out: list[tuple[int, int, int, int]] = []
+    if shot.get("rois_px"):
+        out.extend(_resolve_roi_px(r, w, h, normalized=False) for r in shot["rois_px"])
+    if shot.get("roi_px") is not None:
+        out.append(_resolve_roi_px(shot["roi_px"], w, h, normalized=False))
+    if shot.get("rois_2d"):
+        out.extend(_resolve_roi_px(r, w, h, normalized=True) for r in shot["rois_2d"])
+    if shot.get("roi_2d") is not None:
+        out.append(_resolve_roi_px(shot["roi_2d"], w, h, normalized=True))
+    if not out and shot.get("box_2d") is not None:
+        out.append(_resolve_roi_px(shot["box_2d"], w, h, normalized=True))
+    return out
+
+
+def _validate_sam2_shot(idx: int, sid: str, shot: dict[str, Any], start: int, end: int, w: int, h: int, errs: list[str], warns: list[str]) -> None:
+    anchors = shot.get("anchors") or []
+    if not anchors:
+        errs.append(f"shot[{idx}] ({sid}): mode=sam2 requires non-empty 'anchors'")
+        return
+    for ai, anch in enumerate(anchors):
+        af = int(anch.get("frame", -1))
+        if not (start <= af < end):
+            warns.append(f"shot[{idx}] ({sid}) anchor[{ai}]: frame={af} outside [{start}, {end})")
+        dets = anch.get("detections") or []
+        if not dets:
+            errs.append(f"shot[{idx}] ({sid}) anchor[{ai}]: missing 'detections'")
+        for di, det in enumerate(dets):
+            if det.get("box_2d") is not None:
+                try:
+                    _resolve_roi_px(det["box_2d"], w, h, normalized=True)
+                except ValueError as exc:
+                    errs.append(f"shot[{idx}] ({sid}) anchor[{ai}].det[{di}]: {exc}")
+            elif det.get("box_px") is not None:
+                try:
+                    _resolve_roi_px(det["box_px"], w, h, normalized=False)
+                except ValueError as exc:
+                    errs.append(f"shot[{idx}] ({sid}) anchor[{ai}].det[{di}]: {exc}")
+            else:
+                errs.append(f"shot[{idx}] ({sid}) anchor[{ai}].det[{di}]: missing box_2d/box_px")
+
+
+def validate_edit_plan(plan: dict[str, Any], w: int, h: int, total_frames: int) -> dict[str, Any]:
+    """Fail-fast validator for `edit_plan.json` catching bad modes, frame bounds, and box coordinates."""
+    shots = plan.get("shots")
+    if not isinstance(shots, list) or not shots:
+        raise ValueError("edit_plan.json invalid:\n- 'shots' must be a non-empty list")
+    errs: list[str] = []
+    warns: list[str] = []
+    for idx, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            errs.append(f"shot[{idx}]: must be an object")
+            continue
+        sid = str(shot.get("id", f"shot_{idx:03d}"))
+        mode = str(shot.get("mode", "sam2")).strip().lower()
+        if mode not in _VALID_PATCH_MODES:
+            errs.append(f"shot[{idx}] ({sid}): unsupported mode {mode!r}; expected {sorted(_VALID_PATCH_MODES)}")
+            continue
+        start, end = int(shot.get("start", -1)), int(shot.get("end", -1))
+        if start < 0 or end <= start or (total_frames > 0 and end > total_frames):
+            errs.append(f"shot[{idx}] ({sid}): invalid frame span [{start}, {end}) for total_frames={total_frames}")
+        if mode == "sam2":
+            _validate_sam2_shot(idx, sid, shot, start, end, w, h, errs, warns)
+            continue
+        try:
+            rois = _extract_shot_rois_px(shot, w, h)
+        except ValueError as exc:
+            errs.append(f"shot[{idx}] ({sid}): {exc}")
+            continue
+        if mode == "solid_lama" and not rois:
+            errs.append(f"shot[{idx}] ({sid}): mode=solid_lama requires roi_px/rois_px/roi_2d/rois_2d")
+        elif mode == "ref_transplant":
+            if not rois:
+                errs.append(f"shot[{idx}] ({sid}): mode=ref_transplant requires roi_px or roi_2d")
+            ref_img = shot.get("ref_image")
+            if ref_img:
+                if not Path(str(ref_img)).expanduser().exists():
+                    errs.append(f"shot[{idx}] ({sid}): ref_image not found: {ref_img}")
+            elif "ref_frame" not in shot or not (0 <= int(shot["ref_frame"]) < max(1, total_frames)):
+                errs.append(f"shot[{idx}] ({sid}): ref_transplant requires valid ref_frame or existing ref_image")
+    if errs:
+        raise ValueError("edit_plan.json invalid:\n" + "\n".join(f"- {e}" for e in errs))
+    return {"ok": True, "shots": len(shots), "spans": len(_group_disjoint_spans(shots)), "warnings": warns}
 
 
 def _union_boxes(boxes: list[tuple[int, int, int, int]], w: int, h: int, pad: int = 36) -> tuple[int, int, int, int]:
@@ -252,14 +359,13 @@ def _apply_solid_lama_shot(
 ) -> list[tuple[int, int, int, int]]:
     shot_a, shot_b = int(shot["start"]), int(shot["end"])
     rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
-    rois_raw = shot.get("rois_px") or ([shot["roi_px"]] if "roi_px" in shot else [])
+    rois_px = _extract_shot_rois_px(shot, w, h)
     mask_mode = str(shot.get("mask_mode", "brand_hsv"))
     dil = int(shot.get("dilate_px", 15)) + extra_dilate
     fg_protect = str(shot.get("fg_protect", "none"))
     rois_hit: list[tuple[int, int, int, int]] = []
 
-    for r_raw in rois_raw:
-        x1, y1, x2, y2 = _clamp_box(r_raw, w, h)
+    for x1, y1, x2, y2 in rois_px:
         rois_hit.append((x1, y1, x2, y2))
         pad = 48
         cx1, cy1 = max(0, x1 - pad), max(0, y1 - pad)
@@ -326,7 +432,10 @@ def _apply_ref_transplant_shot(
         if ref_fi not in ref_cache:
             ref_cache[ref_fi] = _read_single_frame_exact(base_video, info, ref_fi)
         ref_fr = ref_cache[ref_fi]
-    x1, y1, x2, y2 = _clamp_box(shot["roi_px"], w, h)
+    rois_px = _extract_shot_rois_px(shot, w, h)
+    if not rois_px:
+        raise ValueError(f"ref_transplant shot missing ROI: {shot.get('id', '?')}")
+    x1, y1, x2, y2 = rois_px[0]
     blend_mode = str(shot.get("blend_mode", "brand_and_smear"))
     feather_k = max(3, int(shot.get("feather_px", 15)) | 1)
     fade_rng = shot.get("fade_in_range")
@@ -373,8 +482,12 @@ def _precompute_bumper_masks(
     out: dict[str, tuple[tuple[int, int, int, int], list[np.ndarray]]] = {}
     for gname, gshots in by_group.items():
         gshots_s = sorted(gshots, key=lambda x: int(x["start"]))
-        roi_raw = gshots_s[0].get("roi_px", [int(info.width * 0.10), int(info.height * 0.02), int(info.width * 0.84), int(info.height * 0.72)])
-        roi = _clamp_box(roi_raw, info.width, info.height)
+        extracted = _extract_shot_rois_px(gshots_s[0], info.width, info.height)
+        roi = extracted[0] if extracted else _clamp_box(
+            [int(info.width * 0.10), int(info.height * 0.02), int(info.width * 0.84), int(info.height * 0.72)],
+            info.width,
+            info.height,
+        )
         rel_len = max(int(s["end"]) - int(s["start"]) for s in gshots_s)
         g_spans = [(int(s["start"]), int(s["end"])) for s in gshots_s]
         raw_by_occ: list[dict[int, np.ndarray]] = []
@@ -411,6 +524,15 @@ def _apply_bumper_shot(
     sub_masks = masks[: len(sub_frames)]
     if pp is not None:
         _inpaint_window_outside_in(pp, sub_frames, sub_masks, roi)
+        if bool(shot.get("clean_swirls", True)) and len(sub_frames) >= 20:
+            clean_bumper_entry_swirls(
+                pp,
+                sub_frames,
+                roi,
+                start_off=int(shot.get("swirl_start_off", 8)),
+                end_off=int(shot.get("swirl_end_off", 23)),
+                dilate_px=int(shot.get("swirl_dilate_px", 21)),
+            )
     else:
         bx1, by1, bx2, by2 = roi
         active = [i for i, m in enumerate(sub_masks) if np.any(m)]
@@ -517,6 +639,32 @@ def _dispatch_shot_mode(
     raise ValueError(f"Unsupported patch mode: {mode!r}")
 
 
+def _span_spec_hash(slist: list[dict[str, Any]], extra_dilate: int, tracker: str) -> str:
+    payload = {"slist": slist, "extra_dilate": extra_dilate, "tracker": tracker}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
+def _prune_stale_spans(
+    prev_entries: dict[str, dict[str, Any]],
+    active_ids: set[str],
+    chunks_dir: Path,
+) -> int:
+    pruned = 0
+    resolved_dir = chunks_dir.resolve()
+    for sid in list(prev_entries.keys()):
+        if sid in active_ids:
+            continue
+        ent = prev_entries.pop(sid)
+        cpath = Path(str(ent.get("chunk_path", "")))
+        try:
+            if cpath.exists() and cpath.resolve().parent == resolved_dir:
+                cpath.unlink()
+        except OSError:
+            pass
+        pruned += 1
+    return pruned
+
+
 def render_patches(
     base_video: Path,
     plan_json: Path,
@@ -525,8 +673,9 @@ def render_patches(
     only_shots: list[tuple[int, int]] | None = None,
     extra_dilate: int = 0,
     tracker: str = "fast",
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Phase 2: render disjoint near-lossless CRF 10 patch chunks without re-encoding `base_video`."""
+    """Phase 2: render disjoint near-lossless CRF 10 patch chunks with incremental `spec_hash` caching."""
     t0 = time.time()
     src = base_video.expanduser().resolve()
     pdir = patch_dir.expanduser().resolve()
@@ -537,6 +686,8 @@ def render_patches(
     plan = json.loads(plan_json.expanduser().resolve().read_text(encoding="utf-8"))
     info = probe_video(src)
     total_frames = _count_frames(src)
+    validate_edit_plan(plan, info.width, info.height, total_frames)
+
     shots = list(plan.get("shots") or [])
     for si, s in enumerate(shots):
         s.setdefault("id", f"shot_{si:03d}")
@@ -545,14 +696,30 @@ def render_patches(
         s["end"] = min(total_frames, int(s["end"]))
 
     spans = _group_disjoint_spans(shots)
-    target_spans = (
+    prev_entries: dict[str, dict[str, Any]] = {}
+    if idx_path.exists():
+        prev_entries = {e["span_id"]: e for e in (json.loads(idx_path.read_text(encoding="utf-8")).get("spans") or [])}
+
+    spans_pruned = 0
+    if not only_shots:
+        active_ids = {f"span_{ga:06d}_{gb:06d}" for ga, gb, _ in spans}
+        spans_pruned = _prune_stale_spans(prev_entries, active_ids, chunks_dir)
+
+    candidates = (
         [sp for sp in spans if any(sp[0] < tb and sp[1] > ta for ta, tb in only_shots)]
         if only_shots
         else spans
     )
-    prev_entries: dict[str, dict[str, Any]] = {}
-    if idx_path.exists():
-        prev_entries = {e["span_id"]: e for e in (json.loads(idx_path.read_text(encoding="utf-8")).get("spans") or [])}
+    span_hashes = {f"span_{ga:06d}_{gb:06d}": _span_spec_hash(sl, extra_dilate, tracker) for ga, gb, sl in candidates}
+    target_spans: list[tuple[int, int, list[dict[str, Any]]]] = []
+    spans_cached = 0
+    for ga, gb, sl in candidates:
+        sid = f"span_{ga:06d}_{gb:06d}"
+        prev = prev_entries.get(sid)
+        if not force and not only_shots and prev and prev.get("spec_hash") == span_hashes[sid] and Path(str(prev.get("chunk_path", ""))).exists():
+            spans_cached += 1
+        else:
+            target_spans.append((ga, gb, sl))
 
     bumper_needed = [s for _, _, sl in target_spans for s in sl if s["mode"] == "bumper_propainter"]
     bumper_masks = _precompute_bumper_masks(src, info, bumper_needed) if bumper_needed else {}
@@ -585,6 +752,7 @@ def render_patches(
             del frames
             if entry is None:
                 continue
+            entry["spec_hash"] = span_hashes[entry["span_id"]]
             prev_entries[entry["span_id"]] = entry
             rendered += 1
             print(f"[vidclean:patch] {rendered}/{len(target_spans)} {entry['span_id']} ({gb - ga}f) modes={entry['modes']}", flush=True)
@@ -608,6 +776,8 @@ def render_patches(
     idx_path.write_text(json.dumps(out_index, ensure_ascii=False, indent=2), encoding="utf-8")
     return {
         "spans_rendered": rendered,
+        "spans_cached": spans_cached,
+        "spans_pruned": spans_pruned,
         "spans_total": len(merged_spans),
         "patch_index": str(idx_path),
         "elapsed_s": round(time.time() - t0, 2),
@@ -714,6 +884,66 @@ def _build_zoom_sheets(
     return paths
 
 
+def _read_scaled_select_frames(
+    video: Path,
+    pairs: list[tuple[int, int]],
+    tw: int,
+    th: int,
+    *,
+    batch_size: int = 120,
+) -> dict[int, np.ndarray]:
+    """Decode scaled BGR tiles in bounded `select=` batches so long videos never exceed ARG_MAX."""
+    out: dict[int, np.ndarray] = {}
+    ordered = sorted(pairs, key=lambda x: x[1])
+    fb = tw * th * 3
+    for bi in range(0, len(ordered), max(1, batch_size)):
+        batch = ordered[bi : bi + max(1, batch_size)]
+        expr = "+".join(f"eq(n\\,{src_n})" for _, src_n in batch)
+        vf = f"select='{expr}',scale={tw}:{th}:flags=area"
+        cmd = [
+            "ffmpeg", "-v", "error", "-i", str(video),
+            "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        assert proc.stdout is not None
+        for key_fi, _ in batch:
+            buf = proc.stdout.read(fb)
+            if len(buf) < fb:
+                break
+            out[key_fi] = np.frombuffer(buf, dtype=np.uint8).reshape((th, tw, 3)).copy()
+        proc.stdout.close()
+        proc.wait()
+    return out
+
+
+def _flag_suspicious_frames(tiles_map: dict[int, np.ndarray], *, top_k: int = 24) -> list[dict[str, Any]]:
+    """Lightweight 0-token pre-screener flagging yellow+green brand clusters on scaled audit tiles."""
+    hits: list[dict[str, Any]] = []
+    for fi, tile in sorted(tiles_map.items()):
+        th, tw = tile.shape[:2]
+        hsv = cv2.cvtColor(tile, cv2.COLOR_BGR2HSV)
+        hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        yellow = (hh >= 16) & (hh <= 38) & (ss >= 145) & (vv >= 160)
+        green = (hh >= 38) & (hh <= 85) & (ss >= 110) & (vv >= 90)
+        c_top = max(1, int(th * 0.16))
+        c_l = max(1, int(tw * 0.32))
+        c_r = min(tw - 1, int(tw * 0.68))
+        y_tl, g_tl = int(yellow[:c_top, :c_l].sum()), int(green[:c_top, :c_l].sum())
+        y_tr, g_tr = int(yellow[:c_top, c_r:].sum()), int(green[:c_top, c_r:].sum())
+        y_mid, g_mid = int(yellow[c_top : int(th * 0.76), :].sum()), int(green[c_top : int(th * 0.76), :].sum())
+        zone, score = "", 0
+        if y_tl >= 18 and g_tl >= 4:
+            zone, score = "top_left", y_tl + g_tl * 2
+        elif y_tr >= 18 and g_tr >= 4:
+            zone, score = "top_right", y_tr + g_tr * 2
+        elif y_mid >= 45 and g_mid >= 8:
+            zone, score = "mid", y_mid + g_mid * 2
+        if zone:
+            hits.append({"frame": int(fi), "zone": zone, "score": int(score)})
+    hits.sort(key=lambda x: x["score"], reverse=True)
+    return hits[:top_k]
+
+
 def _build_full_audit_sheets(
     base_video: Path,
     info: VideoInfo,
@@ -722,14 +952,18 @@ def _build_full_audit_sheets(
     *,
     fps: float = 1.0,
     cols: int = 4,
-) -> list[str]:
+    extra_frames: list[int] | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
     """Suite B: full-video 1fps 4x4 contact sheets composited on the fly from `base + patches`."""
     total = _count_frames(base_video)
     step = max(1, int(round((info.fps or 30.0) / max(0.1, fps))))
-    sample_idxs = list(range(0, total, step))
+    sample_set = set(range(0, total, step))
+    for ef in (extra_frames or []):
+        if 0 <= int(ef) < total:
+            sample_set.add(int(ef))
+    sample_idxs = sorted(sample_set)
     ordered_spans = sorted(all_entries, key=lambda e: int(e["start"]))
 
-    # Map each sampled frame to its chunk if patched
     span_by_fi: dict[int, tuple[int, Path]] = {}
     for e in ordered_spans:
         ea, eb = int(e["start"]), int(e["end"])
@@ -739,45 +973,17 @@ def _build_full_audit_sheets(
                 if ea <= fi < eb:
                     span_by_fi[fi] = (ea, cp)
 
-    # Grab base frames in one pass via select filter
-    base_needed = [fi for fi in sample_idxs if fi not in span_by_fi]
-    tiles_map: dict[int, np.ndarray] = {}
     tw, th = max(240, 1920 // cols), max(135, 1080 // cols)
-    if base_needed:
-        expr = "+".join(f"eq(n\\,{i})" for i in base_needed)
-        vf = f"select='{expr}',scale={tw}:{th}:flags=area"
-        cmd = ["ffmpeg", "-v", "error", "-i", str(base_video), "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-        assert proc.stdout is not None
-        fb = tw * th * 3
-        for fi in base_needed:
-            buf = proc.stdout.read(fb)
-            if len(buf) < fb:
-                break
-            tiles_map[fi] = np.frombuffer(buf, dtype=np.uint8).reshape((th, tw, 3)).copy()
-        proc.stdout.close()
-        proc.wait()
+    base_needed = [(fi, fi) for fi in sample_idxs if fi not in span_by_fi]
+    tiles_map = _read_scaled_select_frames(base_video, base_needed, tw, th) if base_needed else {}
 
-    # Grab patched frames directly from chunks
     by_chunk: dict[Path, list[tuple[int, int]]] = {}
     for fi, (ea, cp) in span_by_fi.items():
         by_chunk.setdefault(cp, []).append((fi, fi - ea))
     for cp, pairs in by_chunk.items():
-        pairs.sort(key=lambda x: x[1])
-        expr = "+".join(f"eq(n\\,{rel})" for _, rel in pairs)
-        vf = f"select='{expr}',scale={tw}:{th}:flags=area"
-        cmd = ["ffmpeg", "-v", "error", "-i", str(cp), "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-        assert proc.stdout is not None
-        fb = tw * th * 3
-        for fi, _ in pairs:
-            buf = proc.stdout.read(fb)
-            if len(buf) < fb:
-                break
-            tiles_map[fi] = np.frombuffer(buf, dtype=np.uint8).reshape((th, tw, 3)).copy()
-        proc.stdout.close()
-        proc.wait()
+        tiles_map.update(_read_scaled_select_frames(cp, pairs, tw, th))
 
+    suspicious = _flag_suspicious_frames(tiles_map)
     per_sheet = max(1, cols * cols)
     paths: list[str] = []
     ordered_ok = [fi for fi in sample_idxs if fi in tiles_map]
@@ -788,7 +994,7 @@ def _build_full_audit_sheets(
         sp = out_dir / f"audit_sheet_{bi // per_sheet:03d}.jpg"
         cv2.imwrite(str(sp), sheet, [cv2.IMWRITE_JPEG_QUALITY, 90])
         paths.append(str(sp))
-    return paths
+    return paths, suspicious
 
 
 def audit_patches(
@@ -800,6 +1006,7 @@ def audit_patches(
     fps: float = 1.0,
     cols: int = 4,
     skip_full: bool = False,
+    extra_frames: list[int] | None = None,
 ) -> dict[str, Any]:
     """Phase 3: build 1:1 crop-zoom sheets (Suite A) + 1fps full-video sheets (Suite B) with ZERO full encode."""
     t0 = time.time()
@@ -817,12 +1024,18 @@ def audit_patches(
     )
 
     zoom_paths = _build_zoom_sheets(src, info, zoom_entries, odir)
-    audit_paths = [] if skip_full else _build_full_audit_sheets(src, info, all_entries, odir, fps=fps, cols=cols)
+    if skip_full:
+        audit_paths, suspicious = [], []
+    else:
+        audit_paths, suspicious = _build_full_audit_sheets(
+            src, info, all_entries, odir, fps=fps, cols=cols, extra_frames=extra_frames,
+        )
     manifest = {
         "base_video": str(src),
         "patch_index": str(pdir / "patch_index.json"),
         "zoom_sheets": zoom_paths,
         "audit_sheets": audit_paths,
+        "suspicious_frames": suspicious,
         "spans_zoomed": [e["span_id"] for e in zoom_entries],
         "elapsed_s": round(time.time() - t0, 2),
     }

@@ -458,6 +458,29 @@ def cmd_plan_sheets(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_validate_plan(args: argparse.Namespace) -> int:
+    from vidclean.patch_layer import _count_frames, validate_edit_plan
+
+    src = Path(args.input).expanduser().resolve()
+    plan_path = Path(args.plan).expanduser().resolve()
+    info = probe_video(src)
+    total = _count_frames(src)
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    try:
+        res = validate_edit_plan(plan, info.width, info.height, total)
+        rc = 0
+    except ValueError as exc:
+        res = {"ok": False, "errors": [ln.lstrip("- ").strip() for ln in str(exc).splitlines()[1:] or [str(exc)]]}
+        rc = 1
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    elif rc == 0:
+        print(f"[vidclean:validate-plan] OK shots={res['shots']} spans={res['spans']} warnings={len(res['warnings'])}")
+    else:
+        print("[vidclean:validate-plan] FAIL\n" + "\n".join(f"  - {e}" for e in res["errors"]), file=sys.stderr)
+    return rc
+
+
 def cmd_render_patches(args: argparse.Namespace) -> int:
     from vidclean.agent_bridge import parse_shots_spec
     from vidclean.patch_layer import render_patches
@@ -472,22 +495,24 @@ def cmd_render_patches(args: argparse.Namespace) -> int:
             only_shots=only,
             extra_dilate=args.extra_dilate,
             tracker=args.tracker,
+            force=args.force,
         )
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
         print(
-            f"[vidclean:render-patches] rendered={res['spans_rendered']}/{res['spans_total']} "
-            f"elapsed={res['elapsed_s']}s index={res['patch_index']}"
+            f"[vidclean:render-patches] rendered={res['spans_rendered']} cached={res['spans_cached']} "
+            f"pruned={res['spans_pruned']} total={res['spans_total']} elapsed={res['elapsed_s']}s index={res['patch_index']}"
         )
     return 0
 
 
 def cmd_audit_patches(args: argparse.Namespace) -> int:
-    from vidclean.agent_bridge import parse_shots_spec
+    from vidclean.agent_bridge import parse_frame_list, parse_shots_spec
     from vidclean.patch_layer import audit_patches
 
     only = parse_shots_spec(args.only_shots) if args.only_shots else None
+    extra = parse_frame_list(args.extra_frames)
     ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
     with ctx:
         res = audit_patches(
@@ -498,13 +523,14 @@ def cmd_audit_patches(args: argparse.Namespace) -> int:
             fps=args.fps,
             cols=args.cols,
             skip_full=args.skip_full,
+            extra_frames=extra,
         )
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
         print(
             f"[vidclean:audit-patches] zoom={len(res['zoom_sheets'])} full={len(res['audit_sheets'])} "
-            f"elapsed={res['elapsed_s']}s manifest={res['manifest_path']}"
+            f"suspicious={len(res['suspicious_frames'])} elapsed={res['elapsed_s']}s manifest={res['manifest_path']}"
         )
     return 0
 
@@ -640,23 +666,31 @@ def build_parser() -> argparse.ArgumentParser:
     ps_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
     ps_p.set_defaults(func=cmd_plan_sheets)
 
-    rp_p = sub.add_parser("render-patches", help="Phase 2 (v3.1): render disjoint CRF 10 patch chunks from edit_plan.json")
+    vp_p = sub.add_parser("validate-plan", help="Validate edit_plan.json bounds, modes, and ROI coordinates before rendering")
+    vp_p.add_argument("input", help="Base video file path")
+    vp_p.add_argument("--plan", required=True, help="Path to edit_plan.json")
+    vp_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    vp_p.set_defaults(func=cmd_validate_plan)
+
+    rp_p = sub.add_parser("render-patches", help="Phase 2 (v3.2): render disjoint CRF 10 patch chunks from edit_plan.json")
     rp_p.add_argument("input", help="Base video file path")
     rp_p.add_argument("--plan", required=True, help="Path to edit_plan.json")
     rp_p.add_argument("--patch-dir", required=True, help="Directory holding chunks/ and patch_index.json")
     rp_p.add_argument("--only-shots", help="Optional comma-separated start:end filter for targeted rework")
     rp_p.add_argument("--extra-dilate", type=int, default=0, help="Extra dilation pixels for rework passes")
     rp_p.add_argument("--tracker", default="fast", choices=["fast", "video"])
+    rp_p.add_argument("--force", action="store_true", help="Ignore spec_hash incremental cache and re-render all spans")
     rp_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
     rp_p.set_defaults(func=cmd_render_patches)
 
-    ap_p = sub.add_parser("audit-patches", help="Phase 3 (v3.1): Suite A 1:1 crop zooms + Suite B 1fps full scan")
+    ap_p = sub.add_parser("audit-patches", help="Phase 3 (v3.2): Suite A 1:1 crop zooms + Suite B 1fps full scan")
     ap_p.add_argument("input", help="Base video file path")
     ap_p.add_argument("--patch-dir", required=True, help="Directory holding chunks/ and patch_index.json")
     ap_p.add_argument("--out-dir", required=True, help="Output directory for zoom/audit sheets")
     ap_p.add_argument("--only-shots", help="Optional comma-separated start:end filter for targeted zoom audit")
     ap_p.add_argument("--fps", type=float, default=1.0, help="Full-video audit sampling fps")
     ap_p.add_argument("--cols", type=int, default=4, help="Grid columns for full-video audit sheets")
+    ap_p.add_argument("--extra-frames", help="Optional comma-separated extra frame indices to include in full audit sheets")
     ap_p.add_argument("--skip-full", action="store_true", help="Only build 1:1 crop-zoom sheets (fast rework check)")
     ap_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
     ap_p.set_defaults(func=cmd_audit_patches)

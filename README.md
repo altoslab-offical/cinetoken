@@ -1,14 +1,15 @@
 <p align="center"><img src="brand/logo-light.png" alt="CineToken" height="96"></p>
 
-# CineToken v1.8 (with Zero-API Antigravity-Native v3.1 Watermark Removal)
+# CineToken v1.8.1 (with Zero-API Antigravity-Native v3.2 Watermark Removal)
 
 **Text in, finished video out.**
 
-給 AI 用的剪輯編譯器 + **內建 v3.1 零漏檢、非破壞性無痕去浮水印引擎（`ct clean` / `vidclean`）**：
-- **預設免外部 API 金鑰（Antigravity 原生模式）**：一次看片標註所有目標 → 非破壞性 `CRF 10` disjoint patch chunks（絕不重編底片）→ **1:1 原解析度 `BEFORE | AFTER` 放大審核 + 全片 `1fps` 盲審** → 單次 **BT.709 `libx264 -crf 15`** 封裝 ＋ `verify_fidelity` 硬關卡（`PSNR ≥ 40 dB` / `SSIM ≥ 0.98` / `BGR drift ≤ 1.5`）。
+給 AI 用的剪輯編譯器 + **內建 v3.2 零漏檢、非破壞性無痕去浮水印引擎（`ct clean` / `vidclean`）**：
+- **預設免外部 API 金鑰（Antigravity 原生模式）**：一次看片標註所有目標 → `validate-plan` 秒級預檢 → 非破壞性 `CRF 10` disjoint patch chunks（`spec_hash` 增量快取 + 自動清舊 chunk，絕不重編底片）→ **1:1 原解析度 `BEFORE | AFTER` 放大審核 + 全片 `1fps` 盲審 + `suspicious_frames` 預篩** → 單次 **BT.709 `libx264 -crf 15`** 封裝 ＋ `verify_fidelity` 硬關卡（`PSNR ≥ 40 dB` / `SSIM ≥ 0.98` / `BGR drift ≤ 1.5`）。
 - **選配無人值守 API 模式**：設定 `GEMINI_API_KEY` 後可加 `--vlm on` 全自動 CLI 執行。
 
 - **AI Agent 入口（必讀）**：[AGENTS.md](AGENTS.md)（短合約：省 Token 紀律、硬體鎖、驗收標準）
+- **去浮水印交接手冊與防呆 SOP（接手必讀）**：[docs/VIDCLEAN_HANDOFF_SOP.md](docs/VIDCLEAN_HANDOFF_SOP.md)（5 分鐘開箱、7 大踩坑復盤、高速局部返工 SOP、絕對品質紅線、30 秒排錯表）
 - **AI 詳細操作手冊**：[docs/AI_AGENT_GUIDE.md](docs/AI_AGENT_GUIDE.md)（無痕去浮水印、9:16 短影音、長片解說、CLI↔MCP 對照表、排錯表）
 - 設計與研究見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；片型技能總機見 [skills/cinetoken-omni/SKILL.md](skills/cinetoken-omni/SKILL.md)（依片型只載入一個 mode 檔）。
 
@@ -30,26 +31,29 @@ bash scripts/setup-vidclean.sh
 .venv/bin/ct clean --doctor                               # 確認 ok: True（ProPainter + LaMa 就緒）
 ```
 
-## 去浮水印（v3.1 非破壞性四階段工作流，零 API、零畫質劣化）
+## 去浮水印（v3.2 非破壞性四階段工作流，零 API、零畫質劣化）
+
+> 完整開箱驗收、7 大踩坑復盤與秒級返工 SOP 見 **[docs/VIDCLEAN_HANDOFF_SOP.md](docs/VIDCLEAN_HANDOFF_SOP.md)**。
 
 ```bash
-# 0. 健康檢查（確認 ProPainter + LaMa + SAM 2.1 Tiny 就緒，zero_api_mode: true）
+# 0. 健康檢查（確認 ffmpeg + ProPainter + LaMa + SAM 2.1 Tiny 全數就緒，ok: true）
 .venv/bin/ct clean --doctor
 
-# 1. Phase 1 (底片 + 一次掃描)：建立乾淨底片（精確 BT.709 / libx264 CRF 15）並匯出接觸表
+# 1. Phase 1 (底片 + 一次掃描 + 預檢)：建立乾淨底片（精確 BT.709 / libx264 CRF 15）並驗證 edit_plan.json
 tools/vidclean/.venv/bin/vidclean clean input.mp4 --out base.mp4 --vlm agent --json
 tools/vidclean/.venv/bin/vidclean plan-sheets base.mp4 --out-dir _work/discover --json
+tools/vidclean/.venv/bin/vidclean validate-plan base.mp4 --plan edit_plan.json --json
 
-# 2. Phase 2 (非破壞性 Patch Layer)：依 edit_plan.json 輸出 disjoint CRF 10 chunk（絕不重編 base.mp4）
-#    支援 sam2 / solid_lama / bumper_propainter / ref_transplant（含 ref_image PNG）
+# 2. Phase 2 (非破壞性 Patch Layer)：spec_hash 增量快取 + 自動清過期 chunk（絕不重編 base.mp4）
+#    支援 sam2 / solid_lama / bumper_propainter（預設自動清進場漩渦）/ ref_transplant（含 ref_image PNG）
 tools/vidclean/.venv/bin/vidclean render-patches base.mp4 --plan edit_plan.json --patch-dir _work/patches --json
 
 # 3. Phase 3 (雙軌零漏檢審核，免重編全片)：
-#    Suite A = 每個修補鏡頭 3 幀 1:1 原解析度 BEFORE|AFTER 放大圖（專抓 20px 灰尾與微殘影）
-#    Suite B = 全片 1fps 4x4 總掃描表（派 4 路平行視覺子代理盲審，有缺陷只重渲該 span）
+#    Suite A = 每個修補鏡頭 3 幀 1:1 原解析度 BEFORE|AFTER 放大圖
+#    Suite B = 全片 1fps 4x4 總掃描表 + 0-token suspicious_frames 黃綠叢集預篩
 tools/vidclean/.venv/bin/vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit --fps 1.0 --json
-# 若某段需局部重修（秒級完成）：
-tools/vidclean/.venv/bin/vidclean render-patches base.mp4 --plan edit_plan.json --patch-dir _work/patches --only-shots "3024:3101" --extra-dilate 12 --json
+# 局部重修（批次改 edit_plan.json 後重跑 render-patches 會自動只算改動段，再快速複檢放大圖）：
+tools/vidclean/.venv/bin/vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit_rework --only-shots "3024:3101" --skip-full --json
 
 # 4. Phase 4 (單次封裝 + 自動保真硬關卡)：單次 BT.709 CRF 15 接合 + verify_fidelity 驗證
 tools/vidclean/.venv/bin/vidclean finalize base.mp4 --patch-dir _work/patches --out final_clean.mp4 --raw-ref input.mp4 --json

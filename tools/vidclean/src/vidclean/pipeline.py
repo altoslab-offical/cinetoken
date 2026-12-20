@@ -11,6 +11,7 @@ import numpy as np
 
 from vidclean.bumper import remove_center_bumpers
 from vidclean.detect import detect_watermarks
+from vidclean.encode import verify_fidelity
 from vidclean.engines.ffmpeg_fast import run_ffmpeg_delogo
 from vidclean.engines.passthrough import run_passthrough
 from vidclean.engines.roi_inpaint import run_roi_inpaint
@@ -187,6 +188,7 @@ def _run_dual_branch(
     *,
     use_vlm: bool = False,
     brand_desc: str | None = None,
+    skip_heuristic_props: bool = False,
 ) -> tuple[str, dict, dict | None]:
     sprites, traj = calibrate_and_track(src, info, banners, work_dir=work_dir)
     max_alpha = max((float(sp.alpha.max()) for sp in sprites.values()), default=0.0)
@@ -221,7 +223,7 @@ def _run_dual_branch(
                 brand_desc=brand_desc or HUANGGUO_BRAND_DESC,
                 hw=hw or True,
             )
-        else:
+        elif not skip_heuristic_props:
             remove_inscene_props(dst, info, work_dir)
     return logo_mode, sprites, traj
 
@@ -236,6 +238,8 @@ def _verify_dual_output(
     start_time: float,
     duration_limit: float | None,
     raw_info: VideoInfo,
+    *,
+    allow_touchup: bool = True,
 ) -> dict:
     eff_dur = min(raw_info.duration, duration_limit) if duration_limit is not None else raw_info.duration
     ocr_step = 2 if eff_dur <= 15.0 else (5 if eff_dur <= 120.0 else 15)
@@ -246,7 +250,7 @@ def _verify_dual_output(
 
     audit = ocr_audit(dst, ocr_jpg, step=ocr_step, start_time=start_time)
     touched = False
-    if int(audit.get("hit_count", 0)) > 0:
+    if allow_touchup and int(audit.get("hit_count", 0)) > 0:
         tmp_tu = work_dir / f"{dst.stem}_pre_tu.mp4"
         dst.replace(tmp_tu)
         touch_up(tmp_tu, src, audit, dst)
@@ -279,6 +283,98 @@ def _verify_dual_output(
         "flicker_pass": bool(fd.get("passed", False)),
         "flicker_strip": fd.get("strip_jpg"),
     }
+
+
+def _run_verify_and_build_result(
+    src: Path,
+    dst: Path,
+    wdir: Path,
+    sheet_path: Path,
+    report_json: Path | None,
+    *,
+    info: VideoInfo,
+    engine: str,
+    logo_mode: str,
+    quality: str,
+    banners: dict[str, BannerSpec],
+    sprites: dict,
+    traj: dict | None,
+    active_rois: list[ROIBox],
+    use_vlm: bool,
+    agent_vlm: bool,
+    eff_brand_desc: str,
+    verify: bool,
+    start_time: float,
+    duration_limit: float | None,
+    hw: bool,
+    t0: float,
+) -> dict:
+    clean_info = probe_video(dst)
+    metrics: dict = {"ffprobe": _ffprobe_parity(info, clean_info, duration_limit)}
+    verdict = "PASS" if metrics["ffprobe"]["ok"] else "FAIL"
+    out_sheet: str | None = None
+
+    if verify:
+        if engine == "tracked_dual":
+            dual_m = _verify_dual_output(
+                src, dst, wdir, banners, sprites, traj, start_time, duration_limit, info,
+                allow_touchup=not agent_vlm,
+            )
+            metrics.update(dual_m)
+            if (
+                dual_m["brand_hits"] > 0
+                or dual_m["icon_hits"] > 0
+                or dual_m["corner_hits"] > 0
+                or dual_m["residual_pass"] is False
+                or dual_m["logo_dropouts"] > 0
+                or dual_m["flicker_pass"] is False
+            ):
+                verdict = "FAIL"
+        if engine != "passthrough" and start_time == 0.0 and duration_limit is None:
+            fid = verify_fidelity(src, dst)
+            metrics["fidelity"] = fid
+            if not fid["passed"]:
+                verdict = "FAIL"
+        if use_vlm:
+            from vidclean.vlm_audit import run_vlm_rework_loop
+
+            vlm_rep = run_vlm_rework_loop(
+                dst, src, clean_info, wdir, brand_desc=eff_brand_desc, hw=hw or True,
+            )
+            metrics["vlm_audit"] = vlm_rep
+            if not vlm_rep.get("passed", False):
+                verdict = "FAIL"
+        built = _build_verify_sheet(src, dst, sheet_path, start_time=start_time, banners=banners, rois=active_rois)
+        out_sheet = str(built) if built.exists() else None
+
+    result = {
+        "verdict": verdict,
+        "engine": engine,
+        "logo_mode": logo_mode,
+        "quality": quality,
+        "vlm_mode": "api" if use_vlm else ("agent" if agent_vlm else "off"),
+        "elapsed_s": round(time.time() - t0, 2),
+        "input": str(src),
+        "output": str(dst),
+        "verify_sheet": out_sheet,
+        "metrics": metrics,
+    }
+    if agent_vlm:
+        dst_final = dst.with_name(f"{dst.stem}_final.mp4")
+        result["next_step"] = "v32_patch_layer"
+        result["next_cmds"] = [
+            f"vidclean plan-sheets {dst} --out-dir {wdir / 'discover'} --json",
+            f"vidclean validate-plan {dst} --plan {wdir / 'edit_plan.json'} --json",
+            f"vidclean render-patches {dst} --plan {wdir / 'edit_plan.json'} --patch-dir {wdir / 'patches'} --json",
+            f"vidclean audit-patches {dst} --patch-dir {wdir / 'patches'} --out-dir {wdir / 'audit'} --fps 1.0 --json",
+            f"vidclean finalize {dst} --patch-dir {wdir / 'patches'} --out {dst_final} --raw-ref {src} --json",
+        ]
+    if report_json is not None:
+        rpath = report_json.expanduser().resolve()
+        rpath.parent.mkdir(parents=True, exist_ok=True)
+        rpath.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        result["report_json"] = str(rpath)
+    return result
 
 
 def clean_video_invisible(
@@ -339,6 +435,7 @@ def clean_video_invisible(
             duration_limit,
             use_vlm=use_vlm,
             brand_desc=eff_brand_desc,
+            skip_heuristic_props=agent_vlm,
         )
     else:
         if not active_rois:
@@ -354,73 +451,14 @@ def clean_video_invisible(
             backend = "propainter" if quality == "invisible" else "lama"
             engine = backend
             run_roi_inpaint(
-                src,
-                dst,
-                info,
-                active_rois,
-                backend=backend,
-                padding=48,
-                hw=hw,
-                start_time=start_time,
-                duration_limit=duration_limit,
+                src, dst, info, active_rois,
+                backend=backend, padding=48, hw=hw, start_time=start_time, duration_limit=duration_limit,
             )
 
-    clean_info = probe_video(dst)
-    metrics: dict = {"ffprobe": _ffprobe_parity(info, clean_info, duration_limit)}
-    verdict = "PASS" if metrics["ffprobe"]["ok"] else "FAIL"
-    out_sheet: str | None = None
-
-    if verify:
-        if engine == "tracked_dual":
-            dual_m = _verify_dual_output(src, dst, wdir, banners, sprites, traj, start_time, duration_limit, info)
-            metrics.update(dual_m)
-            if (
-                dual_m["brand_hits"] > 0
-                or dual_m["icon_hits"] > 0
-                or dual_m["corner_hits"] > 0
-                or dual_m["residual_pass"] is False
-                or dual_m["logo_dropouts"] > 0
-                or dual_m["flicker_pass"] is False
-            ):
-                verdict = "FAIL"
-        if use_vlm:
-            from vidclean.vlm_audit import run_vlm_rework_loop
-
-            vlm_rep = run_vlm_rework_loop(
-                dst,
-                src,
-                clean_info,
-                wdir,
-                brand_desc=eff_brand_desc,
-                hw=hw or True,
-            )
-            metrics["vlm_audit"] = vlm_rep
-            if not vlm_rep.get("passed", False):
-                verdict = "FAIL"
-        built = _build_verify_sheet(src, dst, sheet_path, start_time=start_time, banners=banners, rois=active_rois)
-        out_sheet = str(built) if built.exists() else None
-
-    result = {
-        "verdict": verdict,
-        "engine": engine,
-        "logo_mode": logo_mode,
-        "quality": quality,
-        "vlm_mode": "api" if use_vlm else ("agent" if agent_vlm else "off"),
-        "elapsed_s": round(time.time() - t0, 2),
-        "input": str(src),
-        "output": str(dst),
-        "verify_sheet": out_sheet,
-        "metrics": metrics,
-    }
-    if agent_vlm:
-        result["next_step"] = "agent_sheets"
-        result["next_cmds"] = [
-            f"vidclean sheets {dst} --mode discover --out-dir {wdir / 'discover'} --json",
-            f"vidclean sheets {dst} --mode audit --fps 1.0 --out-dir {wdir / 'audit'} --json",
-        ]
-    if report_json is not None:
-        rpath = report_json.expanduser().resolve()
-        rpath.parent.mkdir(parents=True, exist_ok=True)
-        rpath.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        result["report_json"] = str(rpath)
-    return result
+    return _run_verify_and_build_result(
+        src, dst, wdir, sheet_path, report_json,
+        info=info, engine=engine, logo_mode=logo_mode, quality=quality,
+        banners=banners, sprites=sprites, traj=traj, active_rois=active_rois,
+        use_vlm=use_vlm, agent_vlm=agent_vlm, eff_brand_desc=eff_brand_desc,
+        verify=verify, start_time=start_time, duration_limit=duration_limit, hw=hw, t0=t0,
+    )

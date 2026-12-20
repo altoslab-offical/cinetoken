@@ -1,0 +1,276 @@
+# vidclean v3.2 交接操作手冊與防呆 SOP（Zero-Logo + 原畫質清晰）
+
+> **適用對象**：接手本產品的工程師與其 AI Agent（Antigravity / Claude Code / Codex / Cursor）。  
+> **核心目標**：**100% 無痕看不到 Logo**、**原畫質清晰不色偏**、**單輪局部返工 15–45 秒內完成**、**預設免外部 API 金鑰（Zero-API）**。  
+> **鐵律**：**絕對不要對整部影片反覆重編碼；絕對不要跳過 `validate-plan`、`zoom_sheet` 1:1 放大審核與 `verify_fidelity` 硬關卡。**
+
+---
+
+## 1. 交接開箱 5 分鐘驗收（Day-1 Smoke Test）
+
+### 1.1 安裝與隔離環境（切勿裝進 CineToken 主 `.venv`）
+
+```bash
+# 1) 核心剪輯引擎（需先安裝 ffmpeg、git 與 Google Chrome）
+uv venv --python 3.12 && uv pip install -e ".[full]"
+.venv/bin/ct setup
+
+# 2) 無痕去浮水印獨立環境（ProPainter + LaMa + SAM 2.1 Tiny，已內建環境與 import 檢查）
+bash scripts/setup-vidclean.sh
+
+# 3) 交接健康檢查（5 項必須全為 True 才准開工）
+.venv/bin/ct clean --doctor
+```
+
+必檢輸出：
+- `ok: True`
+- `ffmpeg_ready: True`
+- `propainter_ready: True`
+- `lama_ready: True`
+- `sam2_ready: True`（v3.2 已納入 `ok` 判定；若為 `False` 代表缺 SAM 2.1 權重或套件，會直接擋下）
+- `zero_api_mode: True`（免 `GEMINI_API_KEY`）
+
+> 若使用 Windows 或自訂 Python 路徑，請設定環境變數 `CINETOKEN_VIDCLEAN_PYTHON=/path/to/vidclean/.venv/bin/python`。
+
+### 1.2 6 秒冒煙測試（驗證硬體、色彩與速度）
+
+```bash
+tools/vidclean/.venv/bin/vidclean clean input.mp4 --out _work/smoke.mp4 --start 0 --duration 6 --vlm agent --json
+```
+
+確認：
+1. `verdict == "PASS"` 且 `brand_hits == 0`、`icon_hits == 0`、`corner_hits == 0`。
+2. `ffprobe` 顯示 4 項色彩標籤齊全：`bt709 / bt709 / bt709 / tv`（HD 素材）。
+3. 打開 `_work/smoke_verify.jpg`，確認 `RAW | CLEAN | DIFF x4` 無殘影、無矩形邊界色差。
+
+---
+
+## 2. 實戰踩坑復盤（7 大根因 → v3.2 程式防呆對照表）
+
+本次實戰處理 1080p 9m08s 複雜多浮水印影片時踩遍所有坑，v3.2 已將每個教訓直接寫死進程式碼與自動關卡，避免接手後重蹈覆轍：
+
+| # | 曾經踩過的痛點 | 根本原因 | v3.2 程式級防呆解法 |
+|---|---|---|---|
+| **1** | **畫質變糊、顏色變暗**（實測舊版 `v7`：`PSNR 17.82 dB` / `SSIM 0.6938` / `BGR drift -28.5` / `3.99 Mbps`） | 多次把整片用硬編 `5M VideoToolbox` 反覆解碼重編，加上 FFmpeg pipe 缺 BT.709 矩陣與 `setparams` | **非破壞性 Patch Layer + 單次 `CRF 15` 封裝**：`base.mp4` 只建一次，所有修補獨立存 `CRF 10` chunk；`finalize` 單次接合並自動跑 `verify_fidelity` 硬關卡（實測 `v8`：**`PSNR 46.05 dB` / `SSIM 0.9860` / `BGR drift 0.56` / `6.84 Mbps`**） |
+| **2** | **只看 4×4 縮圖漏掉 20px 灰尾與微殘影** | 整片 Contact Sheet 縮小後，白襯衫邊緣的淡灰殘字與小角落碎點根本看不見 | **`audit-patches` Suite A（1:1 原解析度 `480×360` `BEFORE \| AFTER` 放大圖）+ 0-token `suspicious_frames` 黃綠叢集預篩**；每支修補鏡頭強制抽 3 幀放大對比 |
+| **3** | **改 3 個鏡頭卻重算整片、舊 chunk 殘留** | 缺乏段落級快取與過期清理，每次微調都在空等與覆蓋錯誤 | **`render-patches` 內建 `spec_hash` 增量快取 + stale-span pruning**：只重渲設定有變的 span（實務 15–45 秒）；從 `edit_plan.json` 刪掉的鏡頭會自動刪除對應舊 chunk |
+| **4** | **`box_2d`（0..1000）與 `box_px`（像素）混用** | 視覺代理給歸一化 `[ymin,xmin,ymax,xmax]`，部分模式只吃像素 `[x1,y1,x2,y2]`，造成座標顛倒或框到錯位 | **全 4 種模式統一支援 `roi_px / rois_px / roi_2d / rois_2d / box_2d`**，並在 `render-patches` 開跑前自動呼叫 **`validate-plan`**，一秒攔截顛倒框、越界幀、缺參考幀、未知模式 |
+| **5** | **雙元件 Logo 漏半邊、衣服淹沒、人臉誤擦、進場黃點殘留** | 單一 SAM2 mask 掉半邊；襯衫 `convexHull` 吃到暗背景；`bumper` 沒上限擦掉人臉；進場飛入黃點漩渦未自動呼叫清除 | `sam2_tracker.py`：`multimask_output=True` + `_brand_yg_union`、非膨脹 `_build_shirt_anomaly_mask`（字幕區排除 + 右向延伸）、`door` 用 `_strict_non_pink_hand_mask`；`bumper.py`：人臉安全上限 `max_area_px=95000` + **預設自動呼叫 `clean_bumper_entry_swirls`** |
+| **6** | **透明劇情 UI 與插播重疊被糊掉** | 一般 inpaint 會連同底下要保留的劇情文字一起抹糊 | **`ref_transplant` 模式**：優先拿同鏡頭無遮擋乾淨幀直接羽化移植；若整段都被遮擋，才用內建 `image-generator` 修 **1 張** PNG 透過 `ref_image` 移植，零文字幻覺 |
+| **7** | **單一 Agent 串行看圖超慢又漏看** | 一張一張讀圖耗時且上下文爆表 | **3–4 路平行視覺子代理分工 + 0-token 腳本預篩**：9 分鐘 1080p 複雜片標準總工時壓在 **15–25 分鐘** |
+
+---
+
+## 3. 黃金高速作業 SOP（4 階段 + 秒級返工迴圈）
+
+```mermaid
+flowchart LR
+    P0["Phase 0: base.mp4<br/>(BT.709 CRF 15 只建一次)"] --> P1["Phase 1: plan-sheets<br/>(3-4 路平行掃描 -> edit_plan.json)"]
+    P1 --> VP["validate-plan<br/>(秒級預檢 0 token)"]
+    VP --> P2["Phase 2: render-patches<br/>(CRF 10 + spec_hash 快取)"]
+    P2 --> P3["Phase 3: audit-patches<br/>(Suite A 1:1 + Suite B 1fps + suspicious)"]
+    P3 -->|有缺陷: 改 JSON 並重跑| P2
+    P3 -->|0 HIGH 缺陷| P4["Phase 4: finalize<br/>(單次 CRF 15 + verify_fidelity gate)"]
+```
+
+### 步驟與可直接複製指令
+
+#### Phase 0 — 建立唯一乾淨底片（只做一次）
+```bash
+PYTORCH_ENABLE_MPS_FALLBACK=1 \
+  tools/vidclean/.venv/bin/vidclean clean input.mp4 \
+  --out _work/base.mp4 \
+  --work-dir _work \
+  --vlm agent --json
+```
+- **v3.2 重要保護**：`--vlm agent` 模式會自動跳過啟發式 `remove_inscene_props` 與二次 `touch_up`，避免多做一次全片重編碼與半殘遮罩污染 `base.mp4`。
+- 已自動清除頂角靜態橫幅、浮動移動 Logo 與週期置中插播（含預設自動清除進場飛入黃點漩渦）。
+
+#### Phase 1 — 一次看片、標註全部目標、預檢 Plan
+```bash
+# 匯出全片鏡頭接觸表（只跑一次）
+tools/vidclean/.venv/bin/vidclean plan-sheets _work/base.mp4 --out-dir _work/discover --json
+```
+- 將 `_work/discover/discover_sheet_*.jpg` **平行派給 3–4 路視覺子代理**（推薦 `Gemini Helium (Medium)` / Flash 級模型），一次列齊所有仍可見品牌元素（門、襯衫胸標、牆面反光、模糊/鏡像/字幕邊角、透明 UI 重疊、進場殘影）產出 `_work/edit_plan.json`。
+- 若遇到 `ui_overlap` 且同鏡頭無乾淨幀：只匯出 **1 張** 關鍵幀，交給內建 `image-generator` 單幀擦除 Logo 後存成 PNG，填入 `ref_image`。
+- **強制預檢（< 1 秒，擋掉 99% 低級座標錯誤）**：
+```bash
+tools/vidclean/.venv/bin/vidclean validate-plan _work/base.mp4 --plan _work/edit_plan.json --json
+```
+必須看到 `"ok": true` 才進入 Phase 2。
+
+#### Phase 2 — 非破壞性 `CRF 10` Patch Layer（支援 `spec_hash` 增量快取）
+```bash
+PYTORCH_ENABLE_MPS_FALLBACK=1 \
+PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45 \
+PYTORCH_MPS_LOW_WATERMARK_RATIO=0.25 \
+  tools/vidclean/.venv/bin/vidclean render-patches _work/base.mp4 \
+  --plan _work/edit_plan.json \
+  --patch-dir _work/patches --json
+```
+- `base.mp4` **永不被改寫**。
+- 每次改動 `_work/edit_plan.json` 後**直接重跑同一行指令**即可：`spec_hash` 相同的 span 會顯示 `spans_cached` 直接跳過，只重渲你改過的那幾段；刪掉的 span 會自動從 `chunks/` 移除（`spans_pruned`）。
+- 強制全重算才加 `--force`。
+- 若想先針對單一區間測試加大膨脹（不更新 hash）：加 `--only-shots "3024:3101" --extra-dilate 12`。
+
+#### Phase 3 — 雙軌零漏檢盲審（免重編全片）
+```bash
+tools/vidclean/.venv/bin/vidclean audit-patches _work/base.mp4 \
+  --patch-dir _work/patches \
+  --out-dir _work/audit \
+  --fps 1.0 \
+  --extra-frames "60,120" --json
+```
+- **先看 `audit_manifest.json` 裡的 `suspicious_frames`**（0-token 自動標出黃綠叢集最高分幀），優先排查。
+- **Suite A (`zoom_sheet_*.jpg`)**：每個修補鏡頭 3 幀 1:1 原解析度 `480×360` `BEFORE | AFTER` 並排放大，專抓 20px 襯衫灰尾、手遮邊緣與小殘點。
+- **Suite B (`audit_sheet_*.jpg`)**：全片 1fps 4×4 總掃描表（即時由 `base + chunks` 合成，免重編全片），派 **4 路平行視覺子代理盲審**（不要告訴審查者哪些幀被修過）。
+- 支援長片自動分批 `select=`（每批 ≤ 120 幀），30–60 分鐘影片也不會爆 FFmpeg 參數上限。
+
+#### 秒級局部返工迴圈（目標：每輪 15–45 秒，**上限 2 輪**）
+1. 彙整審查報告中所有缺陷幀，**一次批次改進 `_work/edit_plan.json`**（切忌改一幀跑一輪）。
+2. 重跑 `validate-plan` → `render-patches`（自動吃 `spec_hash` 快取，只重算改動的 span）。
+3. 針對返工段快速複檢放大圖（免重產全片 Suite B）：
+```bash
+tools/vidclean/.venv/bin/vidclean audit-patches _work/base.mp4 \
+  --patch-dir _work/patches \
+  --out-dir _work/audit_rework \
+  --only-shots "3024:3101,8120:8200" \
+  --skip-full --json
+```
+4. 若同一鏡頭 2 輪後仍漏：改用更緊的 `roi_2d` 或 `solid_lama` (`mask_mode: "bright_and_warm"`, `dilate_px: 19`) 或 `ref_transplant`；切忌盲目把 `extra_dilate` 飆到 30+ 破壞背景與人臉。
+
+#### Phase 4 — 單次 BT.709 `CRF 15` 封裝 + 硬性保真門檻
+```bash
+tools/vidclean/.venv/bin/vidclean finalize _work/base.mp4 \
+  --patch-dir _work/patches \
+  --out final_clean.mp4 \
+  --raw-ref input.mp4 --json
+```
+- 單次接合所有 `CRF 10` chunks → `libx264 -crf 15 -preset fast` + `-c:a copy` + `+faststart` + 明確 BT.709 標籤。
+- 自動產生 `final_clean.fidelity.json`，未達門檻直接回傳 **non-zero exit code** 擋下交貨。
+
+---
+
+### 3.1 `edit_plan.json` 完整範本（4 種 Mode）
+
+所有支援 ROI 的 mode 皆可自由使用 `roi_px` / `rois_px`（像素 `[x1,y1,x2,y2]`）或 `roi_2d` / `rois_2d` / `box_2d`（0..1000 歸一化 `[ymin,xmin,ymax,xmax]`）：
+
+```json
+{
+  "shots": [
+    {
+      "id": "s001_door",
+      "mode": "sam2",
+      "start": 3024,
+      "end": 3101,
+      "anchors": [
+        {
+          "frame": 3061,
+          "detections": [
+            {
+              "box_2d": [302, 430, 500, 610],
+              "category": "door",
+              "has_foreground_hand_or_head": true,
+              "label": "pink door logo"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "s002_shirt_tail",
+      "mode": "solid_lama",
+      "start": 8120,
+      "end": 8200,
+      "roi_2d": [410, 590, 520, 740],
+      "mask_mode": "bright_and_warm",
+      "dilate_px": 17,
+      "fg_protect": "face"
+    },
+    {
+      "id": "s003_bumper",
+      "mode": "bumper_propainter",
+      "group": "main_bumper",
+      "start": 90,
+      "end": 165,
+      "clean_swirls": true,
+      "swirl_start_off": 8,
+      "swirl_end_off": 23,
+      "swirl_dilate_px": 21
+    },
+    {
+      "id": "s004_ui_overlap",
+      "mode": "ref_transplant",
+      "start": 5460,
+      "end": 5525,
+      "roi_2d": [220, 280, 680, 700],
+      "ref_image": "_work/w4_clean_ref_5518.png",
+      "blend_mode": "full_roi",
+      "feather_px": 15
+    }
+  ]
+}
+```
+
+| 欄位 / Mode | 用途 | 關鍵注意事項 |
+|---|---|---|
+| `sam2` | 移動或有遮擋的品牌道具（`door` / `shirt` / `wall` / `floating`） | 人手/臉重疊務必設 `has_foreground_hand_or_head: true` |
+| `solid_lama` | 定點殘點、灰尾、小黃點、進場波紋 | `mask_mode`: `brand_hsv` / `white_swirl` / `dark_blob` / `bright_and_warm` / `rect`；`fg_protect`: `none` / `face` / `hand` |
+| `bumper_propainter` | 週期出現的動畫置中插播 | 同版式共用 `group`（≥3 次自動跨次校準）；`clean_swirls: true` 預設啟用 |
+| `ref_transplant` | 透明劇情 UI、 hologram、字幕與 Logo 重疊 | 優先用同鏡頭乾淨 `ref_frame`；整段無乾淨幀才用 `ref_image` PNG |
+
+---
+
+### 3.2 推薦平行分工與時程基準（9 分鐘 1080p 實務參考）
+
+| 階段 | 執行角色 / 工具 | 預期耗時 | LLM Token |
+|---|---|---:|---:|
+| Phase 0 `base.mp4` | 本機 GPU/MPS（**禁止雙開 GPU 任務**） | 5–8 min | **0** |
+| Phase 1 `plan-sheets` + 掃描 | 3–4 路平行 `Gemini Helium (Medium)` / Flash | 2–3 min | 低（僅看 Contact Sheet） |
+| `validate-plan` | 本機 CPU | < 1 s | **0** |
+| Phase 2 `render-patches` | 本機 MPS（單一程序，自動鎖 `jobs.heavy()`） | 4–8 min | **0** |
+| Phase 3 `audit-patches` + 盲審 | 本機合成 + 4 路平行視覺子代理 | 2–3 min | 低 |
+| 局部返工（1 輪） | 批次改 JSON → `render-patches` 快取 → `--skip-full` 放大複檢 | **15–45 s / 批** | 極低 |
+| Phase 4 `finalize` | 本機 CPU（單次 `libx264 CRF 15`）+ 自動驗證 | 1.5–3 min | **0** |
+
+**硬體護欄（16 GB Apple Silicon）**：
+- **永遠不要同時開兩個 PyTorch/MPS 任務**。
+- 固定保留環境變數：`PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45`、`PYTORCH_MPS_LOW_WATERMARK_RATIO=0.25`。
+- 1 支影片 = 1 個乾淨對話 session，避免 context 滾雪球。
+
+---
+
+## 4. 絕對品質紅線（Zero-Logo + 原畫質清晰交貨關卡）
+
+**以下 6 項機器關卡 + 4 項肉眼檢查全部通過，才准交付給客戶：**
+
+### 機器必過（`finalize` 自動擋關）
+1. `fidelity.passed == true`（`untouched_tiles_4x4_best60`，自動 `max_lag=1` 對齊）
+2. `avg_psnr >= 39.0 dB`（建議標準 **`>= 41.0 dB`**；實測 `v8 = 46.05 dB`）
+3. `avg_ssim >= 0.975`（建議標準 **`>= 0.980`**；實測 `v8 = 0.9860`）
+4. `max_bgr_drift <= 3.0`（建議標準 **`<= 1.5`**；實測 `v8 = 0.56`）
+5. `ffprobe` 4 項色彩標籤齊全：`bt709 / bt709 / bt709 / tv`（HD 素材）
+6. 解析度與原始一致、音軌完整（`-c:a copy`）、總時長誤差 `<= 1.0s`
+
+### 肉眼必查（嚴禁只看中段 1 幀）
+1. **開場 0–5 秒**（`f=0..150`）：飛入黃點、變形白色漩渦、頂角橫幅必須 0 殘留。
+2. **所有 `zoom_sheet_*.jpg`（1:1 原解析度）**：白襯衫胸口右緣灰尾、粉門/道具邊緣、人手手指與人臉五官必須完整無誤抹。
+3. **所有 `ui_overlap` 透明劇情文字**：每個字必須清晰可讀，不得出現 AI 幻覺錯字或糊塊。
+4. **交付前做 1 張最終 `RAW | FINAL` 最難幀證明圖**：涵蓋開場、襯衫、門/牆面、UI 重疊、大插播人臉與結尾鏡頭。
+
+> **誠實邊界**：若遇到極端動態遮擋（如高速 3D 翻轉與品牌字體完全融在一起）導致自動修補仍會傷到人臉或無法徹底消乾淨，請明確回報具體幀號與時間碼，不要硬蓋人臉或假裝已完全清除。
+
+---
+
+## 5. 30 秒排錯決策樹
+
+| 症狀 | 原因 | 一行指令 / 解法 |
+|---|---|---|
+| `ct clean --doctor` 回報 `ok: False` | 缺 `ffmpeg`、`sam2`、`ProPainter` 或 `LaMa` 權重 | 看哪個欄位是 `False`，重跑 `bash scripts/setup-vidclean.sh` |
+| `validate-plan` 報 `out of bounds or inverted` | `box_2d`（`ymin,xmin,ymax,xmax`）與 `box_px`（`x1,y1,x2,y2`）寫反或填錯 | 改欄位名或修正座標順序後重跑 `validate-plan` |
+| 某段改完 `edit_plan.json` 好像沒生效 | 檢查該 shot 的 `[start, end)` 或 `--only-shots` 是否漏涵蓋 | 直接重跑 `render-patches`（會自動算新 `spec_hash`）；必要時加 `--force` |
+| 舊版本修壞的殘片還混在成片裡 | v3.1 前舊版沒自動清理已刪 span | 升級 v3.2 後不帶 `--only-shots` 重跑一次 `render-patches`，看 `spans_pruned` |
+| `audit_manifest.json` 仍有 `suspicious_frames` | 漏標的黃綠商標或殘留灰尾 | 用 `audit-patches --extra-frames "..."` 抓出來核對，確認是真殘留就補進 `edit_plan.json` |
+| 畫面比原片暗 / 偏綠 / 變糊 | 繞過 `finalize` 用了舊腳本多次轉碼，或用了 `5M VideoToolbox` | 從原始 `raw` 重建一次 `base.mp4`，改走 Phase 1–4 單次 `CRF 15` `finalize` |
+| `MPS backend out of memory` | 同時開了兩個 GPU 任務 | 關掉多餘 Python 程序，確認 `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45` |
+| 進場還有黃點/白色漩渦飛過去 | 該插播不在自動偵測窗或被設成 `clean_swirls: false` | 在 `edit_plan.json` 加 `bumper_propainter`（保持 `clean_swirls: true`）或用 `solid_lama` (`mask_mode: "bright_and_warm"`) |

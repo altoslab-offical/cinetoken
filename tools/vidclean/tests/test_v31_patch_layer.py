@@ -16,6 +16,7 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from vidclean.bumper import clean_bumper_entry_swirls  # noqa: E402
 from vidclean.encode import (  # noqa: E402
     build_decode_vf,
     build_encode_vf,
@@ -23,10 +24,12 @@ from vidclean.encode import (  # noqa: E402
     verify_fidelity,
 )
 from vidclean.patch_layer import (  # noqa: E402
+    _extract_shot_rois_px,
     _group_disjoint_spans,
     audit_patches,
     finalize_video,
     render_patches,
+    validate_edit_plan,
 )
 from vidclean.probe import probe_video  # noqa: E402
 from vidclean.sam2_tracker import _build_shirt_anomaly_mask, _strict_non_pink_hand_mask  # noqa: E402
@@ -203,6 +206,108 @@ class TestV31PatchLayer(unittest.TestCase):
             )
             self.assertTrue(res_f["fidelity"]["passed"], msg=str(res_f["fidelity"]))
             self.assertTrue(final_mp4.exists())
+
+    def test_validate_edit_plan_catches_bad_boxes_and_accepts_roi_2d(self) -> None:
+        valid_plan = {
+            "shots": [
+                {"id": "s_norm", "start": 2, "end": 10, "mode": "solid_lama", "roi_2d": [100, 200, 500, 800]},
+                {
+                    "id": "s_sam",
+                    "start": 10,
+                    "end": 20,
+                    "mode": "sam2",
+                    "anchors": [{"frame": 12, "detections": [{"box_2d": [200, 300, 400, 600], "category": "door"}]}],
+                },
+            ]
+        }
+        res = validate_edit_plan(valid_plan, 1000, 500, 30)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["shots"], 2)
+        self.assertEqual(_extract_shot_rois_px(valid_plan["shots"][0], 1000, 500), [(200, 50, 800, 250)])
+
+        bad_cases = [
+            {"shots": [{"id": "inv", "start": 0, "end": 10, "mode": "solid_lama", "roi_px": [300, 100, 100, 200]}]},
+            {"shots": [{"id": "mode", "start": 0, "end": 10, "mode": "magic_ai", "roi_px": [10, 10, 50, 50]}]},
+            {"shots": [{"id": "ref", "start": 0, "end": 10, "mode": "ref_transplant", "roi_px": [10, 10, 50, 50]}]},
+        ]
+        for bp in bad_cases:
+            with self.assertRaises(ValueError):
+                validate_edit_plan(bp, 1000, 500, 30)
+
+    def test_render_patches_incremental_cache_and_stale_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            frames = [np.full((180, 320, 3), 90 + (i % 4) * 2, dtype=np.uint8) for i in range(32)]
+            base = _write_bt709_video(root / "base.mp4", frames)
+            plan = root / "plan.json"
+            pdir = root / "patches"
+
+            plan.write_text(json.dumps({
+                "shots": [
+                    {"id": "a", "start": 2, "end": 8, "mode": "ref_transplant", "roi_px": [40, 40, 120, 100], "ref_frame": 0, "blend_mode": "full_roi"},
+                    {"id": "b", "start": 16, "end": 24, "mode": "ref_transplant", "roi_px": [160, 40, 240, 100], "ref_frame": 0, "blend_mode": "full_roi"},
+                ]
+            }), encoding="utf-8")
+            r1 = render_patches(base, plan, pdir)
+            self.assertEqual((r1["spans_rendered"], r1["spans_cached"], r1["spans_pruned"]), (2, 0, 0))
+            stale_chunk = pdir / "chunks" / "span_000016_000024.mp4"
+            self.assertTrue(stale_chunk.exists())
+
+            r2 = render_patches(base, plan, pdir)
+            self.assertEqual((r2["spans_rendered"], r2["spans_cached"], r2["spans_pruned"]), (0, 2, 0))
+
+            plan.write_text(json.dumps({
+                "shots": [
+                    {"id": "a", "start": 2, "end": 8, "mode": "ref_transplant", "roi_px": [40, 40, 130, 105], "ref_frame": 1, "blend_mode": "full_roi"},
+                ]
+            }), encoding="utf-8")
+            r3 = render_patches(base, plan, pdir)
+            self.assertEqual((r3["spans_rendered"], r3["spans_cached"], r3["spans_pruned"]), (1, 0, 1))
+            self.assertFalse(stale_chunk.exists(), "Stale chunk must be pruned from disk")
+
+    def test_audit_patches_extra_frames_and_suspicious_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            frames = []
+            for i in range(20):
+                fr = np.full((240, 426, 3), 50, dtype=np.uint8)
+                if i == 7:
+                    # Bright yellow + green cluster in top-left corner
+                    fr[6:28, 10:42] = (0, 235, 255)
+                    fr[4:16, 42:56] = (40, 210, 40)
+                frames.append(fr)
+            base = _write_bt709_video(root / "base.mp4", frames, fps=15)
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({
+                "shots": [
+                    {"id": "dummy", "start": 10, "end": 14, "mode": "ref_transplant", "roi_px": [100, 100, 160, 140], "ref_frame": 0, "blend_mode": "full_roi"},
+                ]
+            }), encoding="utf-8")
+            pdir = root / "patches"
+            render_patches(base, plan, pdir)
+            res_a = audit_patches(base, pdir, root / "audit", fps=1.0, cols=2, extra_frames=[7])
+            self.assertTrue(res_a["audit_sheets"])
+            susp_frames = [h["frame"] for h in res_a["suspicious_frames"]]
+            self.assertIn(7, susp_frames, f"Expected frame 7 flagged suspicious, got {res_a['suspicious_frames']}")
+
+    def test_bumper_entry_swirls_respects_touched_out_and_area_cap(self) -> None:
+        class _DummyPP:
+            def inpaint_clip(self, frames: list[np.ndarray], masks: list[np.ndarray], **kwargs) -> list[np.ndarray]:
+                _ = masks, kwargs
+                return [fr.copy() for fr in frames]
+
+        frames = [np.full((120, 160, 3), 40, dtype=np.uint8) for _ in range(16)]
+        # Frame 4: small yellow dot (should be touched)
+        cv2.circle(frames[4], (80, 60), 8, (0, 235, 255), -1)
+        # Frame 5: full bright white background (must be skipped by max_area_px)
+        frames[5][:] = (240, 240, 240)
+        touched: set[int] = set()
+        roi = (0, 0, 160, 120)
+        n_act = clean_bumper_entry_swirls(
+            _DummyPP(), frames, roi, start_off=2, end_off=8, dilate_px=9, max_area_px=6000, touched_out=touched
+        )
+        self.assertEqual(n_act, 1)
+        self.assertEqual(touched, {4})
 
 
 if __name__ == "__main__":
