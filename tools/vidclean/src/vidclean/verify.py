@@ -7,8 +7,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from vidclean.brand_ocr import detect_mango_leaf_icons, is_brand, ocr_frame
-from vidclean.engines.tracked_dual import LogoSprite
+from vidclean.brand_ocr import detect_strict_mango_emblems, is_brand, ocr_frame
+from vidclean.engines.tracked_dual import BannerSpec, LogoSprite
 from vidclean.probe import probe_video
 
 
@@ -213,7 +213,7 @@ def ocr_audit(
             if ok_f and fr is not None:
                 sampled += 1
                 t_s = start_time + idx / fps
-                hits = ocr_frame(fr, max_side=960)
+                hits = ocr_frame(fr, max_side=1280)
                 for txt, conf, box in hits:
                     if is_brand(txt):
                         brand_hits.append(
@@ -242,7 +242,7 @@ def ocr_audit(
                             )
                             hit_crops.append(crop)
 
-                icons = detect_mango_leaf_icons(fr)
+                icons = detect_strict_mango_emblems(fr)
                 for box in icons:
                     icon_hits.append(
                         {
@@ -312,5 +312,276 @@ def ocr_audit(
         "hits": brand_hits[:50],
         "icon_details": icon_hits[:50],
         "out_jpg": str(out_jpg),
+        "passed": passed,
+    }
+
+
+def corner_banner_audit(
+    clean_path: Path,
+    banners: dict[str, BannerSpec],
+    *,
+    raw_path: Path | None = None,
+    start_time: float = 0.0,
+    min_yellow_px: int = 120,
+) -> dict:
+    """Fast every-frame scan of top L/R banner ROIs checking residual saturated yellow+green pixels."""
+    if not banners:
+        return {"checked_frames": 0, "corner_hits": 0, "hit_frames": [], "passed": True}
+    cap_c = cv2.VideoCapture(str(clean_path))
+    if not cap_c.isOpened():
+        raise RuntimeError(f"Cannot open {clean_path}")
+    cap_r = cv2.VideoCapture(str(raw_path)) if raw_path is not None else None
+    fps = cap_c.get(cv2.CAP_PROP_FPS) or 30.0
+    if cap_r is not None and start_time > 0:
+        cap_r.set(cv2.CAP_PROP_POS_FRAMES, int(round(start_time * fps)))
+
+    hit_frames: list[int] = []
+    checked = 0
+    while True:
+        ok_c, fc = cap_c.read()
+        if not ok_c or fc is None:
+            break
+        fr = None
+        if cap_r is not None:
+            ok_r, fr_t = cap_r.read()
+            if ok_r:
+                fr = fr_t
+        for ban in banners.values():
+            sub = fc[ban.y : ban.y + ban.h, ban.x : ban.x + ban.w]
+            if sub.size == 0:
+                continue
+            m = ban.bin_mask > 0.5
+            if not np.any(m):
+                continue
+            hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+            ym = (hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 36) & (hsv[:, :, 1] >= 165) & (hsv[:, :, 2] >= 165) & m
+            gm = (hsv[:, :, 0] >= 36) & (hsv[:, :, 0] <= 84) & (hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 100) & m
+            y_cnt, g_cnt = int(ym.sum()), int(gm.sum())
+            if y_cnt >= min_yellow_px and g_cnt >= 20:
+                # Only count as residual banner if raw actually had stronger/similar banner yellow (avoids sunlit hair)
+                if fr is not None:
+                    sub_r = fr[ban.y : ban.y + ban.h, ban.x : ban.x + ban.w]
+                    if sub_r.shape == sub.shape:
+                        hsv_r = cv2.cvtColor(sub_r, cv2.COLOR_BGR2HSV)
+                        yr = (hsv_r[:, :, 0] >= 15) & (hsv_r[:, :, 0] <= 36) & (hsv_r[:, :, 1] >= 165) & (hsv_r[:, :, 2] >= 165) & m
+                        if int(yr.sum()) < max(min_yellow_px, y_cnt):
+                            continue
+                hit_frames.append(checked)
+                break
+        checked += 1
+    cap_c.release()
+    if cap_r is not None:
+        cap_r.release()
+    return {
+        "checked_frames": checked,
+        "corner_hits": len(hit_frames),
+        "hit_frames": hit_frames[:40],
+        "passed": len(hit_frames) == 0,
+    }
+
+
+def compute_flicker_metrics(
+    clean_crops: list[np.ndarray],
+    masks_u8: list[np.ndarray],
+) -> tuple[float, float]:
+    """Compute (mean_flicker_ratio, max_jump_ratio) inside mask vs adjacent border."""
+    in_ds: list[float] = []
+    out_ds: list[float] = []
+    jump_ratios: list[float] = []
+    for i in range(1, len(clean_crops)):
+        g0 = cv2.cvtColor(clean_crops[i - 1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        g1 = cv2.cvtColor(clean_crops[i], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        d = np.abs(g1 - g0)
+        m_in = (masks_u8[i] > 127) | (masks_u8[i - 1] > 127)
+        m_out = ~m_in
+        if int(m_in.sum()) < 32 or int(m_out.sum()) < 32:
+            continue
+        mi = float(np.mean(d[m_in]))
+        mo = float(np.mean(d[m_out]))
+        in_ds.append(mi)
+        out_ds.append(mo)
+        # Only compute single-frame jump ratio when background border isn't completely static noise
+        if mo >= 0.8:
+            jump_ratios.append(mi / mo)
+        elif mi >= 6.0:
+            jump_ratios.append(mi / max(mo, 0.8))
+    if not in_ds:
+        return 0.0, 0.0
+    mean_out = float(np.mean(out_ds))
+    ratio = (float(np.mean(in_ds)) / mean_out) if mean_out >= 1e-3 else 0.0
+    max_jump = float(max(jump_ratios)) if jump_ratios else ratio
+    return round(ratio, 3), round(max_jump, 3)
+
+
+def flicker_and_dropout_audit(
+    raw_path: Path,
+    clean_path: Path,
+    traj: dict[str, np.ndarray] | None,
+    sprites: dict[str, LogoSprite],
+    banners: dict[str, BannerSpec],
+    *,
+    start_time: float = 0.0,
+    strip_jpg: Path | None = None,
+    max_flicker_ratio: float = 1.15,
+    max_jump_ratio: float = 2.2,
+) -> dict:
+    """Measure consecutive-frame logo/banner flicker, 15Hz stale-paste jumps, and logo dropouts."""
+    raw_info = probe_video(raw_path)
+    fps = raw_info.fps or 30.0
+    start_off = int(round(start_time * fps))
+    cap_c = cv2.VideoCapture(str(clean_path))
+    cap_r = cv2.VideoCapture(str(raw_path))
+    clean_tot = int(cap_c.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    if clean_tot < 2:
+        cap_c.release()
+        cap_r.release()
+        return {"passed": True, "logo_flicker_ratio": None, "logo_max_jump_ratio": None, "banner_flicker_ratio": None, "logo_dropouts": 0}
+
+    # Build burst start frames (include opening f=140..170 when present + 6 evenly spaced 24f bursts)
+    burst_len = min(24, clean_tot)
+    starts = sorted(set(
+        ([min(max(0, clean_tot - burst_len), 140)] if clean_tot >= 165 else [0])
+        + [int(x) for x in np.linspace(0, max(0, clean_tot - burst_len), min(6, max(1, clean_tot // max(1, burst_len))))]
+    ))
+
+    logo_in_ds: list[float] = []
+    logo_out_ds: list[float] = []
+    logo_jumps: list[float] = []
+    ban_in_ds: list[float] = []
+    ban_out_ds: list[float] = []
+    dropout_frames: list[int] = []
+    strip_saved = False
+
+    for bs in starts:
+        cap_c.set(cv2.CAP_PROP_POS_FRAMES, bs)
+        cap_r.set(cv2.CAP_PROP_POS_FRAMES, start_off + bs)
+        c_frames: list[np.ndarray] = []
+        r_frames: list[np.ndarray] = []
+        for _ in range(burst_len):
+            ok_c, fc = cap_c.read()
+            ok_r, fr = cap_r.read()
+            if not ok_c or not ok_r or fc is None or fr is None:
+                break
+            c_frames.append(fc)
+            r_frames.append(fr)
+        if len(c_frames) < 2:
+            continue
+
+        # Banner flicker
+        for ban in banners.values():
+            m_b = (ban.bin_mask > 0.5).astype(np.uint8) * 255
+            c_crops = [fr[ban.y : ban.y + ban.h, ban.x : ban.x + ban.w] for fr in c_frames]
+            if c_crops[0].shape[:2] != m_b.shape:
+                continue
+            for i in range(1, len(c_crops)):
+                d = np.abs(
+                    cv2.cvtColor(c_crops[i], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                    - cv2.cvtColor(c_crops[i - 1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                )
+                mi = m_b > 127
+                mo = ~mi
+                if np.any(mi) and np.any(mo):
+                    ban_in_ds.append(float(np.mean(d[mi])))
+                    ban_out_ds.append(float(np.mean(d[mo])))
+
+        # Floating logo flicker + dropout
+        if traj is not None and sprites:
+            t_len = len(traj["valid"])
+            present_arr = traj.get("present", traj["valid"])
+            prev_gray_c = None
+            prev_gray_r = None
+            prev_box = None
+            for i, (fc, fr) in enumerate(zip(c_frames, r_frames)):
+                abs_i = start_off + bs + i
+                if abs_i >= t_len or not present_arr[abs_i]:
+                    prev_gray_c = None
+                    prev_gray_r = None
+                    continue
+                sp_key = "L" if traj["sprite_side"][abs_i] == 0 else "R"
+                sp = sprites.get(sp_key) or next(iter(sprites.values()))
+                sh, sw = sp.alpha.shape[:2]
+                lx = max(0, min(fc.shape[1] - sw, int(round(float(traj["x"][abs_i])))))
+                ly = max(0, min(fc.shape[0] - sh, int(round(float(traj["y"][abs_i])))))
+                r_sc = _window_grad_score(fr, sp, lx, ly)
+                if r_sc >= 0.25:
+                    diff_rc = float(np.mean(cv2.absdiff(fr[ly : ly + sh, lx : lx + sw], fc[ly : ly + sh, lx : lx + sw])))
+                    if diff_rc < 2.5:
+                        dropout_frames.append(abs_i)
+
+                pad = 36
+                x1, y1 = max(0, lx - pad), max(0, ly - pad)
+                x2, y2 = min(fc.shape[1], lx + sw + pad), min(fc.shape[0], ly + sh + pad)
+                cur_box = (x1, y1, x2, y2)
+                g_c = cv2.cvtColor(fc[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                g_r = cv2.cvtColor(fr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                if prev_gray_c is not None and prev_gray_r is not None and prev_box == cur_box and g_c.shape == prev_gray_c.shape:
+                    d = np.abs(g_c - prev_gray_c)
+                    dr = np.abs(g_r - prev_gray_r)
+                    # Ignore frames where RAW itself had a huge graphic/bumper explosion inside ROI while border is static
+                    m_in = np.zeros(g_c.shape, dtype=bool)
+                    m_in[ly - y1 : ly - y1 + sh, lx - x1 : lx - x1 + sw] = sp.alpha > 0.04
+                    m_out = ~m_in
+                    if int(m_in.sum()) >= 32 and int(m_out.sum()) >= 32:
+                        mi = float(np.mean(d[m_in]))
+                        mo = float(np.mean(d[m_out]))
+                        r_mi = float(np.mean(dr[m_in]))
+                        r_mo = float(np.mean(dr[m_out]))
+                        raw_bumper_spike = (r_mi > 25.0 and r_mo < 4.0)
+                        if mo < 18.0 and not raw_bumper_spike:
+                            logo_in_ds.append(mi)
+                            logo_out_ds.append(mo)
+                            if mo >= 0.8:
+                                logo_jumps.append(mi / mo)
+                            elif mi >= 6.0:
+                                logo_jumps.append(mi / 0.8)
+                prev_gray_c = g_c
+                prev_gray_r = g_r
+                prev_box = cur_box
+
+            # Save one 6-frame consecutive strip around the opening burst (f=150..155 if available)
+            if strip_jpg is not None and not strip_saved and len(c_frames) >= 16:
+                off_s = 10 if (bs == 140 and len(c_frames) >= 16) else 0
+                raw_tiles, cln_tiles = [], []
+                for k in range(off_s, min(len(c_frames), off_s + 6)):
+                    abs_k = start_off + bs + k
+                    if abs_k >= t_len:
+                        continue
+                    sp_key = "L" if traj["sprite_side"][abs_k] == 0 else "R"
+                    sp = sprites.get(sp_key) or next(iter(sprites.values()))
+                    sh, sw = sp.alpha.shape[:2]
+                    lx = max(0, min(c_frames[k].shape[1] - sw, int(round(float(traj["x"][abs_k])))))
+                    ly = max(0, min(c_frames[k].shape[0] - sh, int(round(float(traj["y"][abs_k])))))
+                    px1, py1 = max(0, lx - 40), max(0, ly - 40)
+                    px2, py2 = min(c_frames[k].shape[1], lx + sw + 40), min(c_frames[k].shape[0], ly + sh + 40)
+                    rt = cv2.resize(r_frames[k][py1:py2, px1:px2], (280, 140), interpolation=cv2.INTER_AREA)
+                    ct = cv2.resize(c_frames[k][py1:py2, px1:px2], (280, 140), interpolation=cv2.INTER_AREA)
+                    cv2.putText(rt, f"RAW f={abs_k}", (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+                    cv2.putText(ct, f"CLN f={abs_k}", (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+                    raw_tiles.append(rt)
+                    cln_tiles.append(ct)
+                if len(raw_tiles) == 6:
+                    strip_jpg.parent.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(strip_jpg), np.vstack([np.hstack(raw_tiles), np.hstack(cln_tiles)]), [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    strip_saved = True
+
+    cap_c.release()
+    cap_r.release()
+
+    logo_ratio = round(float(np.mean(logo_in_ds)) / float(np.mean(logo_out_ds)), 3) if (logo_in_ds and np.mean(logo_out_ds) >= 1e-3) else None
+    logo_max_jump = round(float(max(logo_jumps)), 3) if logo_jumps else logo_ratio
+    ban_ratio = round(float(np.mean(ban_in_ds)) / float(np.mean(ban_out_ds)), 3) if (ban_in_ds and np.mean(ban_out_ds) >= 1e-3) else None
+    passed = (
+        len(dropout_frames) == 0
+        and (logo_ratio is None or logo_ratio <= max_flicker_ratio)
+        and (logo_max_jump is None or logo_max_jump <= max_jump_ratio)
+        and (ban_ratio is None or ban_ratio <= max_flicker_ratio)
+    )
+    return {
+        "logo_flicker_ratio": logo_ratio,
+        "logo_max_jump_ratio": logo_max_jump,
+        "banner_flicker_ratio": ban_ratio,
+        "logo_dropouts": len(dropout_frames),
+        "dropout_frames": dropout_frames[:20],
+        "strip_jpg": str(strip_jpg) if (strip_jpg is not None and strip_saved) else None,
         "passed": passed,
     }

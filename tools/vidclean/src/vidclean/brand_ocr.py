@@ -10,9 +10,10 @@ from ocrmac import ocrmac
 from PIL import Image
 
 BRAND_RE = re.compile(
-    r"(黄果|黃果|果黄|果黃|短剧|短劇|剧短|劇短|huang|guoai|hgai|gnauh|iaoug|\.com|moo\.|\.c0m)",
+    r"(黄果|黃果|果黄|果黃|短剧|短劇|剧短|劇短|huang|guoai|hgai|gnauh|iaoug|\.com|moo\.|\.c0m|ruang|wangg|unngg|qvoa|gvoa|voal|uoal|pood\.|huangp|duangg|tuangg)",
     re.I,
 )
+PARTIAL_BRAND_RE = re.compile(r"(hua|guo|uang|guoa|gvoa|qvoa|黄果|黃果|短剧|短劇|短副|短剭|短緊|短即|短)", re.I)
 
 
 def is_brand(text: str) -> bool:
@@ -21,6 +22,31 @@ def is_brand(text: str) -> bool:
     if not compact:
         return False
     return bool(BRAND_RE.search(compact) or BRAND_RE.search(compact[::-1]))
+
+
+def is_partial_brand_near_yellow(
+    frame_bgr: np.ndarray,
+    text: str,
+    box: tuple[int, int, int, int],
+) -> bool:
+    """Match occluded/partial brand tokens (e.g. 'hua', '短') ONLY when adjacent to mango-yellow pixels."""
+    compact = re.sub(r"\s+", "", text)
+    if not compact:
+        return False
+    if not (PARTIAL_BRAND_RE.search(compact) or PARTIAL_BRAND_RE.search(compact[::-1])):
+        return False
+    h, w = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = box
+    bh = max(12, y2 - y1)
+    pad = int(round(1.6 * bh))
+    wx1, wy1 = max(0, x1 - pad), max(0, y1 - pad)
+    wx2, wy2 = min(w, x2 + pad), min(h, y2 + pad)
+    patch = frame_bgr[wy1:wy2, wx1:wx2]
+    if patch.size == 0:
+        return False
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    ym = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 36) & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 95)
+    return float(np.mean(ym)) >= 0.04
 
 
 def ocr_frame(bgr: np.ndarray, max_side: int = 0) -> list[tuple[str, float, tuple[int, int, int, int]]]:
@@ -384,6 +410,265 @@ def detect_mango_leaf_icons(
 
         out.append((ex1, ey1, ex2, ey2))
     return out
+
+
+def _expand_emblem_text(
+    frame_bgr: np.ndarray,
+    edge_mag: np.ndarray,
+    bg_edge: float,
+    ux1: int,
+    uy1: int,
+    ux2: int,
+    uy2: int,
+    d: int,
+) -> tuple[int, int, int, int]:
+    """Expand a detected mango emblem bbox strictly across adjacent brand-text color strokes."""
+    _ = edge_mag, bg_edge
+    h, w = frame_bgr.shape[:2]
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    # Text strokes are saturated mango-yellow/gold/orange (avoid matching dark room walls/shadows)
+    text_px = (hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 40) & (hsv[:, :, 1] > 105) & (hsv[:, :, 2] > 80)
+    pad = max(6, int(round(0.22 * d)))
+    ex1 = max(0, ux1 - pad)
+    ey1 = max(0, uy1 - pad)
+    ex2 = min(w, ux2 + pad)
+    ey2 = min(h, uy2 + pad)
+    step = max(8, int(round(0.35 * d)))
+
+    # Extend right up to 2.6*d while contiguous brand-text color density stays >= 0.08
+    cur_r = ex2
+    rw_lim = min(w, ex2 + int(round(2.6 * d)))
+    miss = 0
+    while cur_r < rw_lim:
+        nxt = min(rw_lim, cur_r + step)
+        band = text_px[ey1:ey2, cur_r:nxt]
+        if band.size and float(band.mean()) >= 0.08:
+            cur_r = nxt
+            miss = 0
+        else:
+            miss += 1
+            if miss >= 2:
+                break
+            cur_r = nxt
+    ex2 = cur_r if miss == 0 else max(ux2 + pad, cur_r - step * miss)
+
+    # Extend down up to 1.15*d for stacked layouts (pink door: icon above 黄果短剧 / huangguoai.com)
+    cur_d = ey2
+    dw_lim = min(h, ey2 + int(round(1.15 * d)))
+    miss_d = 0
+    while cur_d < dw_lim:
+        nxt = min(dw_lim, cur_d + max(8, int(round(0.30 * d))))
+        band = text_px[cur_d:nxt, ex1:ex2]
+        if band.size and float(band.mean()) >= 0.08:
+            cur_d = nxt
+            miss_d = 0
+        else:
+            miss_d += 1
+            if miss_d >= 2:
+                break
+            cur_d = nxt
+    ey2 = cur_d if miss_d == 0 else max(uy2 + pad, cur_d - max(8, int(round(0.30 * d))) * miss_d)
+
+    # Slightly widen horizontally only when stacked text below was found
+    if ey2 - uy2 > int(round(0.45 * d)):
+        extra_x = int(round(0.55 * d))
+        ex1 = max(0, ex1 - extra_x)
+        ex2 = min(w, ex2 + extra_x)
+    return (ex1, ey1, ex2, ey2)
+
+
+def detect_strict_mango_emblems(
+    bgr: np.ndarray,
+    templates: list[np.ndarray] | None = None,
+) -> list[tuple[int, int, int, int]]:
+    """High-precision mango emblem detector (zero warm-room FP spam).
+
+    Uses two complementary anchors:
+      1. Triangle-in-mango anchor: bright inner right-pointing play triangle surrounded >=60% by
+         yellow-orange ring with a green leaf on top/top-right (catches wall signs & pink doors).
+      2. Small leaf+orange+adjacent-dark-text anchor: catches tiny shirt-pocket badges (e.g. 30px
+         wide on a polo shirt) corroborated by upscaled OCR or canonical template match.
+    """
+    h, w = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hs = hsv[:, :, 0].astype(np.float32)
+    ss = hsv[:, :, 1].astype(np.float32)
+    vs = hsv[:, :, 2].astype(np.float32)
+    oy = ((hs >= 10) & (hs <= 38) & (ss > 105) & (vs > 80)).astype(np.uint8)
+    green = ((hs >= 28) & (hs <= 84) & (ss > 50) & (vs > 40)).astype(np.uint8)
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    edge_mag = np.sqrt(
+        cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) ** 2
+        + cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) ** 2
+    )
+    bg_edge = max(8.0, float(np.median(edge_mag)))
+
+    out: list[tuple[int, int, int, int]] = []
+
+    # Anchor 1: Triangle-in-mango (handles beige walls, glowing doors, giant 3D wall signs)
+    bright_abs = (ss < 115) & (vs > 155)
+    loc_mean_s = cv2.GaussianBlur(ss, (0, 0), 13.0)
+    loc_mean_v = cv2.GaussianBlur(vs, (0, 0), 13.0)
+    bright_rel = (ss < loc_mean_s - 22.0) & (vs > loc_mean_v + 8.0) & (vs > 130.0) & (oy > 0)
+    bright = (bright_abs | bright_rel).astype(np.uint8) * 255
+    t_cnts, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in t_cnts:
+        area = cv2.contourArea(c)
+        if not (12.0 <= area <= 45000.0):
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        if bw < 4 or bh < 5:
+            continue
+        if not (0.40 <= bw / float(bh) <= 1.60):
+            continue
+        d = max(bw, bh)
+        rx1, ry1 = max(0, x - int(0.85 * d)), max(0, y - int(0.85 * d))
+        rx2, ry2 = min(w, x + bw + int(0.85 * d)), min(h, y + bh + int(0.85 * d))
+        ring = np.ones((ry2 - ry1, rx2 - rx1), dtype=bool)
+        ring[y - ry1 : y + bh - ry1, x - rx1 : x + bw - rx1] = False
+        oy_frac = float(oy[ry1:ry2, rx1:rx2][ring].mean()) if ring.any() else 0.0
+        if oy_frac < 0.65:
+            continue
+        if float(ss[ry1:ry2, rx1:rx2][ring].mean()) < 140.0:
+            continue
+        if float(edge_mag[y : y + bh, x : x + bw].mean()) < 1.35 * bg_edge:
+            continue
+        mask_t = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.drawContours(mask_t, [c - np.array([[[x, y]]])], -1, 255, cv2.FILLED)
+        l_fill = float((mask_t[:, : max(1, bw // 2)] > 0).mean())
+        r_fill = float((mask_t[:, bw // 2 :] > 0).mean())
+        if (l_fill / max(r_fill, 0.01)) < 1.22:
+            continue
+        approx = cv2.approxPolyDP(c, 0.10 * cv2.arcLength(c, True), True)
+        if not (3 <= len(approx) <= 5):
+            continue
+        ly1, ly2 = max(0, y - int(2.2 * d)), max(0, y - int(0.15 * d))
+        lx1, lx2 = max(0, x - int(0.4 * d)), min(w, x + bw + int(1.6 * d))
+        leaf_px = int(green[ly1:ly2, lx1:lx2].sum()) if (ly2 > ly1 and lx2 > lx1) else 0
+        if leaf_px < max(6, int(0.15 * area)):
+            continue
+        # Approximate mango body box from triangle size (~2.6x triangle)
+        rad = int(round(1.35 * d))
+        ux1, uy1 = max(0, x + bw // 2 - rad), max(0, y + bh // 2 - int(round(1.55 * d)))
+        ux2, uy2 = min(w, x + bw // 2 + rad), min(h, y + bh // 2 + rad)
+        out.append(_expand_emblem_text(bgr, edge_mag, bg_edge, ux1, uy1, ux2, uy2, rad * 2))
+
+    # Anchor 2: Small yellow-orange mango + green leaf on top (catches blurry shirt-pocket badges)
+    g_u8 = cv2.morphologyEx(green * 255, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    l_cnts, _ = cv2.findContours(g_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    oy_u8 = (oy * 255)
+    for lc in l_cnts:
+        la = cv2.contourArea(lc)
+        if not (6.0 <= la <= 900.0):
+            continue
+        gx, gy, gw, gh = cv2.boundingRect(lc)
+        ls = max(gw, gh)
+        sx1, sx2 = max(0, gx - int(2.5 * ls)), min(w, gx + int(1.8 * ls))
+        sy1, sy2 = max(0, gy + int(0.2 * gh)), min(h, gy + int(3.8 * ls))
+        if sx2 <= sx1 + 6 or sy2 <= sy1 + 6:
+            continue
+        o_cnts, _ = cv2.findContours(oy_u8[sy1:sy2, sx1:sx2], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not o_cnts:
+            continue
+        bo = max(o_cnts, key=cv2.contourArea)
+        oa = cv2.contourArea(bo)
+        if not (max(80.0, 1.8 * la) <= oa <= 5500.0):
+            continue
+        lx, ly, ow, oh = cv2.boundingRect(bo)
+        ox, oy_y = sx1 + lx, sy1 + ly
+        if oy_y - (gy + gh) > int(0.9 * ls):
+            continue
+        if not (0.55 <= ow / float(max(1, oh)) <= 2.4):
+            continue
+        if float(ss[oy_y : oy_y + oh, ox : ox + ow].mean()) < 135.0:
+            continue
+        if float(edge_mag[oy_y : oy_y + oh, ox : ox + ow].mean()) < 1.35 * bg_edge:
+            continue
+        # Must sit on a relatively uniform/light background OR pass template/OCR corroboration
+        d = max(ow, oh)
+        pad_x, pad_y = int(round(0.35 * d)), int(round(0.45 * d))
+        bx1, by1 = max(0, min(gx, ox) - pad_x), max(0, min(gy, oy_y) - pad_y)
+        bx2, by2 = min(w, max(gx + gw, ox + ow) + int(round(3.6 * d))), min(h, max(gy + gh, oy_y + oh) + int(round(0.6 * d)))
+        sub_bgr = bgr[by1:by2, bx1:bx2]
+        if sub_bgr.shape[0] < 14 or sub_bgr.shape[1] < 24:
+            continue
+        # Fast pre-filter: require high-contrast dark/warm text strokes right of mango
+        rx1 = min(w, ox + ow)
+        rx2 = min(w, ox + ow + int(round(2.4 * d)))
+        if rx2 <= rx1 + 4:
+            continue
+        r_band = gray[max(0, oy_y) : min(h, oy_y + oh), rx1:rx2]
+        r_edge = edge_mag[max(0, oy_y) : min(h, oy_y + oh), rx1:rx2]
+        if r_band.size == 0 or float(r_edge.mean()) < 1.30 * bg_edge:
+            continue
+        # Check canonical template OR 3x upscaled OCR on shirt/door badge neighborhood
+        ok_corr = False
+        if templates:
+            cg = cv2.cvtColor(bgr[oy_y : oy_y + oh, ox : ox + ow], cv2.COLOR_BGR2GRAY)
+            for tm in templates:
+                th, tw = tm.shape[:2]
+                if th >= 8 and tw >= 8:
+                    sc = float(cv2.matchTemplate(cv2.resize(cg, (tw, th), interpolation=cv2.INTER_AREA), tm, cv2.TM_CCOEFF_NORMED)[0, 0])
+                    if sc >= 0.55:
+                        ok_corr = True
+                        break
+        if not ok_corr:
+            up = cv2.resize(sub_bgr, (min(960, sub_bgr.shape[1] * 3), min(480, sub_bgr.shape[0] * 3)), interpolation=cv2.INTER_CUBIC)
+            for txt, _, _ in ocr_frame(up):
+                t_c = re.sub(r"\s+", "", txt)
+                if is_brand(t_c) or bool(PARTIAL_BRAND_RE.search(t_c)):
+                    ok_corr = True
+                    break
+        if not ok_corr:
+            continue
+        out.append((bx1, by1, bx2, by2))
+
+    # Anchor 3: Compact yellow-orange brand badge sitting on uniform light cloth/shirt fabric
+    # (catches small AI-warped shirt-pocket badges like 10586 f=975 even under warm indoor lighting)
+    shirt_oy = ((hs >= 12) & (hs <= 36) & (ss > 115) & (vs > 95)).astype(np.uint8) * 255
+    shirt_oy = cv2.morphologyEx(shirt_oy, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    s_cnts, _ = cv2.findContours(shirt_oy, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for sc in s_cnts:
+        sa = cv2.contourArea(sc)
+        if not (280.0 <= sa <= 4800.0):
+            continue
+        sx, sy, sw, sh = cv2.boundingRect(sc)
+        if sh < 16 or sw < 32 or not (1.35 <= sw / float(sh) <= 3.6):
+            continue
+        # Outer border ring around the badge must be uniform light fabric (V>120, S<85, low std)
+        px = max(12, int(round(0.35 * sh)))
+        py = max(12, int(round(0.45 * sh)))
+        ox1, oy1 = max(0, sx - px), max(0, sy - py)
+        ox2, oy2 = min(w, sx + sw + px), min(h, sy + sh + py)
+        ring = np.ones((oy2 - oy1, ox2 - ox1), dtype=bool)
+        ring[sy - oy1 : sy + sh - oy1, sx - ox1 : sx + sw - ox1] = False
+        if not ring.any():
+            continue
+        r_s = ss[oy1:oy2, ox1:ox2][ring]
+        r_v = vs[oy1:oy2, ox1:ox2][ring]
+        light_frac = float(np.mean((r_v > 120.0) & (r_s < 85.0)))
+        if light_frac < 0.72 or float(np.std(r_s)) > 26.0 or float(np.std(r_v)) > 36.0:
+            continue
+        # Inside badge must contain crisp dark/brown text strokes alongside the yellow icon (not a plain yellow sticker)
+        in_v = vs[sy : sy + sh, sx : sx + sw]
+        dark_frac = float(np.mean(in_v < 115.0))
+        yellow_frac = float(np.mean(shirt_oy[sy : sy + sh, sx : sx + sw] > 0))
+        if not (0.06 <= dark_frac <= 0.45 and 0.30 <= yellow_frac <= 0.85):
+            continue
+        out.append((max(0, sx - 10), max(0, sy - 10), min(w, sx + sw + int(round(0.65 * sh))), min(h, sy + sh + 12)))
+
+    if len(out) <= 1:
+        return out
+    merged: list[tuple[int, int, int, int]] = []
+    for box in sorted(out, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True):
+        if any(
+            min(box[2], mb[2]) > max(box[0], mb[0]) and min(box[3], mb[3]) > max(box[1], mb[1])
+            for mb in merged
+        ):
+            continue
+        merged.append(box)
+    return merged
 
 
 _PROTECT_BOX_DILATE = np.ones((9, 9), np.uint8)

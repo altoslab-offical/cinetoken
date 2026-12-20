@@ -59,17 +59,24 @@ Full deep playbook (quality standards, caption presets, tracking reframe, `C6` l
 - **NEVER run two PyTorch/MPS GPU jobs concurrently.** `ct clean` automatically acquires `jobs.heavy()` lock and enforces:
   - `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45`
   - `PYTORCH_MPS_LOW_WATERMARK_RATIO=0.25`
-- ProPainter clips are automatically chunked (`<= 24` frames/call outside-in at `<= 624×272`) so peak VRAM stays well under the 16 GB ceiling.
+- ProPainter clips are automatically chunked (`<= 20` kf / `<= 18` frames outside-in at `<= 384×208` / `<= 384×192` / `<= 384×176`) so peak VRAM stays well under the 16 GB ceiling.
 - Keep cached `*_sprites.npz` / `*_traj.npz` in `--work-dir` when iterating on the same raw file.
 
 ## 5. Definition of Done (Never Skip)
 
 - **Watermark removal (`ct clean`)**:
-  1. JSON reports `verdict: "PASS"`, `ffprobe.ok: true`, `brand_hits: 0`, `icon_hits: 0`, `residual_pass: true`, `residual_max <= 0.30`.
-  2. You **personally open and visually inspect** `*_verify.jpg` (and `*_ocr_audit.jpg` / `*_residual.jpg` if generated) to confirm zero ghosting, zero gray mush, zero missed corner banners, and zero untouched animated center bumpers.
-  3. On `16:9`/`9:16` videos with repeating animated bumpers, verify every occurrence (including frame `0..150` opening!) — never trust a single mid-video spot-check.
+  1. JSON reports **`verdict: "PASS"`** — NEVER deliver on `FAIL` or `WARN`. Must satisfy ALL gates:
+     - `ffprobe.ok: true` (exact dimensions, audio intact, `dur_diff <= 1.0s`)
+     - `corner_hits: 0` (every-frame top L/R corner banner scan)
+     - `brand_hits: 0` (`OCR(max_side=1280)` full-video audit)
+     - `icon_hits: 0` (3-anchor strict mango emblem detector)
+     - `logo_dropouts: 0` (active floating-logo frames must be visibly cleaned)
+     - `flicker_pass: true` (`logo_flicker_ratio <= 1.15`, `logo_max_jump_ratio <= 2.2`, `banner_flicker_ratio <= 1.15` — catches 15 Hz stale-frame paste bugs & 2D boiling)
+     - `residual_pass: true` (`residual_max <= 0.35`, `residual_p99 < 0.25`)
+  2. You **personally open and visually inspect** `*_verify.jpg` AND `*_flicker_strip.jpg` (6 consecutive floating-logo frames) to confirm zero ghosting, zero shimmer/oval flashes, zero missed corner banners, zero untouched animated center bumpers/fade-in dots, and intact hands/heads/subtitles.
+  3. On videos with repeating animated bumpers, verify the opening `0–5s` (including fade-in dots & morph swirl shards!) AND every periodic occurrence — never trust a single mid-video spot-check.
 - **Edited video (`ct qa --render`)**:
   1. `ct qa` prints `PASS` (including `C6` layout overlap & facecam-top check, loudness `-14 LUFS`, `<= -1 dBTP`).
   2. Visually inspect the `ct review` contact sheet before reporting done or staging.
-- **Always separate 3D scene-baked logos** (part of the video's physical wall/shirt/AI-generated set) from overlay watermarks; report honestly instead of smearing an actor's face or prop.
+- **Always inspect cleaned in-scene brand props carefully** (chest-pocket badges, doors, wall signs): `prop_clean.py` uses Apple Vision person/face protection on macOS (`torchvision` LRASPP fallback elsewhere) so overlapping heads/hands stay intact; if an extreme occlusion or 3D shot still leaks, report honestly instead of over-masking actors.
 - **Never run `git push` or upload/publish to a user's channel** without explicit approval.

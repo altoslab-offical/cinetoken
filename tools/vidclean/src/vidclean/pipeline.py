@@ -22,17 +22,17 @@ from vidclean.engines.tracked_dual import (
 )
 from vidclean.probe import VideoInfo, probe_video
 from vidclean.profile import ROIBox
+from vidclean.prop_clean import remove_inscene_props
 from vidclean.touchup import touch_up
-from vidclean.verify import ocr_audit, residual_report
+from vidclean.verify import corner_banner_audit, flicker_and_dropout_audit, ocr_audit, residual_report
 
 
 def choose_dual_logo_mode(max_alpha: float, quality: str = "invisible") -> str:
-    """Route heavy logos (alpha>=0.45) to ProPainter, lighter ones to tight-mask LaMa+harm (fast mode: unblend)."""
+    """Route ALL invisible-grade floating logos to adaptive-stride ProPainter (0 shimmer); fast mode: inpaint."""
+    _ = max_alpha
     if quality != "invisible":
         return "inpaint"
-    if float(max_alpha) >= 0.45:
-        return "propainter"
-    return "lama_tight"
+    return "propainter"
 
 
 def _ffprobe_parity(raw_info: VideoInfo, clean_info: VideoInfo, duration_limit: float | None) -> dict:
@@ -205,8 +205,9 @@ def _run_dual_branch(
         brand_sweep=True,
         sweep_inpaint=False,
     )
-    if quality == "invisible" and start_time == 0.0 and duration_limit is None:
+    if quality == "invisible":
         remove_center_bumpers(src, dst, info, work_dir, start_time=start_time, duration_limit=duration_limit)
+        remove_inscene_props(dst, info, work_dir)
     return logo_mode, sprites, traj
 
 
@@ -222,10 +223,11 @@ def _verify_dual_output(
     raw_info: VideoInfo,
 ) -> dict:
     eff_dur = min(raw_info.duration, duration_limit) if duration_limit is not None else raw_info.duration
-    ocr_step = 2 if eff_dur <= 15.0 else (5 if eff_dur <= 120.0 else 10)
+    ocr_step = 2 if eff_dur <= 15.0 else (5 if eff_dur <= 120.0 else 15)
     res_step = 3 if eff_dur <= 15.0 else 10
     ocr_jpg = work_dir / f"{dst.stem}_ocr_audit.jpg"
     res_jpg = work_dir / f"{dst.stem}_residual.jpg"
+    strip_jpg = work_dir / f"{dst.stem}_flicker_strip.jpg"
 
     audit = ocr_audit(dst, ocr_jpg, step=ocr_step, start_time=start_time)
     touched = False
@@ -243,16 +245,24 @@ def _verify_dual_output(
         except RuntimeError:
             res_rep = None
 
-    flicker = _banner_flicker_ratio(src, dst, banners, start_time=start_time)
+    corner = corner_banner_audit(dst, banners, raw_path=src, start_time=start_time)
+    fd = flicker_and_dropout_audit(src, dst, traj, sprites, banners, start_time=start_time, strip_jpg=strip_jpg)
     return {
         "brand_hits": int(audit.get("hit_count", 0)),
         "icon_hits": int(audit.get("icon_hits", 0)),
+        "corner_hits": int(corner.get("corner_hits", 0)),
         "ocr_sampled": int(audit.get("sampled", 0)),
         "touched_up": touched,
         "residual_pass": bool(res_rep["passed"]) if res_rep is not None else None,
         "residual_p95": round(float(res_rep["clean_p95"]), 4) if res_rep is not None else None,
         "residual_max": round(float(res_rep["clean_max"]), 4) if res_rep is not None else None,
-        "flicker_ratio": flicker,
+        "flicker_ratio": fd.get("banner_flicker_ratio"),
+        "logo_flicker_ratio": fd.get("logo_flicker_ratio"),
+        "logo_max_jump_ratio": fd.get("logo_max_jump_ratio"),
+        "banner_flicker_ratio": fd.get("banner_flicker_ratio"),
+        "logo_dropouts": int(fd.get("logo_dropouts", 0)),
+        "flicker_pass": bool(fd.get("passed", False)),
+        "flicker_strip": fd.get("strip_jpg"),
     }
 
 
@@ -332,10 +342,15 @@ def clean_video_invisible(
         if engine == "tracked_dual":
             dual_m = _verify_dual_output(src, dst, wdir, banners, sprites, traj, start_time, duration_limit, info)
             metrics.update(dual_m)
-            if dual_m["brand_hits"] > 0 or dual_m["residual_pass"] is False:
+            if (
+                dual_m["brand_hits"] > 0
+                or dual_m["icon_hits"] > 0
+                or dual_m["corner_hits"] > 0
+                or dual_m["residual_pass"] is False
+                or dual_m["logo_dropouts"] > 0
+                or dual_m["flicker_pass"] is False
+            ):
                 verdict = "FAIL"
-            elif dual_m["icon_hits"] > 0:
-                verdict = "WARN" if verdict == "PASS" else verdict
         built = _build_verify_sheet(src, dst, sheet_path, start_time=start_time, banners=banners, rois=active_rois)
         out_sheet = str(built) if built.exists() else None
 

@@ -167,7 +167,8 @@ class PipelineSmokeTest(unittest.TestCase):
 
         self.assertEqual(choose_dual_logo_mode(0.68, "invisible"), "propainter")
         self.assertEqual(choose_dual_logo_mode(0.45, "invisible"), "propainter")
-        self.assertEqual(choose_dual_logo_mode(0.35, "invisible"), "lama_tight")
+        # Semi-transparent logos (e.g. 10586 max_alpha=0.35) MUST use temporal ProPainter, never 2D LaMa
+        self.assertEqual(choose_dual_logo_mode(0.35, "invisible"), "propainter")
         self.assertEqual(choose_dual_logo_mode(0.68, "fast"), "inpaint")
 
         orig = np.full((120, 120, 3), 180.0, dtype=np.float32)
@@ -176,6 +177,63 @@ class PipelineSmokeTest(unittest.TestCase):
         mask[40:80, 40:80] = 255
         out = harmonize_inpaint_patch(orig, rep, mask)
         self.assertAlmostEqual(float(out[60, 60, 0]), 180.0, delta=2.0)
+
+    def test_strict_mango_and_flicker_jump_gate(self) -> None:
+        import numpy as np
+        from vidclean.brand_ocr import detect_strict_mango_emblems
+        from vidclean.prop_clean import decide_prop_protect_mask
+        from vidclean.verify import compute_flicker_metrics
+
+        # Warm beige wall + blurry green bokeh must produce 0 strict mango emblem hits
+        syn = np.full((360, 640, 3), (120, 170, 210), dtype=np.uint8)
+        cv2.circle(syn, (200, 180), 40, (60, 140, 70), -1)
+        syn = cv2.GaussianBlur(syn, (15, 15), 5.0)
+        self.assertEqual(detect_strict_mango_emblems(syn), [])
+
+        # Background vs clothing protection rule
+        pm_bg = np.zeros((360, 640), dtype=np.uint8)
+        pm_bg[120:200, 100:150] = 255
+        _, rule_bg = decide_prop_protect_mask(syn, (100, 100, 300, 280), pm_bg)
+        self.assertEqual(rule_bg, "background")
+        pm_cl = np.full((360, 640), 255, dtype=np.uint8)
+        _, rule_cl = decide_prop_protect_mask(syn, (280, 160, 360, 210), pm_cl)
+        self.assertEqual(rule_cl, "clothing")
+
+        # Synthetic 15Hz stale-frame oval paste regression test (like old 10586 f=151,153) MUST fail jump gate
+        base = np.full((160, 240, 3), 120, dtype=np.uint8)
+        crops = [base.copy() for _ in range(6)]
+        # Add subtle background motion so border isn't completely static noise
+        for i in range(6):
+            crops[i][:20, :] = np.clip(120 + i * 2, 0, 255)
+        crops[1][50:110, 80:160] = 235
+        crops[3][50:110, 80:160] = 25
+        masks = [np.zeros((160, 240), dtype=np.uint8) for _ in range(6)]
+        for m in masks:
+            m[50:110, 80:160] = 255
+        fl_ratio, max_jump = compute_flicker_metrics(crops, masks)
+        self.assertGreater(fl_ratio, 1.15)
+        self.assertGreater(max_jump, 2.2)
+
+    def test_bumper_fadein_dot_calibration(self) -> None:
+        import numpy as np
+        from vidclean.bumper import calibrate_bumper_masks_multi
+
+        # Build 4 synthetic occurrences with different backgrounds + a moving warm yellow fade-in dot at dt=4
+        bgs = [(40, 50, 60), (90, 80, 70), (140, 130, 120), (30, 90, 150)]
+        raw_occ = []
+        for col in bgs:
+            occ = {}
+            for dt in range(10):
+                fr = np.full((240, 320, 3), col, dtype=np.uint8)
+                if dt == 4:
+                    cv2.circle(fr, (80, 60), 10, (0, 215, 255), -1)  # moving yellow fade-in dot outside midpoint
+                if dt >= 6:
+                    cv2.rectangle(fr, (130, 100), (210, 140), (0, 220, 255), -1)
+                occ[dt] = fr
+            raw_occ.append(occ)
+        masks = calibrate_bumper_masks_multi(raw_occ, 10, (0, 0, 320, 240))
+        self.assertGreater(int((masks[4] > 0).sum()), 100, "Fade-in dot at dt=4 must be masked")
+        self.assertGreater(int((masks[8] > 0).sum()), 1000, "Static bumper at dt=8 must be masked")
 
     def test_cli_clean_help(self) -> None:
         import sys

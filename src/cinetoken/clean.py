@@ -81,7 +81,7 @@ def _cache_key(
 ) -> str:
     st = video.stat()
     payload = {
-        "v": "clean-v1",
+        "v": "clean-v2",
         "path": str(video.resolve()),
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,

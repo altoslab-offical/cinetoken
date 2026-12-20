@@ -73,40 +73,50 @@ Use this whenever source footage has corner banners, drifting semi-transparent l
 
 MCP equivalent: `ct_clean(video, quality="invisible", mode="auto", rois=..., start=..., duration=..., force=...)`.
 
-### What the Engine Does Automatically (Video 12 v3 Standard)
+### What the Engine Does Automatically (Zero-Leak 4-Stage Invisible Pipeline)
 
-1. **Dual-watermark calibration & tracking:** calibrates static corner banners (`L/R`) and refines floating logo sprites (`*_sprites.npz`) + PCHIP trajectory (`*_traj.npz`). Reuses cached `.npz` files across runs in `--work-dir`.
-2. **Adaptive logo routing (`choose_dual_logo_mode`):**
-   - `quality="invisible"` + heavy logo (`max_alpha >= 0.45`) → **ProPainter** optical-flow temporal propagation (`min_h >= 192` guard, `bilinear` warp, `np.isfinite` safety).
-   - `quality="invisible"` + semi-transparent logo (`max_alpha < 0.45`) → **`lama_tight`** tight-silhouette mask (`alpha > 0.045`, `dilate(7×7)` + LaMa + 2-frame static-scene reuse re-harmonized onto live crop).
-   - `quality="fast"` → fast unblend/inpaint fallback.
-3. **Opaque-pill bevel detection (`dark_in > 0.15`):** expands pill/capsule logos with dark inner borders via `MORPH_CLOSE(19×19)` + hole fill + `dilate(23×23)` so zero gray outline survives.
-4. **Outward boundary harmonization (`harmonize_inpaint_patch`):** matches low-frequency luminance/color across the outer ring (`m_d27 & ~m_d7`, fallback `m_d21 & ~m_d3`) to eliminate rectangular patches and frame-to-frame flicker.
-5. **Subtitle protection (`solid_rect=False`):** protects dark-outlined white dialogue text intersecting the logo trajectory without erasing surrounding watermark glyphs.
-6. **Animated / periodic center-bumper removal (`vidclean/bumper.py`):**
-   - Fast probe scans every 15 frames in the center band; immediately returns `[]` on clean videos (zero overhead).
-   - Rejects permanent color bars/wallpapers (`>70%` sampled frames hit).
-   - When `>= 3` periodic occurrences exist, calibrates razor-tight masks via cross-occurrence RGB std consensus (`std < 22.0`). For 1–2 occurrences, falls back to tight HSV yellow+green+adjacent-white silhouettes.
-   - Splits on shot cuts (border-only diff) so ProPainter never warps across scene changes.
-   - Uses **outside-in progressive chunking (`<= 24` frames/call at `<= 624×272`, `neighbor_len=6, ref_stride=8`)**, anchoring each chunk on real unmasked pre/post frames and zeroing cleaned frames so subsequent chunks propagate clean textures without MPS OOM.
-7. **Automated QA + single-sheet output:**
-   - `ffprobe` parity (`width/height` exact, audio copied intact, `dur_diff <= 1.0s` for VFR sources).
-   - `ocr_audit` (`max_side=960`, Apple Vision OCR + `detect_mango_leaf_icons` leaf-triangle filter to minimize false positives on skin/fire/props).
-   - `residual_report` comparing raw vs clean Sobel correlation along the trajectory.
-   - Banner flicker ratio check.
-   - Outputs **one `<1 MB` `*_verify.jpg` sheet** (`RAW | CLEAN | DIFF ×4`).
+1. **Stage 1 — Static Top Banners + Adaptive-Stride ProPainter Floating Logo (`tracked_dual.py`):**
+   - Calibrates static corner banners (`L/R`), refines floating logo sprites (`*_sprites.npz`, with L/R mirror-symmetry + `convexHull` rim healing to eliminate clipped crescent edges), and tracks trajectory (`*_traj.npz`). Reuses cached `.npz` files across runs in `--work-dir`.
+   - **Static corner banners (`LaMa` + DIS flow + EMA):** runs keyframe LaMa (`stride=6` static / `3` motion, cut-aware), fast linear blend when `kf_mad < 2.5`, 0.5× `DISOPTICAL_FLOW_PRESET_FAST` bidirectional warp when moving, and border-gated EMA (`0.82/0.18`) for `<0.85×` flicker.
+   - **ALL `quality="invisible"` floating logos (`choose_dual_logo_mode` → `"propainter"`):** routes even semi-transparent logos (`alpha < 0.45`) through **MPS-safe Adaptive-Stride ProPainter + 0.5× DIS bidirectional optical-flow interpolation** (`<= 384×176`, `<= 20` kf/chunk, `raft_iters=4, neighbor_len=8, neighbor_stride=8, ref_stride=12`, `np.isfinite` guard, `torch.mps.empty_cache()`). Eliminates 2D single-frame boiling/shimmer and stale-frame reuse paste bugs permanently. Bridges low-contrast trajectory-present dropouts automatically.
+   - **Opaque-pill bevel detection (`dark_in > 0.15`):** expands capsule logos with dark inner borders via `MORPH_CLOSE(19×19)` + hole fill + `dilate(23×23)`.
+   - **Outward boundary harmonization (`harmonize_inpaint_patch`) + subtitle protection (`solid_rect=False`):** prevents rectangular seams and keeps dark-outlined dialogue intact.
+2. **Stage 2 — Periodic Animated Center Bumpers, Fade-In Dots & Morph Swirls (`bumper.py`):**
+   - Fast FFmpeg 2fps scaled scan pipe detects repeating yellow+green center bumpers and filters out stray wall signs via periodic gap clustering (rejects permanent colorbars `>70%` hits).
+   - Pads periodic windows (`pre=32f`, `post=16f`) and calibrates cross-occurrence RGB std consensus masks (`std < 22.0`) **PLUS** cross-occurrence warm/yellow/white-swirl diff voting (`>= 60%`, `std < 72.0`) to catch flying fade-in dots and ±0.5f phase-shifted reveal swirl shards.
+   - Runs **15fps strided outside-in ProPainter (`<= 18` frames/call at `<= 384×192`)** + 0.5× DIS optical-flow midpoint interpolation, splitting on shot cuts so textures never warp across scenes.
+3. **Stage 3 — Shot-Level In-Scene Brand Prop Removal (`prop_clean.py`):**
+   - Fast FFmpeg `160×90` shot-cut partitioning (diff + histogram correlation catches zoom-in cuts).
+   - Multi-cue discovery on 3+ samples/shot: `OCR(max_side=1280)` (`is_brand` + `is_partial_brand_near_yellow`) + **3-anchor `detect_strict_mango_emblems`** (triangle-in-mango, small leaf+orange+OCR, uniform light-fabric shirt-pocket badge — zero warm-room/foliage FP spam).
+   - Keeps small (`<= 2.5%` area) and large (`> 2.5%` area) props in separate tracks (plus a midpoint clothing re-check pass) so shirt badges never get swallowed by wall-sign tracks.
+   - **Bidirectional per-shot template tracking** propagates occluded boxes (e.g. hand grabbing doorknob) from adjacent clear frames.
+   - **Foreground person/face protection:** macOS Apple Vision `VNGeneratePersonSegmentationRequest` (`Balanced`, Neural Engine accelerated; `torchvision` LRASPP MobileNetV3 fallback on Linux/Windows).
+     - Background / object props (wall signs, doors): subtract dilated full person mask (keeps heads, hair, hands, fingers 100% intact).
+     - On-clothing props (shirt pocket badges): subtract ONLY detected face rectangles (`VNDetectFaceRectanglesRequest`, avoiding YCrCb skin false positives on warm badges/pink doors!).
+     - Always subtracts subtitle protection mask.
+   - Cleans ONLY flagged prop shots with adaptive-stride / outside-in ProPainter (`<= 384×208`, `<= 18` kf/chunk).
+4. **Stage 4 — Strict Zero-Leak Release Gate (`verify.py`):**
+   - `ffprobe` parity (`width/height` exact, audio intact, `dur_diff <= 1.0s`).
+   - `corner_banner_audit`: **every-frame** top L/R corner scan (`corner_hits == 0`).
+   - `ocr_audit`: `max_side=1280` Apple Vision OCR + 3-anchor `detect_strict_mango_emblems` (`brand_hits == 0`, `icon_hits == 0`).
+   - `residual_report`: raw vs clean Sobel correlation along trajectory (`residual_p99 < 0.25`, `residual_max <= 0.35`).
+   - `flicker_and_dropout_audit`: dense consecutive 24f bursts checking `logo_flicker_ratio <= 1.15`, `logo_max_jump_ratio <= 2.2` (immediately fails on 15 Hz stale-frame oval pastes!), `banner_flicker_ratio <= 1.15`, and `logo_dropouts == 0` (excluding raw bumper explosions).
+   - Saves compact `*_verify.jpg` (`RAW | CLEAN | DIFF ×4`) + `*_flicker_strip.jpg` (6 consecutive floating-logo frames).
 
 ### Mandatory Verification Before Delivering Any Cleaned Video
 
-1. Check JSON output:
+1. Check JSON output — **NEVER ship unless `verdict == "PASS"`**:
    - `verdict == "PASS"`
    - `metrics.ffprobe.ok == true`
+   - `metrics.corner_hits == 0`
    - `metrics.brand_hits == 0`
    - `metrics.icon_hits == 0`
-   - `metrics.residual_pass == true` (`residual_max <= 0.30`)
-2. **Smoke-test first on new watermark layouts:** run `--start 0 --duration 6` (~15–40s), open `*_verify.jpg`, verify quality, then run the full file.
-3. **Full-video eye check:** inspect `*_verify.jpg` plus opening frames (`0–5s`) and any repeating bumper timestamps. Never declare spotless from a single mid-video frame!
-4. **Honest boundary on scene-baked logos:** if a brand logo is 3D-rendered into the physical scene (wall sign, t-shirt print, AI-generated prop behind a moving actor), report it transparently instead of over-masking actors' faces or clothing.
+   - `metrics.logo_dropouts == 0`
+   - `metrics.flicker_pass == true` (`logo_flicker_ratio <= 1.15`, `logo_max_jump_ratio <= 2.2`, `banner_flicker_ratio <= 1.15`)
+   - `metrics.residual_pass == true`
+2. **Smoke-test first on new watermark layouts:** run `--start 0 --duration 6`, open `*_verify.jpg` and `*_flicker_strip.jpg`, verify quality, then run the full file.
+3. **Full-video eye check:** inspect `*_verify.jpg`, `*_flicker_strip.jpg`, opening frames (`0–5s` including fade-in dots & morph swirls), every periodic bumper, and any cleaned prop shots (shirts, doors, wall signs). Never declare spotless from a single mid-video frame!
+4. **Honest boundary on extreme occlusions:** if a brand logo is heavily occluded/blurred or fused into complex motion where automated checks still flag `FAIL`, report the exact frames transparently instead of delivering a defective video or over-masking actors.
 
 ---
 

@@ -87,20 +87,52 @@ def plan_outside_in_chunks(masked_indices: list[int], total_len: int, max_chunk:
     return chunks
 
 
-def _has_bumper_cluster(bgr: np.ndarray, min_yellow_frac: float = 0.008) -> bool:
-    """Return True if center band contains a large saturated yellow block with adjacent green leaf."""
+def _has_bumper_cluster(bgr: np.ndarray, min_yellow_frac: float = 0.012) -> bool:
+    """Return True if center band contains a large saturated animated yellow+green bumper overlay."""
     h, w = bgr.shape[:2]
     roi = bgr[int(h * 0.12) : int(h * 0.80), int(w * 0.22) : int(w * 0.78)]
     if roi.size == 0:
         return False
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    ym = ((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 36) & (hsv[:, :, 1] >= 180) & (hsv[:, :, 2] >= 195)).astype(np.uint8)
-    gm = ((hsv[:, :, 0] >= 36) & (hsv[:, :, 0] <= 84) & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 120)).astype(np.uint8)
+    ym = ((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 36) & (hsv[:, :, 1] >= 195) & (hsv[:, :, 2] >= 210)).astype(np.uint8)
+    gm = ((hsv[:, :, 0] >= 36) & (hsv[:, :, 0] <= 84) & (hsv[:, :, 1] >= 145) & (hsv[:, :, 2] >= 125)).astype(np.uint8)
     area = float(roi.shape[0] * roi.shape[1])
-    if float(ym.sum()) < max(400.0, area * min_yellow_frac) or int(gm.sum()) < 40:
+    if float(ym.sum()) < max(450.0, area * min_yellow_frac) or int(gm.sum()) < 45:
         return False
     gd = cv2.dilate(gm, np.ones((21, 21), np.uint8))
-    return int((ym & gd).sum()) >= 30
+    return int((ym & gd).sum()) >= 35
+
+
+def _ffmpeg_sample_2fps(video_path: Path, target_w: int = 640) -> list[tuple[int, np.ndarray]] | None:
+    """Fast FFmpeg 2fps scaled rawvideo pipe (~4s vs ~55s OpenCV full-res decode)."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    w0 = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
+    h0 = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 360
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    cap.release()
+    tw = min(w0, target_w)
+    th = max(2, (int(round(h0 * tw / float(max(1, w0)))) // 2) * 2)
+    proc = subprocess.Popen(
+        [
+            "ffmpeg", "-v", "error", "-i", str(video_path),
+            "-vf", f"fps=2,scale={tw}:{th}", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    fb = tw * th * 3
+    out: list[tuple[int, np.ndarray]] = []
+    k = 0
+    while True:
+        buf = proc.stdout.read(fb)
+        if len(buf) < fb:
+            break
+        out.append((int(round(k * fps / 2.0)), np.frombuffer(buf, dtype=np.uint8).reshape(th, tw, 3).copy()))
+        k += 1
+    proc.wait()
+    return out if proc.returncode == 0 and out else None
 
 
 def detect_center_bumpers(
@@ -112,73 +144,81 @@ def detect_center_bumpers(
     """Probe video fast for yellow+green animated center bumpers; returns merged (start_f, end_f) windows."""
     if total_frames <= 0 or not video_path.exists():
         return []
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        return []
+    eff_fps = fps or 30.0
     hits: list[int] = []
-    step = max(1, sample_step)
-    scale_cap = 960
-    idx = 0
-    while True:
-        if not cap.grab():
-            break
-        if idx % step == 0:
-            ok, fr = cap.retrieve()
-            if ok and fr is not None:
-                h, w = fr.shape[:2]
-                if max(h, w) > scale_cap:
-                    sc = scale_cap / float(max(h, w))
-                    fr = cv2.resize(fr, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_AREA)
-                if _has_bumper_cluster(fr):
-                    hits.append(idx)
-        idx += 1
-    cap.release()
+    total_sampled = 0
+    # Use fast FFmpeg 2fps pipe on longer videos (or default step=15); fall back to OpenCV for tiny tests
+    if sample_step >= 12 and total_frames >= 180:
+        samples = _ffmpeg_sample_2fps(video_path, target_w=640)
+        if samples is not None:
+            total_sampled = len(samples)
+            for fidx, fr in samples:
+                if fidx < total_frames and _has_bumper_cluster(fr):
+                    hits.append(fidx)
+    if total_sampled == 0:
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return []
+        step = max(1, sample_step)
+        scale_cap = 640
+        idx = 0
+        while True:
+            if not cap.grab():
+                break
+            if idx % step == 0:
+                ok, fr = cap.retrieve()
+                if ok and fr is not None:
+                    h, w = fr.shape[:2]
+                    if max(h, w) > scale_cap:
+                        sc = scale_cap / float(max(h, w))
+                        fr = cv2.resize(fr, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_AREA)
+                    if _has_bumper_cluster(fr):
+                        hits.append(idx)
+            idx += 1
+        cap.release()
+        total_sampled = max(1, (total_frames + step - 1) // step)
+
     if not hits:
         return []
-    # A full-video yellow+green scene (e.g. testbars/wallpaper) is not an injected bumper
-    total_sampled = max(1, (total_frames + step - 1) // step)
     if total_sampled >= 8 and (len(hits) / float(total_sampled)) > 0.70:
         return []
 
-    gap = max(step * 2 + 5, int(round((fps or 30.0) * 1.2)))
+    gap = max(sample_step * 2 + 5, int(round(eff_fps * 1.2)))
     windows: list[tuple[int, int]] = []
     s = e = hits[0]
     for f in hits[1:]:
         if f - e <= gap:
             e = f
         else:
-            windows.append((max(0, s - step), min(total_frames - 1, e + step)))
+            windows.append((max(0, s - sample_step), min(total_frames - 1, e + sample_step)))
             s = e = f
-    windows.append((max(0, s - step), min(total_frames - 1, e + step)))
+    windows.append((max(0, s - sample_step), min(total_frames - 1, e + sample_step)))
 
-    # Keep genuine transient bumper occurrences (not full-video colorbars/wallpapers)
-    max_single_dur = max(int(round((fps or 30.0) * 8.0)), int(total_frames * 0.55)) if total_frames < 300 else int(round((fps or 30.0) * 10.0))
-    valid: list[tuple[int, int]] = []
-    for a, b in windows:
-        dur_w = b - a
-        if max(20, step) <= dur_w <= max_single_dur:
-            valid.append((a, b))
-    # Reject permanent background hits covering >85% of short clips
+    max_single_dur = max(int(round(eff_fps * 8.0)), int(total_frames * 0.55)) if total_frames < 300 else int(round(eff_fps * 10.0))
+    valid = [(a, b) for a, b in windows if max(20, sample_step) <= (b - a) <= max_single_dur]
     if total_frames > 0 and sum(b - a + 1 for a, b in valid) > total_frames * 0.85:
         return []
-    if len(valid) >= 2:
-        # Check consistent periodic spacing and keep all matching slots (catches partial misses)
+    if len(valid) >= 3:
+        # Find dominant periodic spacing P >= 15s (filters out stray wall-sign windows!)
         starts = [a for a, _ in valid]
-        diffs = [starts[i + 1] - starts[i] for i in range(len(starts) - 1)]
-        med_p = int(round(float(np.median(diffs))))
-        if med_p >= int(round((fps or 30.0) * 10.0)):
-            consistent = sum(1 for d in diffs if abs(d - med_p) <= max(6, step))
-            if consistent >= 1 and consistent >= len(diffs) // 2:
-                dur = int(round(float(np.median([b - a for a, b in valid]))))
-                phase = int(round(float(np.median([a % med_p for a in starts]))))
-                expanded: list[tuple[int, int]] = []
-                pos = phase
-                while pos < total_frames:
-                    end = min(total_frames - 1, pos + dur)
-                    if end > pos:
-                        expanded.append((max(0, pos), end))
-                    pos += med_p
-                return expanded
+        min_p = int(round(eff_fps * 15.0))
+        tol = max(12, sample_step + 6)
+        best_cluster: list[tuple[int, int]] = []
+        cand_ps: set[int] = set()
+        for i in range(len(starts)):
+            for j in range(i + 1, min(len(starts), i + 5)):
+                d = starts[j] - starts[i]
+                if d >= min_p:
+                    cand_ps.add(d)
+        for p in sorted(cand_ps):
+            # Greedy chain of windows spaced at integer multiples of p (±tol)
+            for seed_idx, seed_s in enumerate(starts[:4]):
+                matched = [w for w in valid if min((w[0] - seed_s) % p, p - ((w[0] - seed_s) % p)) <= tol]
+                if len(matched) > len(best_cluster):
+                    best_cluster = matched
+        if len(best_cluster) >= 3 and len(best_cluster) >= max(3, int(len(valid) * 0.55)):
+            # Verify periodicity strictly returns real observed clusters (no invented bogus windows)
+            return best_cluster
     return valid
 
 
@@ -191,10 +231,10 @@ def _detect_bbox_for_window(frames: dict[int, np.ndarray], f0: int, f1: int, h: 
         fr = frames.get(f)
         if fr is None:
             continue
-        m = _yg_mask(fr[sy1:sy2, sx1:sx2], s_y=170, v_y=185, s_g=130, v_g=110)
-        m = _remove_small_cc(m, 120)
+        m = _yg_mask(fr[sy1:sy2, sx1:sx2], s_y=110, v_y=155, s_g=110, v_g=95)
+        m = _remove_small_cc(m, 60)
         ys, xs = np.where(m > 0)
-        if len(ys) > 80:
+        if len(ys) > 40:
             found = True
             y_min = min(y_min, sy1 + int(ys.min()))
             y_max = max(y_max, sy1 + int(ys.max()))
@@ -230,19 +270,63 @@ def calibrate_bumper_masks_multi(
     else:
         ref_dil = np.full((bh, bw), 255, dtype=np.uint8)
 
+    # Precompute clean per-occurrence baseline (dt=0..2 median) to catch low-sat fade-in bouncing dots
+    baselines: list[np.ndarray | None] = []
+    for d in raw_by_occ:
+        base_arrs = [d[k][by1:by2, bx1:bx2].astype(np.float32) for k in range(min(3, rel_len)) if k in d]
+        baselines.append(np.median(np.stack(base_arrs, axis=0), axis=0) if base_arrs else None)
+
     masks: list[np.ndarray] = []
     for dt in range(rel_len):
         arrs = [d[dt][by1:by2, bx1:bx2].astype(np.float32) for d in raw_by_occ if dt in d]
         if len(arrs) < 3:
             masks.append(np.zeros((bh, bw), dtype=np.uint8))
             continue
-        st = np.stack(arrs, axis=0).std(axis=0).mean(axis=2)
-        m = cv2.bitwise_and((st < 22.0).astype(np.uint8) * 255, ref_dil)
-        m = _remove_small_cc(m, 30)
-        if np.any(m):
-            m = cv2.dilate(_fill_holes(m) if int((m > 0).sum()) < 8000 else m, k15)
+        stacked = np.stack(arrs, axis=0)
+        st = stacked.std(axis=0).mean(axis=2)
+        m_static = cv2.bitwise_and((st < 22.0).astype(np.uint8) * 255, ref_dil)
+        m_static = _remove_small_cc(m_static, 30)
+
+        # Cross-occurrence warm/yellow fade-in bouncing dot outside midpoint static footprint
+        dot_votes = np.zeros((bh, bw), dtype=np.int32)
+        dot_n = 0
+        for occ_i, d in enumerate(raw_by_occ):
+            if dt not in d or baselines[occ_i] is None:
+                continue
+            crop_f = d[dt][by1:by2, bx1:bx2].astype(np.float32)
+            diff_b = np.mean(np.abs(crop_f - baselines[occ_i]), axis=2)  # type: ignore[operator]
+            crop_u8 = np.clip(crop_f, 0, 255).astype(np.uint8)
+            hsv = cv2.cvtColor(crop_u8, cv2.COLOR_BGR2HSV)
+            warm_rgb = (crop_f[:, :, 0] < crop_f[:, :, 2] - 15.0) & (crop_f[:, :, 1] > crop_f[:, :, 0] + 10.0)
+            warm_hsv = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 135)
+            white_swirl = (hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 205)
+            cand = (diff_b > 18.0) & (warm_rgb | warm_hsv | white_swirl)
+            dot_votes += cand.astype(np.int32)
+            dot_n += 1
+        m_dot = np.zeros((bh, bw), dtype=np.uint8)
+        if dot_n >= 3:
+            need = max(2, int(np.ceil(0.60 * dot_n)))
+            m_dot = ((dot_votes >= need) & (st < 72.0)).astype(np.uint8) * 255
+            m_dot = _remove_small_cc(m_dot, 12)
+
+        m = cv2.bitwise_or(m_static, m_dot)
         masks.append(m)
-    return masks
+
+    # Light temporal ±1 union ONLY on small dot/swirl frames + tight dilation/hole-fill
+    k17 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    out_masks: list[np.ndarray] = []
+    for dt in range(len(masks)):
+        m = masks[dt]
+        area_m = int((m > 0).sum())
+        if 0 < area_m < 12000:
+            if dt > 0 and int((masks[dt - 1] > 0).sum()) < 15000:
+                m = cv2.bitwise_or(m, masks[dt - 1])
+            if dt + 1 < len(masks) and int((masks[dt + 1] > 0).sum()) < 15000:
+                m = cv2.bitwise_or(m, masks[dt + 1])
+        if np.any(m):
+            m = cv2.dilate(_fill_holes(m) if int((m > 0).sum()) < 25000 else m, k17)
+        out_masks.append(m)
+    return out_masks
 
 
 def calibrate_bumper_masks_single(
@@ -293,27 +377,71 @@ def _inpaint_window_outside_in(
 ) -> None:
     bx1, by1, bx2, by2 = roi
     bw, bh = bx2 - bx1, by2 - by1
-    dw = max(128, min(624, ((bw // 2 + 7) // 8) * 8))
-    dh = max(128, min(272, ((bh // 2 + 7) // 8) * 8))
+    dw = max(128, min(384, ((bw // 2 + 7) // 8) * 8))
+    dh = max(128, min(192, ((bh // 2 + 7) // 8) * 8))
     k11 = (11, 11)
     ms_work = [m.copy() for m in masks_full]
+    dis = None
+    grid_x = grid_y = None
 
     for sa, sb in _split_same_shot(frames):
         sub_masked = [i - sa for i in range(sa, sb) if np.any(ms_work[i])]
         if not sub_masked or (sb - sa) < 2:
             continue
+        use_stride2 = len(sub_masked) > 8
         for c0, c1 in plan_outside_in_chunks(sub_masked, sb - sa, max_chunk=max_chunk):
             i0, i1 = sa + c0, sa + c1
-            crops_sm = [cv2.resize(frames[p][by1:by2, bx1:bx2], (dw, dh), interpolation=cv2.INTER_AREA) for p in range(i0, i1)]
-            ms_sm = [(cv2.resize(ms_work[p], (dw, dh), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8) * 255 for p in range(i0, i1)]
-            res_sm = pp.inpaint_clip(crops_sm, ms_sm, raft_iters=6, neighbor_len=5, neighbor_stride=4, ref_stride=10)
-            for ii, p in enumerate(range(i0, i1)):
+            c_len = i1 - i0
+            if use_stride2 and c_len >= 5:
+                kf = list(range(0, c_len, 2))
+                if kf[-1] != c_len - 1:
+                    kf.append(c_len - 1)
+            else:
+                kf = list(range(c_len))
+
+            crops_sm = [cv2.resize(frames[i0 + k][by1:by2, bx1:bx2], (dw, dh), interpolation=cv2.INTER_AREA) for k in kf]
+            ms_sm = [(cv2.resize(ms_work[i0 + k], (dw, dh), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8) * 255 for k in kf]
+            res_sm = pp.inpaint_clip(crops_sm, ms_sm, raft_iters=4, neighbor_len=8, neighbor_stride=8, ref_stride=12)
+
+            kf_out: dict[int, np.ndarray] = {}
+            for k, r_s in zip(kf, res_sm):
+                p = i0 + k
+                orig_c = frames[p][by1:by2, bx1:bx2].astype(np.float32)
+                rep_full = cv2.resize(r_s, (bw, bh), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+                kf_out[k] = harmonize_inpaint_patch(orig_c, rep_full, ms_work[p]) if np.any(ms_work[p]) else orig_c
+
+            # Interpolate skipped odd frames via bidirectional DIS optical flow (~2x faster, buttery smooth)
+            reps: dict[int, np.ndarray] = dict(kf_out)
+            for seg_i in range(len(kf) - 1):
+                k0, k1 = kf[seg_i], kf[seg_i + 1]
+                if k1 - k0 <= 1:
+                    continue
+                if dis is None:
+                    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+                    grid_x, grid_y = np.meshgrid(np.arange(bw, dtype=np.float32), np.arange(bh, dtype=np.float32))
+                fw, fh = max(64, bw // 2), max(64, bh // 2)
+                g0 = cv2.resize(cv2.cvtColor(np.clip(kf_out[k0], 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+                g1 = cv2.resize(cv2.cvtColor(np.clip(kf_out[k1], 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+                fl_f = cv2.resize(dis.calc(g0, g1, None), (bw, bh), interpolation=cv2.INTER_LINEAR)
+                fl_b = cv2.resize(dis.calc(g1, g0, None), (bw, bh), interpolation=cv2.INTER_LINEAR)
+                sx, sy = float(bw) / float(fw), float(bh) / float(fh)
+                fl_f[:, :, 0] *= sx; fl_f[:, :, 1] *= sy
+                fl_b[:, :, 0] *= sx; fl_b[:, :, 1] *= sy
+                assert grid_x is not None and grid_y is not None
+                for kk in range(k0 + 1, k1):
+                    t = (kk - k0) / float(k1 - k0)
+                    w0 = cv2.remap(kf_out[k0], grid_x - t * fl_f[:, :, 0], grid_y - t * fl_f[:, :, 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    w1 = cv2.remap(kf_out[k1], grid_x - (1.0 - t) * fl_b[:, :, 0], grid_y - (1.0 - t) * fl_b[:, :, 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    p = i0 + kk
+                    reps[kk] = harmonize_inpaint_patch(frames[p][by1:by2, bx1:bx2].astype(np.float32), (1.0 - t) * w0 + t * w1, ms_work[p]) if np.any(ms_work[p]) else (1.0 - t) * w0 + t * w1
+
+            for ii in range(c_len):
+                p = i0 + ii
                 m_u8 = ms_work[p]
                 if not np.any(m_u8):
                     continue
                 orig_c = frames[p][by1:by2, bx1:bx2]
-                rep_full = cv2.resize(res_sm[ii], (bw, bh), interpolation=cv2.INTER_CUBIC)
-                rep_h = harmonize_inpaint_patch(orig_c.astype(np.float32), rep_full.astype(np.float32), m_u8)
+                rep_h = reps[ii]
                 fth = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), k11, 2.5)
                 fth = np.clip(np.maximum(fth, (m_u8 > 0).astype(np.float32) * 0.90), 0.0, 1.0)
                 frames[p][by1:by2, bx1:bx2] = np.clip(rep_h * fth[:, :, None] + orig_c.astype(np.float32) * (1.0 - fth[:, :, None]), 0, 255).astype(np.uint8)
@@ -364,23 +492,36 @@ def remove_center_bumpers(
     duration_limit: float | None = None,
 ) -> bool:
     """Detect and cleanly remove animated center bumpers from `clean_path` atomically."""
-    if start_time > 0.0 or duration_limit is not None:
-        return False
     cap_p = cv2.VideoCapture(str(src_raw))
     total = int(cap_p.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
     cap_p.release()
+    cap_cn = cv2.VideoCapture(str(clean_path))
+    n_clean = int(cap_cn.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    cap_cn.release()
+    if total <= 0 or n_clean <= 0:
+        return False
+    if duration_limit is None and start_time == 0.0 and abs(n_clean - total) > 2:
+        print(f"[vidclean:bumper] WARN frame count delta raw={total} clean={n_clean}; clamping to clean length")
     windows = detect_center_bumpers(src_raw, info.fps, total)
     if not windows:
         return False
+    start_off = int(round(start_time * (info.fps or 30.0)))
+    end_off = start_off + n_clean
+    # Filter to windows overlapping the active slice [start_off, end_off)
+    active_wins = [(a, b) for a, b in windows if b >= start_off and a < end_off]
+    if not active_wins:
+        return False
     t0 = time.time()
-    print(f"[vidclean:bumper] Detected {len(windows)} center bumper window(s): {windows[:6]}")
+    print(f"[vidclean:bumper] Detected {len(windows)} center bumper window(s) ({len(active_wins)} active): {active_wins[:6]}")
 
     cap_c = cv2.VideoCapture(str(clean_path))
-    padded_wins = [(max(0, a - 12), min(total - 1, b + 12)) for a, b in windows]
+    pad_pre = 32 if len(windows) >= 2 else 16
+    all_padded = [(max(0, a - pad_pre), min(total - 1, b + 16)) for a, b in windows]
+    active_padded = [(max(0, a - pad_pre), min(total - 1, b + 16)) for a, b in active_wins]
     raw_by_occ: list[dict[int, np.ndarray]] = []
     cap_r = cv2.VideoCapture(str(src_raw))
-    rel_len = max(b - a + 1 for a, b in padded_wins)
-    for a, b in padded_wins:
+    rel_len = max(b - a + 1 for a, b in all_padded)
+    for a, b in all_padded:
         cap_r.set(cv2.CAP_PROP_POS_FRAMES, a)
         occ: dict[int, np.ndarray] = {}
         for f in range(a, b + 1):
@@ -398,9 +539,14 @@ def remove_center_bumpers(
     pp = _MovingProPainterRunner()
     patched: dict[int, np.ndarray] = {}
     fallback_single: list[tuple[int, np.ndarray]] = []
-    for a, b in padded_wins:
-        cap_c.set(cv2.CAP_PROP_POS_FRAMES, a)
-        fids = list(range(a, b + 1))
+    for a, b in active_padded:
+        la = max(0, a - start_off)
+        lb = min(n_clean - 1, b - start_off)
+        if lb < la:
+            continue
+        cap_c.set(cv2.CAP_PROP_POS_FRAMES, la)
+        fids = list(range(la, lb + 1))
+        rel_offsets = [start_off + fid - a for fid in fids]
         frames: list[np.ndarray] = []
         for _ in fids:
             ok, fr = cap_c.read()
@@ -409,7 +555,10 @@ def remove_center_bumpers(
             frames.append(fr)
         if not frames:
             continue
-        masks = [multi_masks[i] for i in range(len(frames))] if multi_masks is not None else calibrate_bumper_masks_single(frames, roi)
+        if multi_masks is not None:
+            masks = [multi_masks[ro] if 0 <= ro < len(multi_masks) else np.zeros((roi[3] - roi[1], roi[2] - roi[0]), dtype=np.uint8) for ro in rel_offsets[: len(frames)]]
+        else:
+            masks = calibrate_bumper_masks_single(frames, roi)
         if len(frames) == 1 and np.any(masks[0]):
             fallback_single.append((fids[0], masks[0]))
         else:
@@ -441,5 +590,5 @@ def remove_center_bumpers(
     tmp = work_dir / f"{clean_path.stem}.bumper_tmp.mp4"
     _stream_replace(clean_path, info, patched, tmp)
     tmp.replace(clean_path)
-    print(f"[vidclean:bumper] Removed {len(patched)} bumper frames across {len(padded_wins)} window(s) in {time.time() - t0:.1f}s")
+    print(f"[vidclean:bumper] Removed {len(patched)} bumper frames across {len(active_padded)} window(s) in {time.time() - t0:.1f}s")
     return True

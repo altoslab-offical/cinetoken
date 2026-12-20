@@ -29,20 +29,20 @@ bash scripts/setup-vidclean.sh
 .venv/bin/ct clean --doctor                               # 確認 ok: True（ProPainter + LaMa 就緒）
 ```
 
-## 去浮水印（`ct clean` / Video 12 v3 標準）
+## 去浮水印（`ct clean` / 四段式零漏檢無痕標準）
 
 ```bash
-# 自動偵測角落橫幅 + 漂浮半透明 logo + 週期性置中動畫浮水印，並輸出單張前後對比接觸表
+# 自動偵測角落橫幅 + 漂浮半透明 logo + 週期性置中動畫浮水印 + 場景內道具招牌，並輸出對比接觸表與連續幀防閃表
 .venv/bin/ct clean input.mp4 --quality invisible --json
 # MCP: ct_clean(video="input.mp4", quality="invisible")
 # 或匯入素材時自動去浮水印：
 .venv/bin/ct ingest media --clean
 ```
 
-- **自動分流**：重度遮擋（`alpha >= 0.45`）走 **ProPainter** 光流時序修補；輕度半透明（`< 0.45`）走緊密輪廓 **LaMa** + 外環色溫平衡。
-- **不透明膠囊邊框修正**：`dark_in > 0.15` 自動擴張覆蓋灰黑邊框。
-- **動畫置中浮水印自動偵測與移除**：`vidclean/bumper.py` 在 `quality=invisible` 下自動偵測並用由外向內漸進式 ProPainter（`<= 24` 幀/段）清除，不爆 16 GB MPS 記憶體。
-- **完成必過關卡**：`ffprobe` 一致性、`brand_hits == 0`、`icon_hits == 0`、`residual_max <= 0.30`，並親自檢查 `<out>_verify.jpg` 接觸表。
+- **全無痕時序修補（零閃爍）**：頂角靜態橫幅走 **LaMa 關鍵幀 + DIS 光流 / 線性內插 + EMA**（`<0.85×` 閃爍比）；所有 `quality=invisible` 移動浮水印（含 `alpha < 0.45` 半透明）一律走 **自適應步距 ProPainter + 雙向 DIS 光流內插** 與 L/R 鏡像對稱 `convexHull` 修邊，徹底消滅 2D 抖動與舊幀誤貼。
+- **週期動畫轉場與開場黃點（`vidclean/bumper.py`）**：FFmpeg 2fps 週期偵測精準鎖定重複轉場（濾掉牆面招牌誤報），跨次一致性投票同步遮除開場彈跳黃點與變形波紋碎片，再以 15fps 由外向內漸進式 ProPainter（`<= 18` 幀/段）清除。
+- **場景內品牌道具自動清除（`vidclean/prop_clean.py`）**：FFmpeg 切鏡 + `OCR(1280)` + 三錨點嚴格芒果徽章偵測 + 鏡頭內雙向追蹤（手遮粉門也能定位）；macOS 透過 **Apple Vision 人像分割**（其他系統自動退回 `torchvision` LRASPP）保護人頭/髮絲/手指，胸口小徽章走衣物獨立追蹤僅保護人臉框，背景道具扣完整人像。
+- **嚴格零漏檢發布關卡（`verify.py`）**：必須同時滿足 `ffprobe.ok`、逐幀頂角 `corner_hits == 0`、`brand_hits == 0`、`icon_hits == 0`、`logo_dropouts == 0`、`flicker_pass == true`（平均閃爍 `<= 1.15×`、單幀跳變 `<= 2.2×`）、`residual_pass == true`，並親自檢查 `<out>_verify.jpg` 與 `<out>_flicker_strip.jpg`。
 
 ## 一支片的流程
 
@@ -125,6 +125,6 @@ shots[4]{at,vis,cam,cut,mg,sfx}:
 ## 測試
 
 ```bash
-.venv/bin/python -m pytest -q     # 543 項（快速組；另有 tools/vidclean 8 項單元測試）：DSL、時間軸、合理使用規則、轉場、音效錨點、OTIO、MCP、
-                                  # 去浮水印橋接與動畫置中浮水印偵測、平滑追蹤與 C6 版面門檻，外加真實 FFmpeg 逐幀/逐樣本驗證
+.venv/bin/python -m pytest -q     # 543 項（快速組；另有 tools/vidclean 10 項回歸單元測試）：DSL、時間軸、合理使用規則、轉場、音效錨點、OTIO、MCP、
+                                  # 四段式無痕去浮水印（防閃爍/開場黃點/場景道具人像保護/跳變門檻）、平滑追蹤與 C6 版面門檻
 ```

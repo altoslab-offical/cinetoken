@@ -1386,6 +1386,179 @@ class _MovingProPainterRunner:
         return [cv2.cvtColor(avg[i], cv2.COLOR_RGB2BGR) for i in range(t_len)]
 
 
+def propainter_adaptive_clip(
+    pp: _MovingProPainterRunner,
+    crops_full: list[np.ndarray],
+    masks_full: list[np.ndarray],
+    *,
+    max_w: int = 440,
+    max_h: int = 216,
+    scale: float = 0.72,
+    base_step: int = 2,
+    max_kf_chunk: int = 20,
+    raft_iters: int = 4,
+    neighbor_len: int = 8,
+    neighbor_stride: int = 8,
+    ref_stride: int = 12,
+) -> list[np.ndarray]:
+    """Run MPS-safe adaptive-stride ProPainter + DIS bidirectional optical-flow interpolation."""
+    t_len = len(crops_full)
+    if t_len == 0:
+        return []
+    rh, rw = crops_full[0].shape[:2]
+    if t_len == 1 or not any(np.any(m > 127) for m in masks_full):
+        return [c.astype(np.float32) for c in crops_full]
+
+    # Adaptive stride from median border MAD outside the mask union
+    union_m = np.zeros((rh, rw), dtype=bool)
+    for m in masks_full:
+        union_m |= m > 127
+    border = ~union_m
+    if t_len <= 4:
+        step = 1
+    elif int(border.sum()) >= 64:
+        grays = [cv2.cvtColor(c, cv2.COLOR_BGR2GRAY).astype(np.float32) for c in crops_full]
+        mads = [float(np.mean(np.abs(grays[i][border] - grays[i - 1][border]))) for i in range(1, t_len)]
+        med_mad = float(np.median(mads)) if mads else 99.0
+        step = min(3, base_step + 1) if (med_mad < 3.5 and base_step >= 2) else max(1, base_step)
+    else:
+        step = max(1, base_step)
+
+    kf = list(range(0, t_len, step))
+    if kf[-1] != t_len - 1:
+        kf.append(t_len - 1)
+    if len(kf) < 2:
+        kf = [0, t_len - 1]
+
+    min_h = 160 if rh >= 160 else 128
+    dw = max(128, min(max_w, ((int(round(rw * scale)) + 7) // 8) * 8))
+    dh = max(min_h, min(max_h, ((int(round(rh * scale)) + 7) // 8) * 8))
+    if dw > rw:
+        dw = max(64, (rw // 8) * 8)
+    if dh > rh:
+        dh = max(64, (rh // 8) * 8)
+
+    crops_sm = [
+        cv2.resize(crops_full[k], (dw, dh), interpolation=cv2.INTER_AREA) if (dw, dh) != (rw, rh) else crops_full[k]
+        for k in kf
+    ]
+    masks_sm = [
+        (cv2.resize(masks_full[k], (dw, dh), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
+        if (dw, dh) != (rw, rh)
+        else (masks_full[k] > 127).astype(np.uint8) * 255
+        for k in kf
+    ]
+
+    # Run ProPainter in MPS-safe keyframe chunks with 2-keyframe overlap crossfade
+    kf_res_sm: dict[int, np.ndarray] = {}
+    pos = 0
+    while pos < len(kf):
+        ov = min(2, pos) if pos > 0 else 0
+        c0 = pos - ov
+        c1 = min(len(kf), c0 + max_kf_chunk)
+        if len(kf) - c1 == 1:
+            c1 = min(len(kf), c1 + 1)
+        if c1 - c0 < 2:
+            c0 = max(0, c1 - 2)
+            ov = max(0, pos - c0)
+        sub_out = pp.inpaint_clip(
+            crops_sm[c0:c1],
+            masks_sm[c0:c1],
+            raft_iters=raft_iters,
+            neighbor_len=neighbor_len,
+            neighbor_stride=neighbor_stride,
+            ref_stride=ref_stride,
+        )
+        for ii, idx_kf in enumerate(range(c0, c1)):
+            cur_arr = sub_out[ii].astype(np.float32)
+            if not np.all(np.isfinite(cur_arr)):
+                raise RuntimeError("ProPainter adaptive clip produced non-finite values")
+            if ii < ov and idx_kf in kf_res_sm:
+                w_cf = (ii + 1) / float(ov + 1)
+                kf_res_sm[idx_kf] = kf_res_sm[idx_kf] * (1.0 - w_cf) + cur_arr * w_cf
+            else:
+                kf_res_sm[idx_kf] = cur_arr
+        if pp.device.type == "mps":
+            pp.torch.mps.empty_cache()
+        if c1 >= len(kf):
+            break
+        pos = c1
+
+    kf_out: dict[int, np.ndarray] = {}
+    for idx_kf, frame_idx in enumerate(kf):
+        r_sm = np.clip(kf_res_sm[idx_kf], 0, 255).astype(np.uint8)
+        up = (
+            cv2.resize(r_sm, (rw, rh), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+            if (dw, dh) != (rw, rh)
+            else r_sm.astype(np.float32)
+        )
+        if np.any(masks_full[frame_idx] > 127):
+            up = _harmonize_inpaint_patch(
+                crops_full[frame_idx].astype(np.float32),
+                up,
+                (masks_full[frame_idx] > 127).astype(np.uint8) * 255,
+            )
+        kf_out[frame_idx] = up
+
+    # Interpolate intermediate frames via cached bidirectional DIS optical flow
+    dis = None
+    flow_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+    grid_x = grid_y = None
+    out: list[np.ndarray] = [np.empty(0, dtype=np.float32)] * t_len
+    for seg_i in range(len(kf)):
+        k0 = kf[seg_i]
+        out[k0] = kf_out[k0]
+        if seg_i == len(kf) - 1:
+            continue
+        k1 = kf[seg_i + 1]
+        if k1 - k0 <= 1:
+            continue
+        if dis is None:
+            dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+            grid_x, grid_y = np.meshgrid(np.arange(rw, dtype=np.float32), np.arange(rh, dtype=np.float32))
+        pair = (k0, k1)
+        if pair not in flow_cache:
+            fw, fh = max(64, rw // 2), max(64, rh // 2)
+            g0 = cv2.resize(cv2.cvtColor(np.clip(kf_out[k0], 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+            g1 = cv2.resize(cv2.cvtColor(np.clip(kf_out[k1], 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+            fl_f_s = dis.calc(g0, g1, None)
+            fl_b_s = dis.calc(g1, g0, None)
+            sx, sy = float(rw) / float(fw), float(rh) / float(fh)
+            fl_f_u = cv2.resize(fl_f_s, (rw, rh), interpolation=cv2.INTER_LINEAR)
+            fl_b_u = cv2.resize(fl_b_s, (rw, rh), interpolation=cv2.INTER_LINEAR)
+            fl_f_u[:, :, 0] *= sx; fl_f_u[:, :, 1] *= sy
+            fl_b_u[:, :, 0] *= sx; fl_b_u[:, :, 1] *= sy
+            flow_cache[pair] = (fl_f_u, fl_b_u)
+        fl_f, fl_b = flow_cache[pair]
+        assert grid_x is not None and grid_y is not None
+        span = float(k1 - k0)
+        for i in range(k0 + 1, k1):
+            t = (i - k0) / span
+            w0 = cv2.remap(
+                kf_out[k0],
+                grid_x - t * fl_f[:, :, 0],
+                grid_y - t * fl_f[:, :, 1],
+                cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            w1 = cv2.remap(
+                kf_out[k1],
+                grid_x - (1.0 - t) * fl_b[:, :, 0],
+                grid_y - (1.0 - t) * fl_b[:, :, 1],
+                cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            blend = (1.0 - t) * w0 + t * w1
+            if np.any(masks_full[i] > 127):
+                blend = _harmonize_inpaint_patch(
+                    crops_full[i].astype(np.float32),
+                    blend,
+                    (masks_full[i] > 127).astype(np.uint8) * 255,
+                )
+            out[i] = blend
+    return out
+
+
 def _fit_unblend_params(
     patch_bgr: np.ndarray,
     alpha_2d: np.ndarray,
@@ -1570,6 +1743,12 @@ def run_tracked_dual(
         cnts, _ = cv2.findContours(mp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if cnts:
             cv2.drawContours(mp, cnts, -1, 255, cv2.FILLED)
+        if mp.shape[1] >= 200:
+            rx1, rx2 = (mp.shape[1] - 170, mp.shape[1]) if k == "L" else (0, 170)
+            m_end_p = mp[:, rx1:rx2]
+            c_end_p, _ = cv2.findContours(m_end_p, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if c_end_p:
+                cv2.drawContours(m_end_p, [cv2.convexHull(max(c_end_p, key=cv2.contourArea))], -1, 255, cv2.FILLED)
         mp = cv2.dilate(mp, pp_kern)
         sprite_pp_masks[k] = mp
 
@@ -1673,7 +1852,7 @@ def run_tracked_dual(
             raw_b = group_brand_boxes(hits)
             exp_b = [expand_block(img_bgr, b) for b in raw_b]
             non_b = [box for txt, _, box in hits if not is_brand(txt)]
-            icons = detect_mango_leaf_icons(img_bgr)
+            icons = detect_mango_leaf_icons(img_bgr) if sweep_inpaint else []
             return exp_b, non_b, icons
 
         return {k: executor.submit(_analyze, raw_batch[k].copy()) for k in range(0, len(raw_batch), 10)}
@@ -1766,73 +1945,123 @@ def run_tracked_dual(
                 f3 = ban.feather[:, :, None]
 
                 if logo_mode == "propainter" and propainter is not None:
-                    # Method B: Full-context tight-mask ProPainter (min height >= 192) + color harmonization + EMA
-                    pbw = min(ban.w, _round8(ban.w * 0.75))
-                    pbh = max(min(ban.h, 192), min(ban.h, _round8(ban.h * 0.75)))
-                    pb_mask = (
-                        cv2.resize(ban_u8, (pbw, pbh), interpolation=cv2.INTER_NEAREST)
-                        if (pbw, pbh) != (ban.w, ban.h)
-                        else ban_u8
+                    # Fast ultra-smooth static corner banners: LaMa keyframes (stride=4 static / 2 motion)
+                    # + bidirectional DIS optical-flow midpoint interpolation + border-gated EMA (<0.85x flicker, 6x faster)
+                    ban_target = (
+                        (ban.h, ban.w)
+                        if banner_full_res
+                        else (_round64_clamped(ban.h * banner_scale, ban.h), _round64_clamped(ban.w * banner_scale, ban.w))
                     )
-                    for sp_frames in shot_spans:
+                    dis_ban = None
+                    gx_b = gy_b = None
+                    for sp_i, sp_frames in enumerate(shot_spans):
                         crops = [
                             batch[fk][ban.y : ban.y + ban.h, ban.x : ban.x + ban.w]
                             for fk in sp_frames
                         ]
                         sp_len = len(crops)
-                        if sp_len < 2:
-                            ban_target = (
-                                (ban.h, ban.w)
-                                if banner_full_res
-                                else (_round8(ban.h * banner_scale), _round8(ban.w * banner_scale))
+                        kf_indices = [0]
+                        last_kf = 0
+                        for idx in range(1, sp_len - 1):
+                            mad = float(
+                                np.mean(
+                                    np.abs(
+                                        crops[idx][border_band].astype(np.float32)
+                                        - crops[last_kf][border_band].astype(np.float32)
+                                    )
+                                )
                             )
-                            rep_one = lama.inpaint_batch(crops, ban.bin_mask, target_hw=ban_target, max_subbatch=16)[0].astype(
-                                np.float32
-                            )
-                            cur_raw = crops[0].astype(np.float32)
-                            rep_h = _harmonize_inpaint_patch(cur_raw, rep_one, ban_u8)
-                            batch[sp_frames[0]][ban.y : ban.y + ban.h, ban.x : ban.x + ban.w] = np.clip(
-                                rep_h * f3 + cur_raw * (1.0 - f3), 0, 255
-                            ).astype(np.uint8)
-                            continue
+                            step_ok = (idx - last_kf >= 6 and mad < 1.8) or (idx - last_kf >= 3 and mad >= 1.8)
+                            if mad > 12.0 or step_ok or (idx - last_kf >= 30):
+                                kf_indices.append(idx)
+                                last_kf = idx
+                        if sp_len - 1 not in kf_indices:
+                            kf_indices.append(sp_len - 1)
 
-                        s_sub = 0
-                        prev_ban_out: dict[int, np.ndarray] = {}
-                        while s_sub < sp_len:
-                            ov_b = min(6, s_sub) if s_sub > 0 else 0
-                            a_sub = s_sub - ov_b
-                            b_sub = min(sp_len, s_sub + 30)
-                            if sp_len - b_sub == 1:
-                                b_sub = sp_len
-                            pb_crops = [
-                                cv2.resize(crops[p], (pbw, pbh), interpolation=cv2.INTER_AREA)
-                                if (pbw, pbh) != (ban.w, ban.h)
-                                else crops[p]
-                                for p in range(a_sub, b_sub)
-                            ]
-                            rep_sub = propainter.inpaint_clip(pb_crops, [pb_mask] * len(pb_crops))
-                            for k_pos, (p, rep_s) in enumerate(zip(range(a_sub, b_sub), rep_sub)):
-                                rep_up = (
-                                    cv2.resize(rep_s, (ban.w, ban.h), interpolation=cv2.INTER_CUBIC)
-                                    if (pbw, pbh) != (ban.w, ban.h)
-                                    else rep_s
-                                ).astype(np.float32)
-                                rep_h = _harmonize_inpaint_patch(crops[p].astype(np.float32), rep_up, ban_u8)
-                                if k_pos < ov_b and p in prev_ban_out:
-                                    w_cf = (k_pos + 1) / (ov_b + 1)
-                                    rep_h = prev_ban_out[p] * (1.0 - w_cf) + rep_h * w_cf
-                                prev_ban_out[p] = rep_h
-                            s_sub = b_sub
+                        kf_crops = [crops[k] for k in kf_indices]
+                        repaired_kf = lama.inpaint_batch(
+                            kf_crops,
+                            ban.bin_mask,
+                            target_hw=ban_target,
+                            max_subbatch=16,
+                        )
+                        harmonized_kf = [
+                            _harmonize_inpaint_patch(crops[k].astype(np.float32), rep_k.astype(np.float32), ban_u8)
+                            for k, rep_k in zip(kf_indices, repaired_kf)
+                        ]
+
+                        interp_reps: list[np.ndarray] = [np.empty(0, dtype=np.float32)] * sp_len
+                        for seg_i in range(len(kf_indices)):
+                            k0 = kf_indices[seg_i]
+                            rep0 = harmonized_kf[seg_i]
+                            interp_reps[k0] = rep0
+                            if seg_i == len(kf_indices) - 1:
+                                continue
+                            k1 = kf_indices[seg_i + 1]
+                            rep1 = harmonized_kf[seg_i + 1]
+                            span = max(1, k1 - k0)
+                            if span <= 1:
+                                continue
+                            kf_mad = float(
+                                np.mean(
+                                    np.abs(
+                                        crops[k1][border_band].astype(np.float32)
+                                        - crops[k0][border_band].astype(np.float32)
+                                    )
+                                )
+                            )
+                            if kf_mad < 2.5:
+                                for kk in range(k0 + 1, k1):
+                                    w1 = (kk - k0) / float(span)
+                                    interp_reps[kk] = rep0 * (1.0 - w1) + rep1 * w1
+                                continue
+                            if dis_ban is None:
+                                dis_ban = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+                                gx_b, gy_b = np.meshgrid(
+                                    np.arange(ban.w, dtype=np.float32),
+                                    np.arange(ban.h, dtype=np.float32),
+                                )
+                            fw_b, fh_b = max(64, ban.w // 2), max(64, ban.h // 2)
+                            g0 = cv2.resize(cv2.cvtColor(np.clip(rep0, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw_b, fh_b), interpolation=cv2.INTER_AREA)
+                            g1 = cv2.resize(cv2.cvtColor(np.clip(rep1, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY), (fw_b, fh_b), interpolation=cv2.INTER_AREA)
+                            fl_f = cv2.resize(dis_ban.calc(g0, g1, None), (ban.w, ban.h), interpolation=cv2.INTER_LINEAR)
+                            fl_b = cv2.resize(dis_ban.calc(g1, g0, None), (ban.w, ban.h), interpolation=cv2.INTER_LINEAR)
+                            sx_b, sy_b = float(ban.w) / float(fw_b), float(ban.h) / float(fh_b)
+                            fl_f[:, :, 0] *= sx_b; fl_f[:, :, 1] *= sy_b
+                            fl_b[:, :, 0] *= sx_b; fl_b[:, :, 1] *= sy_b
+                            assert gx_b is not None and gy_b is not None
+                            for kk in range(k0 + 1, k1):
+                                w1 = (kk - k0) / float(span)
+                                w0_img = cv2.remap(
+                                    rep0,
+                                    gx_b - w1 * fl_f[:, :, 0],
+                                    gy_b - w1 * fl_f[:, :, 1],
+                                    cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_REPLICATE,
+                                )
+                                w1_img = cv2.remap(
+                                    rep1,
+                                    gx_b - (1.0 - w1) * fl_b[:, :, 0],
+                                    gy_b - (1.0 - w1) * fl_b[:, :, 1],
+                                    cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_REPLICATE,
+                                )
+                                blend = (1.0 - w1) * w0_img + w1 * w1_img
+                                interp_reps[kk] = _harmonize_inpaint_patch(crops[kk].astype(np.float32), blend, ban_u8)
 
                         prev_raw_ban: np.ndarray | None = None
                         prev_ema_ban: np.ndarray | None = None
-                        for p, fk in enumerate(sp_frames):
-                            cur_raw = crops[p].astype(np.float32)
-                            rep_ban = prev_ban_out[p]
+                        if sp_i == 0 and sd in banner_ema_state:
+                            prev_raw_ban, prev_ema_ban = banner_ema_state[sd]
+                        for pos, fk in enumerate(sp_frames):
+                            cur_raw = crops[pos].astype(np.float32)
+                            rep_ban = interp_reps[pos]
                             if prev_raw_ban is not None and prev_ema_ban is not None:
                                 bmad = float(np.mean(np.abs(cur_raw[border_band] - prev_raw_ban[border_band])))
-                                if bmad < 1.5:
-                                    rep_ban = 0.85 * prev_ema_ban + 0.15 * rep_ban
+                                if bmad > 28.0:
+                                    prev_raw_ban = prev_ema_ban = None
+                                elif bmad < 1.5:
+                                    rep_ban = 0.82 * prev_ema_ban + 0.18 * rep_ban
                                 elif bmad < 4.5:
                                     rep_ban = 0.55 * prev_ema_ban + 0.45 * rep_ban
                             prev_raw_ban = cur_raw
@@ -1840,6 +2069,8 @@ def run_tracked_dual(
                             batch[fk][ban.y : ban.y + ban.h, ban.x : ban.x + ban.w] = np.clip(
                                 rep_ban * f3 + cur_raw * (1.0 - f3), 0, 255
                             ).astype(np.uint8)
+                        if prev_raw_ban is not None and prev_ema_ban is not None:
+                            banner_ema_state[sd] = (prev_raw_ban, prev_ema_ban)
                 else:
                     ban_target = (
                         (ban.h, ban.w)
@@ -2038,6 +2269,22 @@ def run_tracked_dual(
                         for j in range(max(0, i - 6), min(len(batch), i + 7)):
                             if cands[j] is not None and _same_shot(i, j):
                                 confirmed[j] = True
+                # Bridge trajectory-present low-contrast frames (e.g. f=12909..12915 dropout fix)
+                for i in range(len(batch)):
+                    if confirmed[i] or cands[i] is None:
+                        continue
+                    abs_i = min(t_len - 1, chunk_start_abs + i)
+                    if present_arr[abs_i] and cands[i][4] >= 0.12:
+                        tx_i = int(round(float(traj["x"][abs_i])))
+                        ty_i = int(round(float(traj["y"][abs_i])))
+                        if abs(cands[i][2] - tx_i) <= 30 and abs(cands[i][3] - ty_i) <= 30:
+                            confirmed[i] = True
+                # If a chunk boundary isolates a few present frames with no anchor in this chunk, still clean them
+                if not any(confirmed):
+                    for i in range(len(batch)):
+                        abs_i = min(t_len - 1, chunk_start_abs + i)
+                        if cands[i] is not None and present_arr[abs_i] and cands[i][4] >= 0.10:
+                            confirmed[i] = True
             else:
                 direct = [bool(c is not None and c[4] >= 0.18) for c in cands]
                 for i in range(len(batch)):
@@ -2087,7 +2334,7 @@ def run_tracked_dual(
                     cand_i = cands[i]
                     assert cand_i is not None
                     cx, cy = cand_i[2], cand_i[3]
-                    can_merge = bool(cur_run) and _same_pp_shot(cur_run[-1], i) and len(cur_run) < 30
+                    can_merge = bool(cur_run) and _same_pp_shot(cur_run[-1], i) and len(cur_run) < 36
                     if can_merge and len(cur_run) >= 2:
                         nx_min = min(min(cur_xs), cx)
                         nx_max = max(max(cur_xs), cx)
@@ -2217,7 +2464,16 @@ def run_tracked_dual(
                             target_hw=(inf_h, inf_w),
                         )
                     else:
-                        rep_crops = propainter.inpaint_clip(pp_crops, pp_masks)
+                        rep_crops = propainter_adaptive_clip(
+                            propainter,
+                            pp_crops,
+                            pp_masks,
+                            max_w=384,
+                            max_h=176,
+                            scale=0.65,
+                            base_step=2,
+                            max_kf_chunk=20,
+                        )
                     for pos_i, (i, rep, m_u8, pc) in enumerate(zip(ext_run, rep_crops, pp_masks, prot_crops)):
                         if not np.any(m_u8):
                             continue
