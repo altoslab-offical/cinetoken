@@ -1,11 +1,11 @@
 <p align="center"><img src="brand/logo-light.png" alt="CineToken" height="96"></p>
 
-# CineToken v1.8.1 (with Zero-API Antigravity-Native v3.2 Watermark Removal)
+# CineToken v1.8.2 (with Zero-API Antigravity-Native v3.4 Watermark Removal)
 
 **Text in, finished video out.**
 
-給 AI 用的剪輯編譯器 + **內建 v3.2 零漏檢、非破壞性無痕去浮水印引擎（`ct clean` / `vidclean`）**：
-- **預設免外部 API 金鑰（Antigravity 原生模式）**：一次看片標註所有目標 → `validate-plan` 秒級預檢 → 非破壞性 `CRF 10` disjoint patch chunks（`spec_hash` 增量快取 + 自動清舊 chunk，絕不重編底片）→ **1:1 原解析度 `BEFORE | AFTER` 放大審核 + 全片 `1fps` 盲審 + `suspicious_frames` 預篩** → 單次 **BT.709 `libx264 -crf 15`** 封裝 ＋ `verify_fidelity` 硬關卡（`PSNR ≥ 40 dB` / `SSIM ≥ 0.98` / `BGR drift ≤ 1.5`）。
+給 AI 用的剪輯編譯器 + **內建 v3.4 零痕、非破壞性無痕去浮水印引擎（`ct clean` / `vidclean`）**：
+- **預設免外部 API 金鑰（Antigravity 原生模式）**：`vidclean localize` 單次 360p@30fps 預先定位（9 分鐘 1080p 約 91s、零 VLM Token）→ `validate-plan` 秒級預檢 → 非破壞性 `CRF 10` disjoint patch chunks（支援 `planar_biharmonic`、`aligned_plate`、`floating_unblend`、`face_donor` 與高解析 stride-1 `floating_sweep`，`spec_hash` 增量快取 + 自動清舊 chunk，絕不重編底片）→ **1:1 原解析度 `BEFORE | AFTER` 放大審核 + 全片 `1fps` 盲審 + 30fps `scan-leaks`** → 單次 **BT.709 `libx264 -crf 15`** 封裝 ＋ `verify_fidelity` 硬關卡。
 - **選配無人值守 API 模式**：設定 `GEMINI_API_KEY` 後可加 `--vlm on` 全自動 CLI 執行。
 
 - **AI Agent 入口（必讀）**：[AGENTS.md](AGENTS.md)（短合約：省 Token 紀律、硬體鎖、驗收標準）

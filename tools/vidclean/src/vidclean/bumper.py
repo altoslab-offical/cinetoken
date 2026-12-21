@@ -216,9 +216,7 @@ def detect_center_bumpers(
                 matched = [w for w in valid if min((w[0] - seed_s) % p, p - ((w[0] - seed_s) % p)) <= tol]
                 if len(matched) > len(best_cluster):
                     best_cluster = matched
-        if len(best_cluster) >= 3 and len(best_cluster) >= max(3, int(len(valid) * 0.55)):
-            # Verify periodicity strictly returns real observed clusters (no invented bogus windows)
-            return best_cluster
+    # Periodic cluster is used only to prioritize/calibrate, never to discard valid short/offset bumpers.
     return valid
 
 
@@ -391,8 +389,9 @@ def _inpaint_window_outside_in(
 ) -> None:
     bx1, by1, bx2, by2 = roi
     bw, bh = bx2 - bx1, by2 - by1
-    dw = max(128, min(384, ((bw // 2 + 7) // 8) * 8))
-    dh = max(128, min(192, ((bh // 2 + 7) // 8) * 8))
+    sc = min(1.0, 576.0 / float(max(bw, bh, 1)))
+    dw = max(128, int(round(bw * sc / 8.0)) * 8)
+    dh = max(128, int(round(bh * sc / 8.0)) * 8)
     k11 = (11, 11)
     ms_work = [m.copy() for m in masks_full]
     dis = None

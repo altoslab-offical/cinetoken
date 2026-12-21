@@ -40,12 +40,13 @@ Read this before touching any media file. Violating rule #1 burned **383k input 
 |---|---|
 | Watermark removal doctor | `ct clean --doctor` |
 | Watermark Stage 1 (BT.709 CRF 15 base) | `tools/vidclean/.venv/bin/vidclean clean in.mp4 --out base.mp4 --vlm agent --json` |
-| **v3.2 Phase 1**: Export discover sheets | `vidclean plan-sheets base.mp4 --out-dir _work/discover --json` |
-| **v3.2 Pre-flight**: Validate `edit_plan.json` | `vidclean validate-plan base.mp4 --plan edit_plan.json --json` |
-| **v3.2 Phase 2**: Incremental CRF 10 patches (`spec_hash` cache + auto-prune) | `vidclean render-patches base.mp4 --plan edit_plan.json --patch-dir _work/patches [--only-shots "a:b"] [--force] --json` |
-| **v3.2 Phase 3**: 1:1 crop-zoom + 1fps + `suspicious_frames` | `vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit [--only-shots "a:b"] [--extra-frames "60,120"] [--skip-full] --fps 1.0 --json` |
-| **v3.3 Phase 4**: Single-pass CRF 15 + fidelity gate | `vidclean finalize base.mp4 --patch-dir _work/patches --out final.mp4 --raw-ref in.mp4 --json` |
-| **v3.3 Mandatory Gate**: 30fps every-frame + bipolar floating leak scan | `vidclean scan-leaks final.mp4 --out-dir _work/scan_final [--template float_tmpl.png] --json` |
+| **v3.4 Phase 0.5**: 1-pass upfront localization (360p@30fps VT + ANE OCR + shape matcher) | `vidclean localize in.mp4 --out-dir _work/loc [--template mango.png] --json` |
+| **v3.4 Phase 1**: Export discover sheets | `vidclean plan-sheets base.mp4 --out-dir _work/discover --json` |
+| **v3.4 Pre-flight**: Validate `edit_plan.json` | `vidclean validate-plan base.mp4 --plan edit_plan.json --json` |
+| **v3.4 Phase 2**: Incremental CRF 10 patches (`planar_biharmonic`, `aligned_plate`, `floating_unblend`, `face_donor`, stride-1 `floating_sweep`) | `vidclean render-patches base.mp4 --plan edit_plan.json --patch-dir _work/patches [--only-shots "a:b"] [--force] --json` |
+| **v3.4 Phase 3**: 1:1 crop-zoom + 1fps + `suspicious_frames` | `vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit [--only-shots "a:b"] [--extra-frames "60,120"] [--skip-full] --fps 1.0 --json` |
+| **v3.4 Phase 4**: Single-pass CRF 15 + fidelity gate | `vidclean finalize base.mp4 --patch-dir _work/patches --out final.mp4 --raw-ref in.mp4 --json` |
+| **v3.4 Mandatory Gate**: 30fps every-frame + bipolar floating leak scan | `vidclean scan-leaks final.mp4 --out-dir _work/scan_final [--template float_tmpl.png] --json` |
 | Export discover/anchor/audit sheets (v3 compat) | `vidclean sheets work.mp4 --mode discover\|anchors\|audit [--grid] --out-dir <dir> --json` |
 | Apply local SAM 2.1 Tiny (MPS) | `vidclean sam2-apply work.mp4 --boxes boxes.json --out work.mp4 [--extra-dilate 12] --hw --json` |
 | UI-overlap Nano Banana roundtrip | `vidclean ui-export ...` -> built-in `image-generator` -> `vidclean ui-apply ...` |

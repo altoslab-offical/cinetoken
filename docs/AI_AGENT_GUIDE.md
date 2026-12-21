@@ -73,9 +73,18 @@ Use this whenever source footage has corner banners, drifting semi-transparent l
 
 MCP equivalent: `ct_clean(video, quality="invisible", mode="auto", rois=..., start=..., duration=..., force=...)`.
 
-### v3.2 Non-Destructive 4-Phase SOP (PRIMARY — Zero API, Zero Quality Loss)
+### v3.4 Non-Destructive Zero-Trace Workflow (PRIMARY — Zero API, Zero Quality Loss)
 
-> **Full handoff manual, 7-root-cause postmortem, `edit_plan.json` template & troubleshooting tree:** **[VIDCLEAN_HANDOFF_SOP.md](VIDCLEAN_HANDOFF_SOP.md)**.
+> **Full handoff manual, root-cause postmortem, `v3.4` VFX modes, `edit_plan.json` template & troubleshooting tree:** **[VIDCLEAN_HANDOFF_SOP.md](VIDCLEAN_HANDOFF_SOP.md)**.
+
+**New in v3.4 (`upfront_localize.py` + `vfx_clean.py`):**
+- `vidclean localize in.mp4 --out-dir _work/loc --json` — single-pass VideoToolbox `360p@30fps` stream (shot cuts, cluster overview `scene_overview.jpg`, parallel Apple Vision ANE normal+mirrored OCR, polarity-invariant gradient-orientation mango matcher). Measured **91.44s** on 9m08s 1080p video with 0 VLM tokens.
+- 4 zero-trace restoration modes in `edit_plan.json`:
+  - `planar_biharmonic` (`mask_mode: "planar_outlier"`, `outlier_de`, `delta_e_max`, grain transfer, outward-only cosine feather) — flat/gradient doors & dark leaf tips without flat-rectangle seams.
+  - `aligned_plate` (ECC homography or `static_shift` + `static_shift_after_frame` + `fill_left_fg`, IQR exposure match, guided-filter matte) — preserves 1px hair/nose touching carved pillar logos.
+  - `floating_unblend` (clamped Huber IRLS `T ∈ [0.45, 1.02]`, temporal unoccluded background estimation, `mask_image`, quadratic `fit_trajectory`) — lossless inversion for pure linear translucent logos.
+  - `face_donor` (Vision face landmarks with `base_frames` fallback, audio-energy Viterbi DP, 4-level Laplacian blend) — sharp talking mouth/teeth over opaque center bumpers; `bumper.py` raised to `max_side=576` with non-periodic retention.
+- Upgraded stride-1 `floating_sweep` (`mask_image`, `fit_trajectory`, `pp_max_side=480..576` safe for 16 GB Apple Silicon MPS). `solid_lama` now defaults `temporal_ema: false` to avoid surface smearing.
 
 Always prefer the v3.2 Patch Layer workflow over repeated in-place re-encodes (repeated `5M` VideoToolbox passes caused `PSNR 17.82 dB / SSIM 0.6938 / -28.5` darkening, whereas v3.1/v3.2 preserves **`PSNR 46.05 dB / SSIM 0.9860 / BGR drift 0.56`** with full `bt709/bt709/bt709/tv` metadata):
 

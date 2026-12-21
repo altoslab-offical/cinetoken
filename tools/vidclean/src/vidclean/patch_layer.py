@@ -152,6 +152,10 @@ _VALID_PATCH_MODES = {
     "bouncing_mango",
     "floating_sweep",
     "flow_interp",
+    "planar_biharmonic",
+    "aligned_plate",
+    "floating_unblend",
+    "face_donor",
 }
 
 
@@ -259,6 +263,9 @@ def validate_edit_plan(plan: dict[str, Any], w: int, h: int, total_frames: int) 
         elif mode == "flow_interp":
             if start <= 0 or (total_frames > 0 and end >= total_frames):
                 errs.append(f"shot[{idx}] ({sid}): mode=flow_interp requires 1 <= start < end < total_frames")
+        elif mode in ("planar_biharmonic", "aligned_plate", "floating_unblend"):
+            if not rois and mode != "floating_unblend":
+                errs.append(f"shot[{idx}] ({sid}): mode={mode} requires roi_px")
         elif mode == "floating_sweep":
             t_img = shot.get("template_image")
             if t_img:
@@ -314,7 +321,7 @@ def _group_disjoint_spans(shots: list[dict[str, Any]]) -> list[tuple[int, int, l
     ]
 
 
-def _build_solid_mask(crop_bgr: np.ndarray, mask_mode: str, dilate_px: int) -> np.ndarray:
+def _build_solid_mask(crop_bgr: np.ndarray, mask_mode: str, dilate_px: int, outlier_de: float = 11.0) -> np.ndarray:
     """Build targeted mask inside a `solid_lama` ROI."""
     ch, cw = crop_bgr.shape[:2]
     if mask_mode == "rect":
@@ -331,9 +338,22 @@ def _build_solid_mask(crop_bgr: np.ndarray, mask_mode: str, dilate_px: int) -> n
         warm = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 60)
         green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 50)
         m = np.where(white | warm | green, 255, 0).astype(np.uint8)
+    elif mask_mode == "planar_outlier":
+        lab = cv2.cvtColor(crop_bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2Lab)
+        bw = min(8, max(1, ch // 6), max(1, cw // 6))
+        ring_mask = np.zeros((ch, cw), dtype=bool)
+        ring_mask[:bw, :] = True
+        ring_mask[-bw:, :] = True
+        ring_mask[:, :bw] = True
+        ring_mask[:, -bw:] = True
+        med = np.median(lab[ring_mask], axis=0) if np.any(ring_mask) else np.median(lab.reshape(-1, 3), axis=0)
+        de = np.linalg.norm(lab - med[None, None, :], axis=2)
+        m = (de > float(outlier_de)).astype(np.uint8) * 255
+        if np.any(m):
+            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
     else:  # brand_hsv
-        warm = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] > 65) & (hsv[:, :, 2] > 60)
-        green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 50)
+        warm = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] > 65) & (hsv[:, :, 2] > 35)
+        green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 30)
         m = np.where(warm | green, 255, 0).astype(np.uint8)
     if np.any(m):
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
@@ -458,10 +478,11 @@ def _apply_solid_lama_shot(
             continue
         assert lama is not None
         preds = lama.inpaint_batch(crops, masks, max_subbatch=6)
+        use_ema = bool(shot.get("temporal_ema", False))
         prev_ema: np.ndarray | None = None
         for rel, orig_c, rep, m_u8 in zip(sub_idxs, crops, preds, masks):
             rep_h = harmonize_inpaint_patch(orig_c.astype(np.float32), rep.astype(np.float32), m_u8)
-            if prev_ema is not None:
+            if use_ema and prev_ema is not None:
                 rep_h = 0.45 * prev_ema + 0.55 * rep_h
             prev_ema = rep_h
             fth = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), (11, 11), 2.5)
@@ -910,6 +931,7 @@ def _inpaint_floating_subrun(
     pp: _MovingProPainterRunner | None,
     lama: _BatchedLamaMPS | None,
     use_lama_only: bool,
+    pp_max_side: int | None = None,
 ) -> tuple[int, int, int, int] | None:
     boxes = [(locs[i][0], locs[i][1], locs[i][0] + tw, locs[i][1] + th) for i in run]  # type: ignore[index]
     rx1, ry1, rx2, ry2 = _union_boxes(boxes, w, h, pad=44)
@@ -933,7 +955,19 @@ def _inpaint_floating_subrun(
         masks.append(m_i)
 
     if not use_lama_only and pp is not None and len(run) >= 4:
-        preds = propainter_adaptive_clip(pp, crops, masks, max_w=448, max_h=240, scale=0.75, base_step=2, max_kf_chunk=20)
+        if pp_max_side and pp_max_side > 0:
+            sc = min(1.0, float(pp_max_side) / float(max(rw, rh)))
+            pw = max(64, int(round(rw * sc / 8.0)) * 8)
+            ph = max(64, int(round(rh * sc / 8.0)) * 8)
+            if (pw, ph) != (rw, rh):
+                pp_c = [cv2.resize(c, (pw, ph), interpolation=cv2.INTER_AREA) for c in crops]
+                pp_m = [cv2.resize(m, (pw, ph), interpolation=cv2.INTER_NEAREST) for m in masks]
+                pp_p = pp.inpaint_clip(pp_c, pp_m, neighbor_stride=6, ref_stride=10)
+                preds = [cv2.resize(p, (rw, rh), interpolation=cv2.INTER_CUBIC) for p in pp_p]
+            else:
+                preds = pp.inpaint_clip(crops, masks, neighbor_stride=6, ref_stride=10)
+        else:
+            preds = propainter_adaptive_clip(pp, crops, masks, max_w=448, max_h=240, scale=0.75, base_step=2, max_kf_chunk=20)
     elif lama is not None:
         preds = lama.inpaint_batch(crops, masks, max_subbatch=4)
     else:
@@ -955,6 +989,30 @@ def _inpaint_floating_subrun(
             rep_h * fth + orig_c.astype(np.float32) * (1.0 - fth), 0, 255
         ).astype(np.uint8)
     return (rx1, ry1, rx1 + rw, ry1 + rh)
+
+
+def _fit_sweep_locs(
+    locs: list[tuple[int, int, str, float] | None],
+    tw: int,
+    th: int,
+    w: int,
+    h: int,
+) -> list[tuple[int, int, str, float] | None]:
+    by_key: dict[str, list[tuple[int, int, int, float]]] = {}
+    for i, lc in enumerate(locs):
+        if lc is not None:
+            by_key.setdefault(lc[2], []).append((i, lc[0], lc[1], float(lc[3])))
+    if not by_key:
+        return locs
+    best_key = max(by_key.keys(), key=lambda k: len(by_key[k]))
+    hits = by_key[best_key]
+    if len(hits) < 6:
+        return locs
+    fitted = _fit_floating_coords(hits, 0, len(locs), tw, th, w, h)
+    out: list[tuple[int, int, str, float] | None] = [None] * len(locs)
+    for rel, px, py in fitted:
+        out[rel] = (px, py, best_key, 1.0)
+    return out
 
 
 def _apply_floating_sweep_shot(
@@ -981,29 +1039,46 @@ def _apply_floating_sweep_shot(
     dil = int(shot.get("dilate_px", 15)) + extra_dilate
     min_score = float(shot.get("min_score", 0.16))
     use_lama_only = bool(shot.get("use_lama", False))
+    pp_max_side = int(shot["pp_max_side"]) if shot.get("pp_max_side") else None
+    raw_mask_img = (
+        cv2.imread(str(Path(str(shot["mask_image"])).expanduser().resolve()), cv2.IMREAD_GRAYSCALE)
+        if shot.get("mask_image")
+        else None
+    )
 
+    th, tw = tmpl_bgr.shape[:2]
     tmpls: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     for key, src_t in (("mirrored", tmpl_bgr), ("normal", cv2.flip(tmpl_bgr, 1))):
         if orient != "both" and orient != key:
             continue
         tg = cv2.cvtColor(src_t, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if raw_mask_img is not None:
+            m_src = raw_mask_img if key == "mirrored" else cv2.flip(raw_mask_img, 1)
+            if m_src.shape[:2] != (th, tw):
+                m_src = cv2.resize(m_src, (tw, th), interpolation=cv2.INTER_NEAREST)
+            m_use = (m_src > 127).astype(np.uint8) * 255
+        else:
+            m_use = _build_floating_tmpl_mask(src_t, mask_mode, dil)
         tmpls[key] = (
             cv2.Sobel(tg, cv2.CV_32F, 1, 0, ksize=3),
             cv2.Sobel(tg, cv2.CV_32F, 0, 1, ksize=3),
-            _build_floating_tmpl_mask(src_t, mask_mode, dil),
+            m_use,
         )
     s_roi = _resolve_roi_px(shot["search_roi_px"], w, h, normalized=False) if shot.get("search_roi_px") is not None else (0, 0, w, h)
     locs = _track_floating_in_span(sub_frames, tmpls, s_roi, min_score)
+    fit_traj = bool(shot.get("fit_trajectory", False))
+    if fit_traj:
+        locs = _fit_sweep_locs(locs, tw, th, w, h)
     active = [i for i, lc in enumerate(locs) if lc is not None]
     if not active:
         return []
 
-    th, tw = tmpl_bgr.shape[:2]
+    runs = [active[j : j + 64] for j in range(0, len(active), 64)] if fit_traj else _split_floating_subruns(sub_frames, locs, active)
     hits: list[tuple[int, int, int, int]] = []
-    for run in _split_floating_subruns(sub_frames, locs, active):
+    for run in runs:
         box = _inpaint_floating_subrun(
             sub_frames, run, locs, tmpls, th, tw, w, h,
-            pp=pp, lama=lama, use_lama_only=use_lama_only,
+            pp=pp, lama=lama, use_lama_only=use_lama_only, pp_max_side=pp_max_side,
         )
         if box is not None:
             hits.append(box)
@@ -1102,7 +1177,306 @@ def _dispatch_shot_mode(
         return _apply_floating_sweep_shot(src, info, pp_runner, lama, frames, ga, shot, ref_cache, extra_dilate=extra_dilate)
     if mode == "flow_interp":
         return _apply_flow_interp_shot(src, info, frames, ga, shot, ref_cache)
+    if mode == "planar_biharmonic":
+        return _apply_planar_biharmonic_shot(frames, ga, shot, info.width, info.height)
+    if mode == "aligned_plate":
+        return _apply_aligned_plate_shot(src, info, frames, ga, shot, ref_cache)
+    if mode == "floating_unblend":
+        return _apply_floating_unblend_shot(frames, ga, shot, info.width, info.height)
+    if mode == "face_donor":
+        return _apply_face_donor_shot(src, info, frames, ga, shot)
     raise ValueError(f"Unsupported patch mode: {mode!r}")
+
+
+def _apply_planar_biharmonic_shot(
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    w: int,
+    h: int,
+) -> list[tuple[int, int, int, int]]:
+    from vidclean.vfx_clean import inpaint_biharmonic_grain
+
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    rois = _extract_shot_rois_px(shot, w, h)
+    mask_mode = str(shot.get("mask_mode", "organic_poly"))
+    delta_e = float(shot.get("delta_e_max", 14.0))
+    ds = int(shot.get("downsample", 2))
+    g_sig = float(shot.get("grain_sigma", 2.2))
+    fth_px = float(shot.get("feather_px", 6.0))
+    poly = shot.get("polygon_px")
+    for rel in range(rel_a, rel_b):
+        fi = span_start + rel
+        m_full = np.zeros((h, w), dtype=np.uint8)
+        if poly and len(poly) >= 3:
+            pts = np.array(poly, dtype=np.int32)
+            cv2.fillPoly(m_full, [pts], 255)
+        else:
+            for x1, y1, x2, y2 in rois:
+                if mask_mode == "ellipse":
+                    cv2.ellipse(m_full, ((x1 + x2) // 2, (y1 + y2) // 2), (max(1, (x2 - x1) // 2), max(1, (y2 - y1) // 2)), 0, 0, 360, 255, -1)
+                elif mask_mode == "rect":
+                    m_full[y1:y2, x1:x2] = 255
+                else:
+                    sub = _build_solid_mask(
+                        frames[rel][y1:y2, x1:x2],
+                        mask_mode,
+                        dilate_px=int(shot.get("dilate_px", 15)),
+                        outlier_de=float(shot.get("outlier_de", 11.0)),
+                    )
+                    m_full[y1:y2, x1:x2] = np.maximum(m_full[y1:y2, x1:x2], sub)
+        if np.any(m_full):
+            frames[rel] = inpaint_biharmonic_grain(
+                frames[rel], m_full, downsample=ds, delta_e_max=delta_e, grain_sigma=g_sig, feather_px=fth_px, seed=fi
+            )
+    return rois
+
+
+def _apply_aligned_plate_shot(
+    base_video: Path,
+    info: VideoInfo,
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    ref_cache: dict[int, np.ndarray],
+) -> list[tuple[int, int, int, int]]:
+    from vidclean.vfx_clean import aligned_plate_composite
+
+    w, h = info.width, info.height
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    rois = _extract_shot_rois_px(shot, w, h)
+    ref_video = shot.get("ref_video")
+    rv_start = int(shot.get("ref_video_start_frame", 0))
+    ref_raw_fi = int(shot.get("ref_raw_frame", shot.get("ref_frame", 0)))
+    ref_cln_fi = int(shot.get("ref_clean_frame", ref_raw_fi))
+    if ref_video:
+        rvp = Path(str(ref_video)).expanduser().resolve()
+        rvi = probe_video(rvp)
+        ref_raw = _read_single_frame_exact(rvp, rvi, max(0, ref_raw_fi - rv_start))
+        ref_cln = _read_single_frame_exact(rvp, rvi, max(0, ref_cln_fi - rv_start)) if not shot.get("ref_clean_image") else cv2.imread(str(shot["ref_clean_image"]), cv2.IMREAD_COLOR)
+    else:
+        if ref_raw_fi not in ref_cache:
+            ref_cache[ref_raw_fi] = _read_single_frame_exact(base_video, info, ref_raw_fi)
+        ref_raw = ref_cache[ref_raw_fi]
+        if shot.get("ref_clean_image"):
+            ref_cln = cv2.imread(str(shot["ref_clean_image"]), cv2.IMREAD_COLOR)
+        else:
+            if ref_cln_fi not in ref_cache:
+                ref_cache[ref_cln_fi] = _read_single_frame_exact(base_video, info, ref_cln_fi)
+            ref_cln = ref_cache[ref_cln_fi]
+    fg_box = shot.get("fg_coarse_box_px")
+    fg_u8 = None
+    if fg_box and len(fg_box) == 4:
+        fx1, fy1, fx2, fy2 = _clamp_box(fg_box, w, h)
+        fg_u8 = np.zeros((h, w), dtype=np.uint8)
+        fg_u8[fy1:fy2, fx1:fx2] = 255
+    m_full = np.zeros((h, w), dtype=np.uint8)
+    for x1, y1, x2, y2 in rois:
+        m_full[y1:y2, x1:x2] = 255
+    ex_u8 = (m_full | fg_u8) if fg_u8 is not None else m_full
+    sh_xy = shot.get("static_shift")
+    shift_after = shot.get("static_shift_after_frame")
+    fill_l = bool(shot.get("fill_left_fg", False))
+    for rel in range(rel_a, rel_b):
+        fi = span_start + rel
+        cur_sh = None
+        if sh_xy is not None:
+            if shift_after is None or fi >= int(shift_after):
+                cur_sh = (float(sh_xy[0]), float(sh_xy[1]))
+            else:
+                cur_sh = (0.0, 0.0)
+        frames[rel] = aligned_plate_composite(
+            frames[rel], ref_raw, ref_cln, m_full, fg_coarse_u8=fg_u8, ecc_exclude_u8=ex_u8,
+            diff_low=float(shot.get("diff_low", 6.0)), diff_high=float(shot.get("diff_high", 18.0)),
+            feather_px=int(shot.get("feather_px", 5)),
+            static_shift=cur_sh, fill_left_fg=fill_l,
+        )
+    return rois
+
+
+def _load_floating_stroke_mask(tmpl: np.ndarray, shot: dict[str, Any], mirrored: bool) -> np.ndarray:
+    th, tw = tmpl.shape[:2]
+    mask_path = shot.get("mask_image")
+    if mask_path:
+        raw_m = cv2.imread(str(Path(str(mask_path)).expanduser().resolve()), cv2.IMREAD_GRAYSCALE)
+        if raw_m is not None:
+            if mirrored:
+                raw_m = cv2.flip(raw_m, 1)
+            if raw_m.shape[:2] != (th, tw):
+                raw_m = cv2.resize(raw_m, (tw, th), interpolation=cv2.INTER_NEAREST)
+            return (raw_m > 127).astype(np.uint8) * 255
+    tg = cv2.cvtColor(tmpl, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    tx, ty = cv2.Sobel(tg, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(tg, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.sqrt(tx * tx + ty * ty)
+    stroke = (mag > float(np.percentile(mag, 70))).astype(np.uint8) * 255
+    return cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+
+
+def _fit_floating_coords(
+    raw_hits: list[tuple[int, int, int, float]],
+    rel_a: int,
+    rel_b: int,
+    tw: int,
+    th: int,
+    w: int,
+    h: int,
+) -> list[tuple[int, int, int]]:
+    scores = [s for _, _, _, s in raw_hits]
+    thr = max(0.25, float(np.median(scores)))
+    inliers = [h_item for h_item in raw_hits if h_item[3] >= thr]
+    if len(inliers) < 4:
+        inliers = raw_hits
+    deg = min(2, len(inliers) - 1)
+    rs = np.array([h_item[0] for h_item in inliers], dtype=np.float64)
+    xs = np.array([h_item[1] for h_item in inliers], dtype=np.float64)
+    ys = np.array([h_item[2] for h_item in inliers], dtype=np.float64)
+    fx, fy = np.polyfit(rs, xs, deg), np.polyfit(rs, ys, deg)
+    coords: list[tuple[int, int, int]] = []
+    for rel in range(rel_a, rel_b):
+        px, py = int(round(float(np.polyval(fx, rel)))), int(round(float(np.polyval(fy, rel))))
+        if 0 <= px and 0 <= py and px + tw <= w and py + th <= h:
+            coords.append((rel, px, py))
+    return coords
+
+
+def _estimate_temporal_bg(
+    frames: list[np.ndarray],
+    valid_coords: list[tuple[int, int, int]],
+    stroke: np.ndarray,
+    tw: int,
+    th: int,
+) -> tuple[list[np.ndarray], np.ndarray]:
+    """Estimate unoccluded background from distant frames in the same shot; fallback to Telea."""
+    stroke_bool = stroke > 0
+    ring = (cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0) & (~stroke_bool)
+    bgs: list[np.ndarray] = []
+    weights = np.full(len(valid_coords), 0.15, dtype=np.float32)
+    h_f, w_f = frames[0].shape[:2]
+    for idx, (rel, px, py) in enumerate(valid_coords):
+        p_crop = frames[rel][py : py + th, px : px + tw]
+        telea = cv2.inpaint(p_crop, stroke, 5, cv2.INPAINT_TELEA).astype(np.float32)
+        cands = [c for c in valid_coords if abs(c[0] - rel) >= 8]
+        cands.sort(key=lambda c: -abs(c[0] - rel))
+        cands = cands[:6]
+        if len(cands) < 2:
+            bgs.append(telea)
+            continue
+        stack = np.full((len(cands), th, tw, 3), np.nan, dtype=np.float32)
+        for ci, (r2, x2, y2) in enumerate(cands):
+            occ = np.zeros((h_f, w_f), dtype=bool)
+            occ[y2 : y2 + th, x2 : x2 + tw] = stroke_bool
+            sub_occ = occ[py : py + th, px : px + tw]
+            fr2_crop = frames[r2][py : py + th, px : px + tw].astype(np.float32)
+            stack[ci][~sub_occ] = fr2_crop[~sub_occ]
+        has_any = np.any(~np.isnan(stack[:, :, :, 0]), axis=0)
+        bg_med = telea.copy()
+        if np.any(has_any):
+            with np.errstate(all="ignore"):
+                med_vals = np.nanmedian(stack, axis=0)
+            valid_m = ~np.isnan(med_vals[:, :, 0])
+            bg_med[valid_m] = med_vals[valid_m]
+        if np.any(ring) and float(np.median(np.abs(bg_med[ring] - p_crop[ring].astype(np.float32)))) < 12.0:
+            bgs.append(bg_med)
+            weights[idx] = 1.0
+        else:
+            bgs.append(telea)
+    return bgs, weights
+
+
+def _apply_floating_unblend_shot(
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    w: int,
+    h: int,
+) -> list[tuple[int, int, int, int]]:
+    from vidclean.vfx_clean import solve_multiframe_matte, unblend_floating_patch
+
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    tmpl = cv2.imread(str(Path(str(shot["template_image"])).expanduser().resolve()), cv2.IMREAD_COLOR)
+    if tmpl is None:
+        return []
+    mirrored = str(shot.get("orientation", "normal")) == "mirrored"
+    if mirrored:
+        tmpl = cv2.flip(tmpl, 1)
+    th, tw = tmpl.shape[:2]
+    rois = _extract_shot_rois_px(shot, w, h)
+    sx1, sy1, sx2, sy2 = rois[0] if rois else (0, 0, w, h)
+    stroke = _load_floating_stroke_mask(tmpl, shot, mirrored)
+    tg = cv2.cvtColor(tmpl, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    tx, ty = cv2.Sobel(tg, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(tg, cv2.CV_32F, 0, 1, ksize=3)
+    raw_hits: list[tuple[int, int, int, float]] = []
+    min_sc = float(shot.get("min_score", 0.12))
+    for rel in range(rel_a, rel_b):
+        sub_g = cv2.cvtColor(frames[rel][sy1:sy2, sx1:sx2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if sub_g.shape[0] <= th or sub_g.shape[1] <= tw:
+            continue
+        ix, iy = cv2.Sobel(sub_g, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sub_g, cv2.CV_32F, 0, 1, ksize=3)
+        score, loc = _match_sobel_bipolar(ix, iy, tx, ty)
+        if score >= min_sc:
+            raw_hits.append((rel, sx1 + loc[0], sy1 + loc[1], float(score)))
+    if bool(shot.get("fit_trajectory", True)) and len(raw_hits) >= 6:
+        coords = _fit_floating_coords(raw_hits, rel_a, rel_b, tw, th, w, h)
+    else:
+        coords = [(r, px, py) for r, px, py, _ in raw_hits]
+    patches, valid_coords = [], []
+    for rel, px, py in coords:
+        p_crop = frames[rel][py : py + th, px : px + tw]
+        if p_crop.shape[:2] != (th, tw):
+            continue
+        valid_coords.append((rel, px, py))
+        patches.append(p_crop.astype(np.float32))
+    if len(patches) < 5:
+        return []
+    bgs, fw = _estimate_temporal_bg(frames, valid_coords, stroke, tw, th)
+    t_map, m_map = solve_multiframe_matte(np.stack(patches, axis=0), np.stack(bgs, axis=0), stroke, frame_weights=fw)
+    auto_g = bool(shot.get("auto_gain", True))
+    for rel, px, py in valid_coords:
+        frames[rel] = unblend_floating_patch(frames[rel], px, py, t_map, m_map, stroke, auto_gain=auto_g)
+    return [(sx1, sy1, sx2, sy2)]
+
+
+def _apply_face_donor_shot(
+    base_video: Path,
+    info: VideoInfo,
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+) -> list[tuple[int, int, int, int]]:
+    from vidclean.vfx_clean import extract_audio_envelope, face_donor_mouth_restore
+
+    donor_video = Path(str(shot.get("donor_video", base_video))).expanduser().resolve()
+    d_info = probe_video(donor_video)
+    d_start = int(shot.get("donor_start_frame", shot["start"]))
+    d_end = int(shot.get("donor_end_frame", shot["end"]))
+    dv_off = int(shot.get("donor_video_start_frame", 0))
+    d_off = max(0, d_start - dv_off)
+    donor_seq = read_frame_range_exact(donor_video, d_info, d_off, max(1, d_end - dv_off))
+    full_env = extract_audio_envelope(donor_video, d_info.fps, d_off + len(donor_seq))
+    audio_env = full_env[d_off : d_off + len(donor_seq)]
+    b_a = int(shot["bumper_start"]) - d_start
+    b_b = int(shot["bumper_end"]) - d_start
+    rois = _extract_shot_rois_px(shot, info.width, info.height)
+    bx1, by1, bx2, by2 = rois[0] if rois else (0, 0, info.width, info.height)
+    b_masks = {}
+    base_seq = [fr.copy() for fr in donor_seq]
+    for fi in range(max(0, b_a), min(len(donor_seq), b_b)):
+        g_fi = d_start + fi
+        rel = g_fi - span_start
+        if 0 <= rel < len(frames):
+            base_seq[fi] = frames[rel]
+        m = np.zeros((info.height, info.width), dtype=np.uint8)
+        m[by1:by2, bx1:bx2] = 255
+        b_masks[fi] = m
+    restored, _ = face_donor_mouth_restore(donor_seq, audio_env, max(0, b_a), min(len(donor_seq), b_b), b_masks, base_seq)
+    for fi in range(max(0, b_a), min(len(donor_seq), b_b)):
+        rel = (d_start + fi) - span_start
+        if 0 <= rel < len(frames):
+            frames[rel] = restored[fi]
+    return [(bx1, by1, bx2, by2)]
 
 
 def _span_spec_hash(slist: list[dict[str, Any]], extra_dilate: int, tracker: str) -> str:

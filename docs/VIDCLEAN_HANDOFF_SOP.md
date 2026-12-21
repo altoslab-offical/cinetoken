@@ -1,8 +1,21 @@
-# vidclean v3.2 交接操作手冊與防呆 SOP（Zero-Logo + 原畫質清晰）
+# vidclean v3.4 交接操作手冊與防呆 SOP（Zero-Logo + 原畫質清晰）
 
 > **適用對象**：接手本產品的工程師與其 AI Agent（Antigravity / Claude Code / Codex / Cursor）。  
-> **核心目標**：**100% 無痕看不到 Logo**、**原畫質清晰不色偏**、**單輪局部返工 15–45 秒內完成**、**預設免外部 API 金鑰（Zero-API）**。  
-> **鐵律**：**絕對不要對整部影片反覆重編碼；絕對不要跳過 `validate-plan`、`zoom_sheet` 1:1 放大審核與 `verify_fidelity` 硬關卡。**
+> **核心目標**：**100% 無痕看不到 Logo**、**原畫質清晰不色偏**、**單次 360p 掃描定位全部 5 類浮水印**、**單輪局部返工 15–45 秒內完成**、**預設免外部 API 金鑰（Zero-API）**。  
+> **鐵律**：**絕對不要對整部影片反覆重編碼；絕對不要跳過 `localize` / `validate-plan`、`zoom_sheet` 1:1 放大審核與 `verify_fidelity` + 30fps `scan-leaks` 硬關卡。**
+
+### v3.4 新增：1-Pass 預先全片定位 + 4 大零痕 VFX 引擎（2026-12）
+
+| 新能力 | 指令 / Mode | 適用場景與關鍵參數 | 實測表現（1080p 9m08s M3 16GB） |
+|---|---|---|---|
+| **1-Pass 預先定位** | `vidclean localize in.mp4 --out-dir _work/loc --json` | 單條 VideoToolbox `360p@30fps` 串流一次完成切鏡偵測、場景分群（`scene_overview.jpg`）、Apple Vision ANE 正/鏡像 OCR、梯度方向芒果比對 | **91.44s** 掃完全片 16,440+ 幀、158 鏡、16 群，零 VLM Token 消耗 |
+| **雙調和紋理修復** | `planar_biharmonic` | 平面／微漸層門板貼紙與深棕葉尖殘留；必用 `mask_mode: "planar_outlier"`（`outlier_de: 4.2` 吞掉橘色柔暈）＋ `delta_e_max` 排除異色鉸鏈＋外向羽化＋雜訊回填（取代會留方框痕的 `rect` + EMA） | 徹底消滅粉紅門方框接縫與葉尖殘留 |
+| **靜態／對齊乾淨板** | `aligned_plate` | 人物髮絲／鼻尖緊貼牆柱雕刻 Logo（避開 `516×384` 分割誤吃鼻樑）；支援 `ECC` 單應性對齊，或靜態機位 `static_shift: [dx, dy]` + `static_shift_after_frame` + `fill_left_fg: true`（`CLOSE 7×7` 不橋接芒果）＋ IQR 亮度校正 | 1px 級髮絲鼻尖保留、天然大理石紋理無痕 |
+| **多幀物理反解 Unblend** | `floating_unblend` | 純線性半透明／紅色／鏡像浮水印；Huber IRLS（`T ∈ [0.45, 1.02]`）＋ 同鏡頭時域無遮擋背景估計（`_estimate_temporal_bg`）＋ `mask_image` / `fit_trajectory` | 合成紅字壓粉底 PSNR `> 35 dB`（動態紋理混合浮水印改用 `floating_sweep`） |
+| **同鏡嘴型移植** | `face_donor` | 置中不透明大插播蓋住說話嘴部／下巴；`bumper.py` 已升為 `max_side=576` 保原比例＋取消週期過濾；搭配 Vision 五官定位（含 `base_frames` 回退）＋ AAC 音量 Viterbi DP（已修 `audio_env` 偏移切片）＋ 4 層 Laplacian 金字塔融合 | `f=12696..12718` 糊臉救回銳利牙齒、唇紋與鎖骨 |
+| **高解析 Stride-1 浮動清除** | `floating_sweep` | 含動態散景紋理／移動門鉸後方的鏡像浮動浮水印；新增 `mask_image`、`fit_trajectory: true`（二次多項式平滑軌跡）、`pp_max_side: 480..576`（16GB M3 安全上限；寬高比偏高之長段建議 `<= 480`，勿用 `768` 避免 `sparse_transformer` OOM） | 黃銅門鉸＋紅字殘影徹底清除、無半月邊 |
+
+> **重要防呆**：`patch_layer.py` `solid_lama` 已將舊版無條件 `0.45 * prev_ema` 改為預設關閉（`temporal_ema: false`），避免移動表面拖出鬼影；單一 MPS 進程同時執行，16GB Apple Silicon 建議 `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.65` 且 `pp_max_side <= 576`（40f+ 高長寬比區域用 `480`）。
 
 ---
 
