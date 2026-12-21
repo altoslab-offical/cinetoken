@@ -10,7 +10,7 @@ from ocrmac import ocrmac
 from PIL import Image
 
 BRAND_RE = re.compile(
-    r"(黄果|黃果|果黄|果黃|短剧|短劇|剧短|劇短|huang|guoai|hgai|gnauh|iaoug|\.com|moo\.|\.c0m|ruang|wangg|unngg|qvoa|gvoa|voal|uoal|pood\.|huangp|duangg|tuangg)",
+    r"(黄果|黃果|果黄|果黃|短剧|短劇|剧短|劇短|漫剧|漫劇|huang|guoai|guoac|hgai|hgac|gnauh|iaoug|永久域名|中转域名|免翻墙|免翻墻|ac\.net|\.com|moo\.|\.c0m|ruang|wangg|unngg|qvoa|gvoa|voal|uoal|pood\.|huangp|duangg|tuangg)",
     re.I,
 )
 PARTIAL_BRAND_RE = re.compile(r"(hua|guo|uang|guoa|gvoa|qvoa|黄果|黃果|短剧|短劇|短副|短剭|短緊|短即|短)", re.I)

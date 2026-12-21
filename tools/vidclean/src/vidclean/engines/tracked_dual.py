@@ -2526,8 +2526,12 @@ def run_tracked_dual(
                             max_w=384,
                             max_h=176,
                             scale=0.65,
-                            base_step=2,
-                            max_kf_chunk=20,
+                            base_step=1,
+                            max_kf_chunk=16,
+                            raft_iters=2,
+                            neighbor_len=5,
+                            neighbor_stride=6,
+                            ref_stride=10,
                         )
                     for pos_i, (i, rep, m_u8, pc) in enumerate(zip(ext_run, rep_crops, pp_masks, prot_crops)):
                         if not np.any(m_u8):

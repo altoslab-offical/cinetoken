@@ -17,6 +17,16 @@
 
 > **重要防呆**：`patch_layer.py` `solid_lama` 已將舊版無條件 `0.45 * prev_ema` 改為預設關閉（`temporal_ema: false`），避免移動表面拖出鬼影；單一 MPS 進程同時執行，16GB Apple Silicon 建議 `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.65` 且 `pp_max_side <= 576`（40f+ 高長寬比區域用 `480`）。
 
+### v3.4.3 流暢度優先升級 + 黃果漫劇膠囊引擎 + 原生影片 QA（2026-12）
+
+| 升級項目 | 修改模組 | 核心根因與防呆解法 | 實測數據 |
+|---|---|---|---|
+| **全面禁用 `stride=2` 奇偶脈動** | `bumper.py`、`tracked_dual.py`、`patch_layer.py` | 舊版 `use_stride2` / `base_step=2` 交替 ProPainter 與 DIS 光流內插，在皮膚與蕾絲造成 15Hz 閃動 → 全改 **`stride=1`**（`bumper.py` `max_side=480`、`pad_pre=45`；`tracked_dual.py` `raft_iters=2, neighbor_len=5, neighbor_stride=6, ref_stride=10`） | `unittest 41/41 OK`、`pytest 4/4` |
+| **免綠葉純黃閃動球清除** | `bumper.py` `temporal_popin_orb_mask` | 2–3 幀純黃色彈跳圓點沒有綠葉像素，舊版 `yg_bouncing_mango_mask`（`green < 8` 直接 return）與窄窗 `entry_swirls` 雙雙漏網 → 新增同鏡頭時域突出偵測（`k=3,6`，無綠葉需求），連跑 2 pass，並強化單/雙次插播 `calibrate_bumper_masks_single` | 合成 2f 純黃球（0 綠像素）精準清除、靜態黃色道具 0 誤傷 |
+| **30fps 閃爍＋純黃彈出自動閘門** | `patch_layer.py` `scan_video_leaks` | 在既有 `320×180` FFmpeg pipe（零額外解碼成本）用 5 幀環形緩衝（`k=1,2`）同時計算 `flicker_spans` 與 `yellow_popin_spans`（排除字幕帶 `y>=0.80*h`），自動輸出最差峰值到 `leaks_proof.jpg` | `18149` 9.76s 掃完全片 4,196 幀 |
+| **黃果漫劇膠囊浮水印引擎** | `engines/pill_dual.py`（自動 fallback）＋ `brand_ocr.py` | `黄果漫剧`（`huangguoac.com`/`hgac13.com`）採交替角落橫幅＋深色圓角膠囊浮動條，`tracked_dual` 大圖 OCR 會失敗 → 新增 `pill_dual.py`（`craft_score: 100 / 0 warnings`）：同鏡頭無遮擋像素移植＋自適應關鍵幀滿解析度 LaMa、**`-fps_mode passthrough`** 杜絕 `lag=1` 邊界 1 幀漏閃、`m_f`（遮罩內 1.0 無 4% 滲色）、`y>=0.82*h` 白字＋黑邊字幕保護遮罩 | **`18149`（`1280×720` 24fps、`171.71s` / `4,121` 幀）**：鎖定率 **`99.7%`**、`48.10 dB PSNR / 0.9921 SSIM / 0.20 BGR drift`、**`0` 品牌 OCR hit / `0` 邊界漏閃**（`f=1312` icon_hit 為 KTV 霓虹誤報）；比全 ProPainter 版（55m+ 未完）快上 ~4× |
+| **原生動態影片 QA（取代只看靜態拼圖）** | 人工／Agent 驗收流程 | 靜態 Contact Sheet 難抓瞬閃與字幕微抹 → 交片前必直接切出實際 `.mp4` 片段（開局、L/R 切換、字幕重疊、尾段＋`0.4×` 慢動作精華）以影片視覺檢查；選配 `gemini-api decide -m gemini-decision-2` 逐 15 秒段輸出 `watermark_visible` / `flicker_or_artifact` 校準機率（`$0.10/1M input`、`0 output tokens`，需先執行 `gemini-api auth login` 啟用 `generativelanguage.googleapis.com` 權限） | `18149` 抓出 `lag=1` 邊界 5 單幀、字幕重疊 719 幀與 `171.7s` 後外插真人廣告 |
+
 ---
 
 ## 1. 交接開箱 5 分鐘驗收（Day-1 Smoke Test）

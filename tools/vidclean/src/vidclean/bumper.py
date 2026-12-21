@@ -345,22 +345,65 @@ def calibrate_bumper_masks_single(
     frames: list[np.ndarray],
     roi: tuple[int, int, int, int],
 ) -> list[np.ndarray]:
-    """Fallback mask calibration for 1-2 occurrences using tight HSV yellow+green+adjacent-white silhouette."""
+    """Fallback mask calibration for 1-2 occurrences using HSV yellow+green+adjacent bumper silhouette."""
     bx1, by1, bx2, by2 = roi
     k15 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    k17 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
     k25 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
-    masks: list[np.ndarray] = []
-    for fr in frames:
-        crop = fr[by1:by2, bx1:bx2]
+    k29 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29))
+    crops = [fr[by1:by2, bx1:bx2] for fr in frames]
+    yg_raw: list[np.ndarray] = []
+    clean_idxs: list[int] = []
+    for i, crop in enumerate(crops):
         yg = _remove_small_cc(_yg_mask(crop, s_y=165, v_y=175, s_g=125, v_g=105), 35)
-        if not np.any(yg):
+        bm = yg_bouncing_mango_mask(crop, dilate_px=3)
+        comb = np.maximum(yg, bm)
+        yg_raw.append(comb)
+        if not np.any(comb):
+            clean_idxs.append(i)
+
+    seg_of = [0] * len(frames)
+    for seg_i, (sa, sb) in enumerate(_split_same_shot(frames)):
+        for i in range(sa, sb):
+            seg_of[i] = seg_i
+
+    masks: list[np.ndarray] = []
+    for i, (crop, yg) in enumerate(zip(crops, yg_raw)):
+        yc = int(cv2.countNonZero(yg))
+        if yc == 0:
             masks.append(np.zeros(crop.shape[:2], dtype=np.uint8))
             continue
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        white = ((hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 210)).astype(np.uint8) * 255
-        near = cv2.dilate(yg, k25)
-        m = np.maximum(yg, _remove_small_cc(cv2.bitwise_and(white, near), 20))
-        masks.append(cv2.dilate(m, k15))
+        hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        white = ((ss < 55) & (vv > 210)).astype(np.uint8) * 255
+        if yc >= 200:
+            bumper_cand = (
+                ((ss < 65) & (vv > 180))
+                | ((hh >= 12) & (hh <= 42) & (ss >= 80) & (vv >= 105))
+                | ((ss < 70) & (vv < 95))
+            ).astype(np.uint8) * 255
+            same_clean = [ci for ci in clean_idxs if seg_of[ci] == seg_of[i]]
+            used_temp = False
+            if same_clean:
+                ref_i = min(same_clean, key=lambda ci: abs(ci - i))
+                diff_f = np.mean(np.abs(crop.astype(np.float32) - crops[ref_i].astype(np.float32)), axis=2)
+                if float(np.mean(diff_f)) < 16.0:
+                    extra = np.where((bumper_cand > 0) & (diff_f >= 14.0), 255, 0).astype(np.uint8)
+                    extra = _remove_small_cc(extra, 20)
+                    near = cv2.dilate(yg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (65, 65)))
+                    m = np.maximum(yg, cv2.bitwise_and(extra, near))
+                    used_temp = True
+            if not used_temp:
+                near = cv2.dilate(yg, k29)
+                m = np.maximum(yg, _remove_small_cc(cv2.bitwise_and(bumper_cand, near), 20))
+            area_m = int(cv2.countNonZero(m))
+            if 0 < area_m < 25000:
+                m = _fill_holes(m)
+            masks.append(cv2.dilate(m, k17))
+        else:
+            near = cv2.dilate(yg, k25)
+            m = np.maximum(yg, _remove_small_cc(cv2.bitwise_and(white, near), 20))
+            masks.append(cv2.dilate(m, k15))
     return masks
 
 
@@ -389,7 +432,7 @@ def _inpaint_window_outside_in(
 ) -> None:
     bx1, by1, bx2, by2 = roi
     bw, bh = bx2 - bx1, by2 - by1
-    sc = min(1.0, 576.0 / float(max(bw, bh, 1)))
+    sc = min(1.0, 480.0 / float(max(bw, bh, 1)))
     dw = max(128, int(round(bw * sc / 8.0)) * 8)
     dh = max(128, int(round(bh * sc / 8.0)) * 8)
     k11 = (11, 11)
@@ -401,7 +444,7 @@ def _inpaint_window_outside_in(
         sub_masked = [i - sa for i in range(sa, sb) if np.any(ms_work[i])]
         if not sub_masked or (sb - sa) < 2:
             continue
-        use_stride2 = len(sub_masked) > 8
+        use_stride2 = False
         for c0, c1 in plan_outside_in_chunks(sub_masked, sb - sa, max_chunk=max_chunk):
             i0, i1 = sa + c0, sa + c1
             c_len = i1 - i0
@@ -507,6 +550,74 @@ def yg_bouncing_mango_mask(
     if max_area_px > 0 and int(cv2.countNonZero(md)) > max_area_px:
         return np.zeros((ch, cw), dtype=np.uint8)
     return md
+
+
+def temporal_popin_orb_mask(
+    frames: list[np.ndarray],
+    roi: tuple[int, int, int, int],
+    *,
+    k_seps: tuple[int, ...] = (3, 6),
+    diff_thresh: float = 18.0,
+    bg_stable_thresh: float = 18.0,
+    dilate_px: int = 21,
+    max_area_px: int = 45000,
+) -> list[np.ndarray]:
+    """Detect transient pure-yellow orbs (0 green pixels required) and bright flashes via temporal pop-in excess."""
+    n = len(frames)
+    bx1, by1, bx2, by2 = roi
+    bw, bh = bx2 - bx1, by2 - by1
+    out: list[np.ndarray] = [np.zeros((bh, bw), dtype=np.uint8) for _ in range(n)]
+    if n < 3 or bw <= 0 or bh <= 0:
+        return out
+    crops_f = [fr[by1:by2, bx1:bx2].astype(np.float32) for fr in frames]
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    dk = max(3, dilate_px | 1)
+    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dk, dk))
+
+    for sa, sb in _split_same_shot(frames):
+        if sb - sa < 3:
+            continue
+        for i in range(sa, sb):
+            c = crops_f[i]
+            best_pop = np.zeros((bh, bw), dtype=np.float32)
+            has_ref = False
+            for k in k_seps:
+                if i - k < sa or i + k >= sb:
+                    continue
+                p = crops_f[i - k]
+                n_fr = crops_f[i + k]
+                bg_diff = np.mean(np.abs(n_fr - p), axis=2)
+                if float(np.mean(bg_diff)) >= 15.0:
+                    continue
+                has_ref = True
+                pop = np.maximum(0.0, np.mean(np.abs(c - 0.5 * (p + n_fr)), axis=2) - 0.80 * bg_diff)
+                best_pop = np.maximum(best_pop, np.where(bg_diff < bg_stable_thresh, pop, 0.0))
+            if not has_ref:
+                continue
+            hsv = cv2.cvtColor(frames[i][by1:by2, bx1:bx2], cv2.COLOR_BGR2HSV)
+            hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+            warm = (hh >= 12) & (hh <= 42) & (ss >= 95) & (vv >= 105)
+            bright = (ss <= 65) & (vv >= 165) & (best_pop >= diff_thresh + 6.0)
+            cand = ((warm & (best_pop >= diff_thresh)) | bright).astype(np.uint8) * 255
+            cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, k_open)
+            if not np.any(cand):
+                continue
+            n_lbl, lbl_map, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+            kept = np.zeros((bh, bw), dtype=np.uint8)
+            for lb in range(1, n_lbl):
+                area = int(stats[lb, cv2.CC_STAT_AREA])
+                cw_c = max(1, int(stats[lb, cv2.CC_STAT_WIDTH]))
+                ch_c = max(1, int(stats[lb, cv2.CC_STAT_HEIGHT]))
+                aspect = max(cw_c, ch_c) / float(min(cw_c, ch_c))
+                if 45 <= area <= 22000 and aspect <= 4.5:
+                    kept[lbl_map == lb] = 255
+            if not np.any(kept):
+                continue
+            md = cv2.dilate(kept, k_dil)
+            if max_area_px > 0 and int(cv2.countNonZero(md)) > max_area_px:
+                continue
+            out[i] = md
+    return out
 
 
 def clean_bumper_entry_swirls(
@@ -626,7 +737,7 @@ def remove_center_bumpers(
     print(f"[vidclean:bumper] Detected {len(windows)} center bumper window(s) ({len(active_wins)} active): {active_wins[:6]}")
 
     cap_c = cv2.VideoCapture(str(clean_path))
-    pad_pre = 45 if len(windows) >= 2 else 24
+    pad_pre = 45
     all_padded = [(max(0, a - pad_pre), min(total - 1, b + 24)) for a, b in windows]
     active_padded = [(max(0, a - pad_pre), min(total - 1, b + 24)) for a, b in active_wins]
     raw_by_occ: list[dict[int, np.ndarray]] = []
@@ -695,6 +806,10 @@ def remove_center_bumpers(
                 masks.append(base_m)
         else:
             masks = calibrate_bumper_masks_single(frames, roi)
+        pop1 = temporal_popin_orb_mask(frames, roi)
+        for idx_p in range(len(masks)):
+            if np.any(pop1[idx_p]):
+                masks[idx_p] = np.maximum(masks[idx_p], pop1[idx_p])
         swirl_touched: set[int] = set()
         if len(frames) == 1 and np.any(masks[0]):
             fallback_single.append((fids[0], masks[0]))
@@ -709,6 +824,12 @@ def remove_center_bumpers(
                     start_off=sw_start, end_off=sw_end, dilate_px=21,
                     touched_out=swirl_touched,
                 )
+            pop2 = temporal_popin_orb_mask(frames, roi)
+            if any(np.any(m) for m in pop2):
+                _inpaint_window_outside_in(pp, frames, pop2, roi)
+                for idx_p, mp in enumerate(pop2):
+                    if np.any(mp):
+                        swirl_touched.add(idx_p)
         for idx_in_win, (fid, fr, m) in enumerate(zip(fids, frames, masks)):
             if np.any(m) or idx_in_win in swirl_touched:
                 patched[fid] = fr

@@ -139,6 +139,88 @@ class TestV34ZeroTrace(unittest.TestCase):
             self.assertTrue(any(sp["start"] <= 16 <= sp["end"] for sp in rep["yg_spans"]), f"Expected 3f mango hit: {rep}")
             self.assertTrue(Path(rep["scene_overview"]).exists())
 
+    def test_temporal_popin_orb_mask_catches_pure_yellow_zero_green_and_ignores_static(self) -> None:
+        from vidclean.bumper import temporal_popin_orb_mask
+
+        frames = []
+        for i in range(16):
+            fr = np.full((180, 320, 3), (45, 50, 60), dtype=np.uint8)
+            # Static yellow prop on the left (must NEVER be masked)
+            cv2.circle(fr, (52, 90), 16, (0, 225, 250), -1)
+            if i in (7, 8):
+                # 2-frame pure-yellow bouncing orb in center (0 green pixels!)
+                cv2.circle(fr, (190, 90), 14, (0, 230, 255), -1)
+            frames.append(fr)
+        masks = temporal_popin_orb_mask(frames, (0, 0, 320, 180))
+        self.assertGreater(int(np.count_nonzero(masks[7][:, 140:])), 100)
+        self.assertGreater(int(np.count_nonzero(masks[8][:, 140:])), 100)
+        self.assertEqual(int(np.count_nonzero(masks[7][:, :110])), 0)
+        self.assertEqual(int(np.count_nonzero(masks[8][:, :110])), 0)
+        self.assertEqual(int(np.count_nonzero(masks[2])), 0)
+
+    def test_scan_video_leaks_catches_flicker_and_yellow_popin(self) -> None:
+        from vidclean.patch_layer import scan_video_leaks
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            frames = []
+            for i in range(30):
+                fr = np.full((180, 320, 3), (42, 46, 54), dtype=np.uint8)
+                if i in (14, 15):
+                    cv2.circle(fr, (160, 75), 14, (0, 230, 255), -1)
+                frames.append(fr)
+            vid = _write_test_mp4(root / "flk.mp4", frames, fps=30)
+            rep = scan_video_leaks(vid, root / "leaks")
+            self.assertTrue(any(sp["start"] <= 14 and sp["end"] >= 15 for sp in rep["yellow_popin_spans"]), f"Expected yellow pop-in span: {rep}")
+            self.assertTrue(any(sp["start"] <= 15 and sp["end"] >= 14 for sp in rep["flicker_spans"]), f"Expected flicker span: {rep}")
+            self.assertTrue(rep["proof_sheet"] and Path(rep["proof_sheet"]).exists())
+
+    def test_brand_ocr_recognizes_manju_and_capsule_mask(self) -> None:
+        from vidclean.brand_ocr import is_brand
+        from vidclean.engines.pill_dual import _build_capsule_mask, _merge_row_ocr_boxes
+
+        self.assertTrue(is_brand("黄果漫剧"))
+        self.assertTrue(is_brand("永久域名 huangguoac.com"))
+        self.assertTrue(is_brand("最新中转域名 hgac13.com"))
+        hits = [
+            ("黄果漫剧", 0.99, (148, 16, 316, 66)),
+            ("永久域名", 0.95, (612, 162, 708, 190)),
+            ("huangguoac.com", 0.95, (720, 162, 934, 190)),
+        ]
+        merged = _merge_row_ocr_boxes(hits, min_y=100)
+        self.assertEqual(merged, [(612, 162, 934, 190)])
+        cap = _build_capsule_mask(360, 50)
+        self.assertEqual(cap.shape, (50, 360))
+        self.assertEqual(int(cap[0, 0]), 0)
+        self.assertEqual(int(cap[25, 180]), 255)
+
+    def test_pill_static_detector_and_exact_donor_plate(self) -> None:
+        from vidclean.engines.pill_dual import _inpaint_static_pill_hybrid, _is_roi_static
+
+        h, w = 96, 160
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        bg = np.stack([55.0 + 0.3 * xx, 80.0 + 0.4 * yy, 130.0 + 0.1 * xx], axis=2).astype(np.uint8)
+        crops: list[np.ndarray] = []
+        masks: list[np.ndarray] = []
+        for i in range(16):
+            fr = bg.copy()
+            m = np.zeros((h, w), dtype=np.uint8)
+            y0 = 10 + i * 4
+            m[y0 : y0 + 18, 40:120] = 255
+            fr[m > 0] = (15, 220, 240)
+            crops.append(fr)
+            masks.append(m)
+        is_stat, border = _is_roi_static(crops, masks)
+        self.assertTrue(is_stat)
+        out = _inpaint_static_pill_hybrid(None, crops, masks, border)
+        mae = float(np.mean(np.abs(out[0][masks[0] > 0].astype(np.float32) - bg[masks[0] > 0].astype(np.float32))))
+        self.assertLess(mae, 1.0, f"Expected Tier-1 exact donor MAE < 1.0, got {mae:.3f}")
+
+        # Panning clip must NOT classify as static
+        pan_crops = [np.roll(bg, i * 4, axis=1) for i in range(16)]
+        pan_stat, _ = _is_roi_static(pan_crops, masks)
+        self.assertFalse(pan_stat)
+
 
 if __name__ == "__main__":
     unittest.main()

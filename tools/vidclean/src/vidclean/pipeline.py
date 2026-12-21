@@ -190,7 +190,24 @@ def _run_dual_branch(
     brand_desc: str | None = None,
     skip_heuristic_props: bool = False,
 ) -> tuple[str, dict, dict | None]:
-    sprites, traj = calibrate_and_track(src, info, banners, work_dir=work_dir)
+    try:
+        sprites, traj = calibrate_and_track(src, info, banners, work_dir=work_dir)
+    except RuntimeError as exc:
+        if "Both sides failed sprite OCR brand check" not in str(exc):
+            raise
+        from vidclean.engines.pill_dual import run_pill_dual
+
+        print("[vidclean:dual] Falling back to compact floating-pill engine (pill_dual) ...")
+        run_pill_dual(
+            src,
+            dst,
+            info,
+            work_dir,
+            hw=hw,
+            start_time=start_time,
+            duration_limit=duration_limit,
+        )
+        return "pill_inpaint", {}, None
     max_alpha = max((float(sp.alpha.max()) for sp in sprites.values()), default=0.0)
     logo_mode = choose_dual_logo_mode(max_alpha, quality=quality)
     traj_cache = work_dir / f"{src.stem}_traj.npz"

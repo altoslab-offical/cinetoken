@@ -967,7 +967,7 @@ def _inpaint_floating_subrun(
             else:
                 preds = pp.inpaint_clip(crops, masks, neighbor_stride=6, ref_stride=10)
         else:
-            preds = propainter_adaptive_clip(pp, crops, masks, max_w=448, max_h=240, scale=0.75, base_step=2, max_kf_chunk=20)
+            preds = propainter_adaptive_clip(pp, crops, masks, max_w=448, max_h=240, scale=0.75, base_step=1, max_kf_chunk=16)
     elif lama is not None:
         preds = lama.inpaint_batch(crops, masks, max_subbatch=4)
     else:
@@ -1942,14 +1942,56 @@ def finalize_video(
     }
 
 
+def _coalesce_scalar_hits(
+    hits: list[dict[str, Any]],
+    *,
+    gap: int = 4,
+    min_len_or_peak: tuple[int, float, float] | None = None,
+) -> list[dict[str, Any]]:
+    spans: list[dict[str, Any]] = []
+    for h in hits:
+        f = int(h["frame"])
+        sc = float(h["score"])
+        if spans and f - int(spans[-1]["end"]) <= gap:
+            sp = spans[-1]
+            sp["end"] = f
+            sp["count"] = int(sp["count"]) + 1
+            if sc > float(sp["peak_score"]):
+                sp["peak_score"] = round(sc, 2)
+                sp["peak_frame"] = f
+                if "x" in h:
+                    sp["x"], sp["y"] = int(h["x"]), int(h["y"])
+        else:
+            item: dict[str, Any] = {
+                "start": f,
+                "end": f,
+                "peak_frame": f,
+                "peak_score": round(sc, 2),
+                "count": 1,
+            }
+            if "x" in h:
+                item["x"], item["y"] = int(h["x"]), int(h["y"])
+            spans.append(item)
+    if min_len_or_peak is None:
+        return spans
+    min_len, min_sc, solo_peak = min_len_or_peak
+    return [
+        sp for sp in spans
+        if ((int(sp["end"]) - int(sp["start"]) + 1 >= min_len) and float(sp["peak_score"]) >= min_sc)
+        or float(sp["peak_score"]) >= solo_peak
+    ]
+
+
 def _scan_yg_all_frames(
     video_path: Path,
     *,
     yg_min_yellow: int = 8,
     yg_min_green: int = 2,
     prox_near: int = 6,
-) -> tuple[int, list[dict[str, Any]], list[int]]:
-    """Fast 30fps every-frame scan at 320x180 for adjacent yellow+green clusters & top corner leaks."""
+) -> tuple[int, list[dict[str, Any]], list[int], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fast 30fps every-frame scan at 320x180 for YG clusters, corner leaks, flicker, and pure-yellow pop-ins."""
+    from collections import deque
+
     tw, th = 320, 180
     cmd = [
         "ffmpeg", "-v", "error", "-i", str(video_path),
@@ -1961,6 +2003,7 @@ def _scan_yg_all_frames(
     fb = tw * th * 3
     k_near = np.ones((15, 15), np.uint8)
     y_bot = int(th * 0.84)
+    y_flk = int(th * 0.80)
     c_top = max(1, int(th * 0.14))
     c_l, c_r = int(tw * 0.28), int(tw * 0.72)
 
@@ -1968,6 +2011,36 @@ def _scan_yg_all_frames(
     spans: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
     corner_frames: list[int] = []
+    flk_hits_by_f: dict[int, dict[str, Any]] = {}
+    ypop_hits_by_f: dict[int, dict[str, Any]] = {}
+    ring_f: deque[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = deque(maxlen=5)
+
+    def _eval_triplet(
+        p_item: tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        m_item: tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        n_item: tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> None:
+        _, p_arr, _, _, _ = p_item
+        mid, m_arr, m_h, m_s, m_v = m_item
+        _, n_arr, _, _, _ = n_item
+        bg_diff = np.mean(np.abs(n_arr - p_arr), axis=2)
+        if float(np.mean(bg_diff)) >= 12.0:
+            return
+        excess = np.maximum(0.0, np.mean(np.abs(m_arr - 0.5 * (p_arr + n_arr)), axis=2) - 0.85 * bg_diff - 3.0)
+        box = cv2.boxFilter(excess, -1, (12, 12))
+        max_box = float(box.max())
+        if max_box >= 14.0:
+            py, px = np.unravel_index(int(np.argmax(box)), box.shape)
+            prev_h = flk_hits_by_f.get(mid)
+            if prev_h is None or max_box > float(prev_h["score"]):
+                flk_hits_by_f[mid] = {"frame": mid, "score": max_box, "x": int(px), "y": int(py)}
+        ypop = (m_h >= 12) & (m_h <= 42) & (m_s >= 110) & (m_v >= 120) & (excess >= 12.0) & (bg_diff < 18.0)
+        ycnt = int(ypop.sum())
+        if ycnt >= 10:
+            prev_y = ypop_hits_by_f.get(mid)
+            if prev_y is None or ycnt > int(prev_y["score"]):
+                ypop_hits_by_f[mid] = {"frame": mid, "score": float(ycnt)}
+
     while True:
         buf = proc.stdout.read(fb)
         if len(buf) < fb:
@@ -2002,12 +2075,28 @@ def _scan_yg_all_frames(
         elif cur is not None:
             spans.append(cur)
             cur = None
+
+        ring_f.append((idx, fr[:y_flk, :].astype(np.float32), hh[:y_flk, :].copy(), ss[:y_flk, :].copy(), vv[:y_flk, :].copy()))
+        if len(ring_f) >= 3:
+            _eval_triplet(ring_f[-3], ring_f[-2], ring_f[-1])
+        if len(ring_f) >= 5:
+            # k=2 detects 2-3 frame pure-yellow orbs / flashes that cancel out at k=1
+            _eval_triplet(ring_f[-5], ring_f[-3], ring_f[-1])
         idx += 1
     if cur is not None:
         spans.append(cur)
     proc.stdout.close()
     proc.wait()
-    return idx, spans, corner_frames
+    flicker_spans = _coalesce_scalar_hits(
+        [flk_hits_by_f[k] for k in sorted(flk_hits_by_f)],
+        gap=4,
+        min_len_or_peak=(2, 14.0, 22.0),
+    )
+    yellow_popin_spans = _coalesce_scalar_hits(
+        [ypop_hits_by_f[k] for k in sorted(ypop_hits_by_f)],
+        gap=4,
+    )
+    return idx, spans, corner_frames, flicker_spans, yellow_popin_spans
 
 
 def _scan_floating_bipolar(
@@ -2111,7 +2200,7 @@ def scan_video_leaks(
     odir = out_dir.expanduser().resolve()
     odir.mkdir(parents=True, exist_ok=True)
     info = probe_video(src)
-    n_scanned, yg_spans, corner_frames = _scan_yg_all_frames(
+    n_scanned, yg_spans, corner_frames, flicker_spans, yellow_popin_spans = _scan_yg_all_frames(
         src, yg_min_yellow=yg_min_yellow, yg_min_green=yg_min_green,
     )
     floating_spans = (
@@ -2124,6 +2213,10 @@ def scan_video_leaks(
         proof_items.append((f"YG f={sp['start']}..{sp['end']} (pk={sp['peak_frame']})", int(sp["peak_frame"])))
     for sp in floating_spans:
         proof_items.append((f"FL-{sp['orientation'][0].upper()} f={sp['start']}..{sp['end']} r={sp['peak_score']}", int(sp["peak_frame"])))
+    for sp in sorted(yellow_popin_spans, key=lambda s: float(s["peak_score"]), reverse=True)[:8]:
+        proof_items.append((f"YPOP f={sp['start']}..{sp['end']} px={int(sp['peak_score'])}", int(sp["peak_frame"])))
+    for sp in sorted(flicker_spans, key=lambda s: float(s["peak_score"]), reverse=True)[:8]:
+        proof_items.append((f"FLK f={sp['start']}..{sp['end']} pk={sp['peak_score']}", int(sp["peak_frame"])))
     proof_path = odir / "leaks_proof.jpg"
     if proof_items:
         fidxs = sorted({fi for _, fi in proof_items})
@@ -2145,6 +2238,8 @@ def scan_video_leaks(
         "yg_spans": yg_spans,
         "corner_frames": corner_frames,
         "floating_spans": floating_spans,
+        "flicker_spans": flicker_spans,
+        "yellow_popin_spans": yellow_popin_spans,
         "proof_sheet": str(proof_path) if proof_path.exists() else None,
         "elapsed_s": round(time.time() - t0, 2),
     }
