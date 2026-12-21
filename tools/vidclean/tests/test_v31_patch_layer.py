@@ -349,6 +349,69 @@ class TestV31PatchLayer(unittest.TestCase):
             self.assertEqual(rep["yg_spans"][0]["peak_frame"], 5)
             self.assertTrue(any(sp["start"] <= 12 <= sp["end"] for sp in rep["floating_spans"]))
 
+    def test_flow_interp_smooths_moving_square(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            frames = []
+            for i in range(12):
+                fr = np.full((120, 160, 3), 30, dtype=np.uint8)
+                x = 20 + i * 4
+                cv2.rectangle(fr, (x, 40), (x + 24, 64), (200, 180, 160), -1)
+                if 4 <= i < 8:
+                    # Inject bright yellow corruption over the frame
+                    fr[20:100, 10:150] = (0, 240, 255)
+                frames.append(fr)
+            base = _write_bt709_video(root / "mv.mp4", frames, fps=15)
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({
+                "shots": [{"id": "fi", "mode": "flow_interp", "start": 4, "end": 8}]
+            }), encoding="utf-8")
+            pdir = root / "patches"
+            res = render_patches(base, plan, pdir)
+            self.assertEqual(res["spans_rendered"], 1)
+            out_frames = []
+            cap = cv2.VideoCapture(str(Path(pdir) / "chunks" / "span_000004_000008.mp4"))
+            while True:
+                ok, im = cap.read()
+                if not ok:
+                    break
+                out_frames.append(im)
+            cap.release()
+            self.assertEqual(len(out_frames), 4)
+            # Corrupted yellow slab must be completely gone on middle interpolated frame
+            self.assertLess(float(np.mean(out_frames[2][:, :, 2])), 90.0)
+
+    def test_ref_transplant_with_ref_video_and_fg_protect_person(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_frames = [np.full((120, 160, 3), 60, dtype=np.uint8) for _ in range(12)]
+            ref_frames = [np.full((120, 160, 3), 180, dtype=np.uint8) for _ in range(12)]
+            base = _write_bt709_video(root / "base.mp4", base_frames, fps=15)
+            refv = _write_bt709_video(root / "ref.mp4", ref_frames, fps=15)
+            fake_pm = np.zeros((120, 160), dtype=np.uint8)
+            fake_pm[30:90, 40:80] = 255
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({
+                "shots": [{
+                    "id": "rt_rv", "mode": "ref_transplant", "start": 2, "end": 6,
+                    "roi_px": [20, 20, 120, 100], "ref_video": str(refv),
+                    "ref_frame_mode": "same_index", "blend_mode": "full_roi",
+                    "fg_protect": "person", "feather_px": 3,
+                }]
+            }), encoding="utf-8")
+            pdir = root / "patches"
+            with patch("vidclean.patch_layer._compute_shot_person_masks", return_value=[fake_pm] * 4):
+                render_patches(base, plan, pdir)
+            cap = cv2.VideoCapture(str(Path(pdir) / "chunks" / "span_000002_000006.mp4"))
+            ok, im = cap.read()
+            cap.release()
+            self.assertTrue(ok)
+            # Protected person region stays near 60; background region becomes near 180
+            self.assertLess(float(np.mean(im[50:70, 50:70])), 85.0)
+            self.assertGreater(float(np.mean(im[50:70, 95:110])), 155.0)
+
 
 if __name__ == "__main__":
     unittest.main()

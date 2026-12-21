@@ -43,6 +43,7 @@ from vidclean.prop_clean import (
     _inpaint_sam2_masks,
     _stream_replace_prop_chunks,
     _write_shot_chunk,
+    get_person_mask,
 )
 from vidclean.sam2_tracker import _strict_non_pink_hand_mask, track_detections_sam2
 from vidclean.vlm_detect import build_contact_sheet
@@ -150,6 +151,7 @@ _VALID_PATCH_MODES = {
     "bumper_propainter",
     "bouncing_mango",
     "floating_sweep",
+    "flow_interp",
 }
 
 
@@ -245,11 +247,18 @@ def validate_edit_plan(plan: dict[str, Any], w: int, h: int, total_frames: int) 
             if not rois:
                 errs.append(f"shot[{idx}] ({sid}): mode=ref_transplant requires roi_px or roi_2d")
             ref_img = shot.get("ref_image")
+            ref_vid = shot.get("ref_video")
             if ref_img:
                 if not Path(str(ref_img)).expanduser().exists():
                     errs.append(f"shot[{idx}] ({sid}): ref_image not found: {ref_img}")
+            elif ref_vid:
+                if not Path(str(ref_vid)).expanduser().exists():
+                    errs.append(f"shot[{idx}] ({sid}): ref_video not found: {ref_vid}")
             elif "ref_frame" not in shot or not (0 <= int(shot["ref_frame"]) < max(1, total_frames)):
-                errs.append(f"shot[{idx}] ({sid}): ref_transplant requires valid ref_frame or existing ref_image")
+                errs.append(f"shot[{idx}] ({sid}): ref_transplant requires valid ref_frame, existing ref_image, or existing ref_video")
+        elif mode == "flow_interp":
+            if start <= 0 or (total_frames > 0 and end >= total_frames):
+                errs.append(f"shot[{idx}] ({sid}): mode=flow_interp requires 1 <= start < end < total_frames")
         elif mode == "floating_sweep":
             t_img = shot.get("template_image")
             if t_img:
@@ -372,7 +381,7 @@ def _apply_sam2_shot(
 
 
 def _apply_solid_lama_shot(
-    lama: _BatchedLamaMPS,
+    lama: _BatchedLamaMPS | None,
     frames: list[np.ndarray],
     span_start: int,
     shot: dict[str, Any],
@@ -380,6 +389,7 @@ def _apply_solid_lama_shot(
     h: int,
     *,
     extra_dilate: int,
+    pp_runner: _MovingProPainterRunner | None = None,
 ) -> list[tuple[int, int, int, int]]:
     shot_a, shot_b = int(shot["start"]), int(shot["end"])
     rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
@@ -387,6 +397,10 @@ def _apply_solid_lama_shot(
     mask_mode = str(shot.get("mask_mode", "brand_hsv"))
     dil = int(shot.get("dilate_px", 15)) + extra_dilate
     fg_protect = str(shot.get("fg_protect", "none"))
+    use_pp = bool(shot.get("use_propainter", False)) and pp_runner is not None
+    act_rng = shot.get("active_range")
+    act_a = int(act_rng[0]) if act_rng and len(act_rng) == 2 else shot_a
+    act_b = int(act_rng[1]) if act_rng and len(act_rng) == 2 else shot_b
     rois_hit: list[tuple[int, int, int, int]] = []
 
     for x1, y1, x2, y2 in rois_px:
@@ -398,26 +412,51 @@ def _apply_solid_lama_shot(
         crops: list[np.ndarray] = []
         masks: list[np.ndarray] = []
         for rel in range(rel_a, rel_b):
+            fi = span_start + rel
             fr = frames[rel]
             crop = fr[cy1:cy2, cx1:cx2]
             m_local = np.zeros((cy2 - cy1, cx2 - cx1), dtype=np.uint8)
-            m_sub = _build_solid_mask(fr[y1:y2, x1:x2], mask_mode, dilate_px=dil)
-            if not np.any(m_sub):
-                continue
-            m_local[y1 - cy1 : y2 - cy1, x1 - cx1 : x2 - cx1] = m_sub
-            if fg_protect == "face":
-                fm = _get_face_hair_mask(fr)[cy1:cy2, cx1:cx2]
-                m_local[fm > 0] = 0
-            elif fg_protect == "hand":
-                pm = np.full(fr.shape[:2], 255, dtype=np.uint8)
-                hm = _strict_non_pink_hand_mask(fr, pm)[cy1:cy2, cx1:cx2]
-                m_local[hm > 0] = 0
-            if np.any(m_local):
+            if act_a <= fi < act_b:
+                m_sub = _build_solid_mask(fr[y1:y2, x1:x2], mask_mode, dilate_px=dil)
+                if np.any(m_sub):
+                    m_local[y1 - cy1 : y2 - cy1, x1 - cx1 : x2 - cx1] = m_sub
+                    if fg_protect == "face":
+                        fm = _get_face_hair_mask(fr)[cy1:cy2, cx1:cx2]
+                        m_local[fm > 0] = 0
+                    elif fg_protect == "hand":
+                        pm = np.full(fr.shape[:2], 255, dtype=np.uint8)
+                        hm = _strict_non_pink_hand_mask(fr, pm)[cy1:cy2, cx1:cx2]
+                        m_local[hm > 0] = 0
+            if use_pp or np.any(m_local):
                 sub_idxs.append(rel)
                 crops.append(crop)
                 masks.append(m_local)
-        if not crops:
+        if not crops or not any(np.any(m) for m in masks):
             continue
+        if use_pp and pp_runner is not None:
+            ch_c, cw_c = crops[0].shape[:2]
+            max_side = int(shot.get("pp_max_side", 576))
+            sc = min(1.0, float(max_side) / float(max(cw_c, ch_c)))
+            pw = max(64, int(round(cw_c * sc / 8.0)) * 8)
+            ph = max(64, int(round(ch_c * sc / 8.0)) * 8)
+            if (pw, ph) != (cw_c, ch_c):
+                pp_crops = [cv2.resize(c, (pw, ph), interpolation=cv2.INTER_AREA) for c in crops]
+                pp_masks = [cv2.resize(m, (pw, ph), interpolation=cv2.INTER_NEAREST) for m in masks]
+                pp_preds = pp_runner.inpaint_clip(pp_crops, pp_masks, neighbor_stride=6, ref_stride=10)
+                preds = [cv2.resize(p, (cw_c, ch_c), interpolation=cv2.INTER_CUBIC) for p in pp_preds]
+            else:
+                preds = pp_runner.inpaint_clip(crops, masks, neighbor_stride=6, ref_stride=10)
+            for rel, orig_c, rep, m_u8 in zip(sub_idxs, crops, preds, masks):
+                if not np.any(m_u8):
+                    continue
+                rep_h = harmonize_inpaint_patch(orig_c.astype(np.float32), rep.astype(np.float32), m_u8)
+                fth = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), (9, 9), 2.0)
+                fth = np.clip(np.maximum(fth, (m_u8 > 0).astype(np.float32) * 0.96), 0.0, 1.0)[:, :, None]
+                frames[rel][cy1:cy2, cx1:cx2] = np.clip(
+                    rep_h * fth + orig_c.astype(np.float32) * (1.0 - fth), 0, 255
+                ).astype(np.uint8)
+            continue
+        assert lama is not None
         preds = lama.inpaint_batch(crops, masks, max_subbatch=6)
         prev_ema: np.ndarray | None = None
         for rel, orig_c, rep, m_u8 in zip(sub_idxs, crops, preds, masks):
@@ -445,12 +484,33 @@ def _apply_ref_transplant_shot(
     shot_a, shot_b = int(shot["start"]), int(shot["end"])
     rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
     ref_image = shot.get("ref_image")
+    ref_video = shot.get("ref_video")
+    ref_vid_frames: dict[int, np.ndarray] = {}
     if ref_image:
         ref_fr = cv2.imread(str(Path(str(ref_image)).expanduser().resolve()), cv2.IMREAD_COLOR)
         if ref_fr is None:
             raise RuntimeError(f"Could not read ref_image: {ref_image}")
         if ref_fr.shape[:2] != (h, w):
             ref_fr = cv2.resize(ref_fr, (w, h), interpolation=cv2.INTER_CUBIC)
+    elif ref_video:
+        rv_path = Path(str(ref_video)).expanduser().resolve()
+        rv_info = probe_video(rv_path)
+        off = int(shot.get("ref_frame_offset", 0))
+        rv_start = int(shot.get("ref_video_start_frame", 0))
+        if shot.get("ref_frame_mode", "same_index") == "same_index":
+            a_rv = max(0, shot_a + off - rv_start)
+            b_rv = a_rv + (shot_b - shot_a)
+            seq = read_frame_range_exact(rv_path, rv_info, a_rv, b_rv)
+            for idx_k, img_k in enumerate(seq):
+                if img_k.shape[:2] != (h, w):
+                    img_k = cv2.resize(img_k, (w, h), interpolation=cv2.INTER_CUBIC)
+                ref_vid_frames[shot_a + idx_k] = img_k
+            ref_fr = seq[0] if seq else frames[rel_a]
+        else:
+            rv_fi = max(0, int(shot.get("ref_frame", 0)) - rv_start)
+            ref_fr = _read_single_frame_exact(rv_path, rv_info, rv_fi)
+            if ref_fr.shape[:2] != (h, w):
+                ref_fr = cv2.resize(ref_fr, (w, h), interpolation=cv2.INTER_CUBIC)
     else:
         ref_fi = int(shot["ref_frame"])
         if ref_fi not in ref_cache:
@@ -462,13 +522,21 @@ def _apply_ref_transplant_shot(
     x1, y1, x2, y2 = rois_px[0]
     blend_mode = str(shot.get("blend_mode", "brand_and_smear"))
     feather_k = max(3, int(shot.get("feather_px", 15)) | 1)
+    fg_protect = str(shot.get("fg_protect", "none"))
+    fg_erode_px = max(0, int(shot.get("fg_erode_px", 0)))
     fade_rng = shot.get("fade_in_range")
     line_roi = _clamp_box(shot["fade_roi_px"], w, h) if shot.get("fade_roi_px") else None
+    person_masks: list[np.ndarray] | None = None
+    if fg_protect == "person" and rel_b > rel_a:
+        person_masks = _compute_shot_person_masks(frames[rel_a:rel_b], step=1)
+    elif fg_protect == "person_accurate" and rel_b > rel_a:
+        person_masks = [get_person_mask(fr, accurate=True) for fr in frames[rel_a:rel_b]]
 
     for rel in range(rel_a, rel_b):
         fi = span_start + rel
+        cur_ref = ref_vid_frames.get(fi, ref_fr)
         cur_c = frames[rel][y1:y2, x1:x2].astype(np.float32)
-        ref_c = ref_fr[y1:y2, x1:x2].astype(np.float32)
+        ref_c = cur_ref[y1:y2, x1:x2].astype(np.float32)
         if blend_mode == "full_roi":
             m_u8 = np.full((y2 - y1, x2 - x1), 255, dtype=np.uint8)
         else:
@@ -478,6 +546,12 @@ def _apply_ref_transplant_shot(
             green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 55) & (hsv[:, :, 2] > 50)
             m_u8 = np.where((diff > 18.0) | warm | green, 255, 0).astype(np.uint8)
             m_u8 = cv2.dilate(m_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+        if person_masks is not None:
+            pm = (person_masks[rel - rel_a][y1:y2, x1:x2] > 0).astype(np.uint8) * 255
+            if fg_erode_px > 0:
+                k = max(3, (fg_erode_px * 2 + 1) | 1)
+                pm = cv2.erode(pm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+            m_u8[pm > 0] = 0
         alpha = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), (feather_k, feather_k), 3.0)
         if fade_rng and line_roi and len(fade_rng) == 2:
             f0, f1 = int(fade_rng[0]), int(fade_rng[1])
@@ -491,6 +565,66 @@ def _apply_ref_transplant_shot(
         alpha3 = np.clip(alpha, 0.0, 1.0)[:, :, None]
         frames[rel][y1:y2, x1:x2] = np.clip(ref_c * alpha3 + cur_c * (1.0 - alpha3), 0, 255).astype(np.uint8)
     return [(x1, y1, x2, y2)]
+
+
+def _apply_flow_interp_shot(
+    base_video: Path,
+    info: VideoInfo,
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    ref_cache: dict[int, np.ndarray],
+) -> list[tuple[int, int, int, int]]:
+    """Bidirectional Farneback optical-flow frame interpolation across `[start, end)`."""
+    w, h = info.width, info.height
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    if rel_b <= rel_a:
+        return []
+    prev_idx, next_idx = shot_a - 1, shot_b
+    if prev_idx not in ref_cache:
+        ref_cache[prev_idx] = _read_single_frame_exact(base_video, info, prev_idx)
+    if next_idx not in ref_cache:
+        ref_cache[next_idx] = _read_single_frame_exact(base_video, info, next_idx)
+    prev_fr = ref_cache[prev_idx]
+    next_fr = ref_cache[next_idx]
+
+    hw, hh = max(16, w // 2), max(16, h // 2)
+    g0 = cv2.cvtColor(cv2.resize(prev_fr, (hw, hh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    g1 = cv2.cvtColor(cv2.resize(next_fr, (hw, hh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    fb_params = dict(pyr_scale=0.5, levels=4, winsize=21, iterations=4, poly_n=7, poly_sigma=1.5, flags=0)
+    flow_fwd_s = cv2.calcOpticalFlowFarneback(g0, g1, None, **fb_params)
+    flow_bwd_s = cv2.calcOpticalFlowFarneback(g1, g0, None, **fb_params)
+    scale_x, scale_y = w / float(hw), h / float(hh)
+    flow_fwd = cv2.resize(flow_fwd_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    flow_bwd = cv2.resize(flow_bwd_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    flow_fwd[..., 0] *= scale_x
+    flow_fwd[..., 1] *= scale_y
+    flow_bwd[..., 0] *= scale_x
+    flow_bwd[..., 1] *= scale_y
+
+    grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    rois_px = _extract_shot_rois_px(shot, w, h)
+    span_len = float(max(1, next_idx - prev_idx))
+    feather_k = max(3, int(shot.get("feather_px", 21)) | 1)
+    alpha_roi: np.ndarray | None = None
+    if rois_px:
+        x1, y1, x2, y2 = rois_px[0]
+        m = np.zeros((h, w), dtype=np.float32)
+        m[y1:y2, x1:x2] = 1.0
+        alpha_roi = cv2.GaussianBlur(m, (feather_k, feather_k), 5.0)[:, :, None]
+
+    for rel in range(rel_a, rel_b):
+        fi = span_start + rel
+        t = (fi - prev_idx) / span_len
+        wp = cv2.remap(prev_fr, grid_x - t * flow_fwd[..., 0], grid_y - t * flow_fwd[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        wn = cv2.remap(next_fr, grid_x - (1.0 - t) * flow_bwd[..., 0], grid_y - (1.0 - t) * flow_bwd[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        interp = np.clip((1.0 - t) * wp.astype(np.float32) + t * wn.astype(np.float32), 0, 255)
+        if alpha_roi is not None:
+            frames[rel] = np.clip(interp * alpha_roi + frames[rel].astype(np.float32) * (1.0 - alpha_roi), 0, 255).astype(np.uint8)
+        else:
+            frames[rel] = interp.astype(np.uint8)
+    return rois_px if rois_px else [(0, 0, w, h)]
 
 
 def _precompute_bumper_masks(
@@ -954,8 +1088,7 @@ def _dispatch_shot_mode(
         assert lama is not None
         return _apply_sam2_shot(lama, frames, ga, shot, info.width, info.height, extra_dilate=extra_dilate, tracker=tracker)
     if mode == "solid_lama":
-        assert lama is not None
-        return _apply_solid_lama_shot(lama, frames, ga, shot, info.width, info.height, extra_dilate=extra_dilate)
+        return _apply_solid_lama_shot(lama, frames, ga, shot, info.width, info.height, extra_dilate=extra_dilate, pp_runner=pp_runner)
     if mode == "ref_transplant":
         return _apply_ref_transplant_shot(src, info, frames, ga, shot, ref_cache)
     if mode == "bumper_propainter":
@@ -967,6 +1100,8 @@ def _dispatch_shot_mode(
         return _apply_bouncing_mango_shot(pp_runner, lama, frames, ga, shot, info.width, info.height, extra_dilate=extra_dilate)
     if mode == "floating_sweep":
         return _apply_floating_sweep_shot(src, info, pp_runner, lama, frames, ga, shot, ref_cache, extra_dilate=extra_dilate)
+    if mode == "flow_interp":
+        return _apply_flow_interp_shot(src, info, frames, ga, shot, ref_cache)
     raise ValueError(f"Unsupported patch mode: {mode!r}")
 
 
@@ -1054,7 +1189,8 @@ def render_patches(
 
     bumper_needed = [s for _, _, sl in target_spans for s in sl if s["mode"] == "bumper_propainter"]
     needs_pp = bool(bumper_needed) or any(
-        s["mode"] in ("bouncing_mango", "floating_sweep") for _, _, sl in target_spans for s in sl
+        (s["mode"] in ("bouncing_mango", "floating_sweep")) or (s["mode"] == "solid_lama" and s.get("use_propainter"))
+        for _, _, sl in target_spans for s in sl
     )
     bumper_masks = _precompute_bumper_masks(src, info, bumper_needed) if bumper_needed else {}
     pp_runner: _MovingProPainterRunner | None = None
@@ -1070,9 +1206,13 @@ def render_patches(
     )
     lama = _BatchedLamaMPS(target_hw=(256, 384)) if (needs_lama or (needs_pp and pp_runner is None)) else None
     ref_idxs = sorted({
-        int(s["ref_frame"])
+        idx
         for _, _, sl in target_spans for s in sl
-        if s["mode"] == "ref_transplant" and "ref_frame" in s
+        for idx in (
+            ([int(s["ref_frame"])] if (s["mode"] == "ref_transplant" and "ref_frame" in s and not s.get("ref_video")) else [])
+            + ([int(s["start"]) - 1, int(s["end"])] if s["mode"] == "flow_interp" else [])
+        )
+        if 0 <= idx < total_frames
     })
     ref_cache: dict[int, np.ndarray] = _read_exact_frames(src, info, ref_idxs) if ref_idxs else {}
     by_bounds = {(ga, gb): sl for ga, gb, sl in target_spans}
