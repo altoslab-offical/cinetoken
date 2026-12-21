@@ -105,12 +105,14 @@ Always prefer the v3.2 Patch Layer workflow over repeated in-place re-encodes (r
    - **Suite A (`zoom_sheet_*.jpg`)**: 1:1 native-resolution `480×360` `BEFORE | AFTER` crops (3 frames per patched shot) so even 20px gray shirt tails or tiny edge tips are unmistakable.
    - **Suite B (`audit_sheet_*.jpg`)**: full-video 1fps `4×4` contact sheets composited on the fly in bounded `select=` batches (`<= 120` frames per call so long videos never hit `ARG_MAX`).
    - Use `--only-shots "a:b" --skip-full` during targeted rework loops (max 2 rounds).
-5. **Phase 4 — Single-Pass Finalize + Fidelity Hard Gate (`finalize`)**:
+5. **Phase 4 — Single-Pass Finalize + Fidelity & 30fps Leak Hard Gates (`finalize` + `scan-leaks`)**:
    ```bash
    tools/vidclean/.venv/bin/vidclean finalize base.mp4 --patch-dir _work/patches --out final_clean.mp4 --raw-ref input.mp4 --json
+   tools/vidclean/.venv/bin/vidclean scan-leaks final_clean.mp4 --out-dir _work/scan_final --template _work/float_tmpl.png --float-step 6 --float-thresh 0.22 --json
    ```
    - Splices all chunks ONCE via exact BT.709 decode/encode + `libx264 -crf 15 -preset fast` + `-c:a copy` + `+faststart`.
    - Automatically runs `verify_fidelity` (`untouched_tiles_4x4_best60` with `max_lag=1` auto-alignment) and fails non-zero if `PSNR < 39 dB`, `SSIM < 0.975`, or `max_bgr_drift > 3.0`.
+   - `scan-leaks` scans **ALL 30fps frames** for yellow+adjacent-green bouncing mangos/doors/tails + dual-polarity floating logo leaks (catches dark-on-dark inverted watermarks missed by single-polarity matching). Inspect `leaks_proof.jpg` before shipping!
 
 ### v3 Zero-API Antigravity-Native Workflow (Legacy Compat — No `GEMINI_API_KEY` Required)
 

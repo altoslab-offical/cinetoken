@@ -58,6 +58,8 @@ tools/vidclean/.venv/bin/vidclean clean input.mp4 --out _work/smoke.mp4 --start 
 | **5** | **雙元件 Logo 漏半邊、衣服淹沒、人臉誤擦、進場黃點殘留** | 單一 SAM2 mask 掉半邊；襯衫 `convexHull` 吃到暗背景；`bumper` 沒上限擦掉人臉；進場飛入黃點漩渦未自動呼叫清除 | `sam2_tracker.py`：`multimask_output=True` + `_brand_yg_union`、非膨脹 `_build_shirt_anomaly_mask`（字幕區排除 + 右向延伸）、`door` 用 `_strict_non_pink_hand_mask`；`bumper.py`：人臉安全上限 `max_area_px=95000` + **預設自動呼叫 `clean_bumper_entry_swirls`** |
 | **6** | **透明劇情 UI 與插播重疊被糊掉** | 一般 inpaint 會連同底下要保留的劇情文字一起抹糊 | **`ref_transplant` 模式**：優先拿同鏡頭無遮擋乾淨幀直接羽化移植；若整段都被遮擋，才用內建 `image-generator` 修 **1 張** PNG 透過 `ref_image` 移植，零文字幻覺 |
 | **7** | **單一 Agent 串行看圖超慢又漏看** | 一張一張讀圖耗時且上下文爆表 | **3–4 路平行視覺子代理分工 + 0-token 腳本預篩**：9 分鐘 1080p 複雜片標準總工時壓在 **15–25 分鐘** |
+| **8** | **暗場景黑色／反極性浮動浮水印漏掉**（如暗車門、黑色長椅、短褲等） | `tracked_dual.py` Sobel 樣板比對只取正相關（`max_val`），暗字／反相浮水印相關係數變負值直接被丟棄 | **雙極性 `_match_sobel_bipolar`（正負相關皆抓）** + `traj_ver` 升為 `5` 自動失效舊快取；事後 `floating_sweep` 支援逐幀雙極性追蹤修補 |
+| **9** | **1fps 視覺盲審漏掉 1–16 幀跳動芒果與尾幀** | 每 30 幀抽 1 幀會直接跨過進場跳動大芒果（`off=28..44`）、10 幀開門鏡頭、與 5 幀插播尾幀 | **`bumper.py` `yg_bouncing_mango_mask` 預設逐幀清除 + 加寬 `pad_pre=45, pad_post=24`**；交貨前必過 **30fps 逐幀 `scan-leaks` 硬關卡**（同時掃黃綠相鄰叢集 + 雙極性浮動樣板） |
 
 ---
 
@@ -139,15 +141,22 @@ tools/vidclean/.venv/bin/vidclean audit-patches _work/base.mp4 \
 ```
 4. 若同一鏡頭 2 輪後仍漏：改用更緊的 `roi_2d` 或 `solid_lama` (`mask_mode: "bright_and_warm"`, `dilate_px: 19`) 或 `ref_transplant`；切忌盲目把 `extra_dilate` 飆到 30+ 破壞背景與人臉。
 
-#### Phase 4 — 單次 BT.709 `CRF 15` 封裝 + 硬性保真門檻
+#### Phase 4 — 單次 BT.709 `CRF 15` 封裝 + 保真關卡 + **30fps 全片零漏檢掃描**
 ```bash
 tools/vidclean/.venv/bin/vidclean finalize _work/base.mp4 \
   --patch-dir _work/patches \
   --out final_clean.mp4 \
   --raw-ref input.mp4 --json
+
+# 強制 30fps 全片零漏檢關卡（抓 1-16 幀跳動芒果、尾幀、開門漏標 + 雙極性浮動水印）
+tools/vidclean/.venv/bin/vidclean scan-leaks final_clean.mp4 \
+  --out-dir _work/scan_final \
+  --template _work/float_tmpl.png \
+  --float-step 6 --float-thresh 0.22 --json
 ```
 - 單次接合所有 `CRF 10` chunks → `libx264 -crf 15 -preset fast` + `-c:a copy` + `+faststart` + 明確 BT.709 標籤。
 - 自動產生 `final_clean.fidelity.json`，未達門檻直接回傳 **non-zero exit code** 擋下交貨。
+- 必須打開 `_work/scan_final/leaks_proof.jpg` 確認：剩餘 `yg_spans` 只能是真實場景物體（如黃綠計程車），**0 個跳動芒果、0 個尾幀、0 個浮水印**，才准交片。
 
 ---
 

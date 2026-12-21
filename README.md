@@ -55,8 +55,9 @@ tools/vidclean/.venv/bin/vidclean audit-patches base.mp4 --patch-dir _work/patch
 # 局部重修（批次改 edit_plan.json 後重跑 render-patches 會自動只算改動段，再快速複檢放大圖）：
 tools/vidclean/.venv/bin/vidclean audit-patches base.mp4 --patch-dir _work/patches --out-dir _work/audit_rework --only-shots "3024:3101" --skip-full --json
 
-# 4. Phase 4 (單次封裝 + 自動保真硬關卡)：單次 BT.709 CRF 15 接合 + verify_fidelity 驗證
+# 4. Phase 4 (單次封裝 + 自動保真硬關卡 + 30fps 全片零漏檢掃描)
 tools/vidclean/.venv/bin/vidclean finalize base.mp4 --patch-dir _work/patches --out final_clean.mp4 --raw-ref input.mp4 --json
+tools/vidclean/.venv/bin/vidclean scan-leaks final_clean.mp4 --out-dir _work/scan_final --template _work/float_tmpl.png --json
 ```
 
 > 舊版單次 CLI 流程（`sheets --mode anchors --grid` / `sam2-apply` / `ui-export` / `ui-apply`）完整保留向下相容。

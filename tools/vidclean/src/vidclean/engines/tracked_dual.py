@@ -847,6 +847,23 @@ def _clean_segment_anchors(
     return cleaned
 
 
+def _match_sobel_bipolar(
+    gx_img: np.ndarray,
+    gy_img: np.ndarray,
+    gx_t: np.ndarray,
+    gy_t: np.ndarray,
+) -> tuple[float, tuple[int, int]]:
+    """Match Sobel templates across both positive and negative polarity (catches dark/inverted floating logos)."""
+    res = (
+        cv2.matchTemplate(gx_img, gx_t, cv2.TM_CCOEFF_NORMED)
+        + cv2.matchTemplate(gy_img, gy_t, cv2.TM_CCOEFF_NORMED)
+    ) * 0.5
+    minv, maxv, minl, maxl = cv2.minMaxLoc(res)
+    if abs(maxv) >= abs(minv):
+        return float(maxv), maxl
+    return float(abs(minv)), minl
+
+
 def _compute_present_mask(traj: dict[str, np.ndarray]) -> np.ndarray:
     """Gate floating-logo removal to sub-segments where >=25% of anchors have score >= 0.35."""
     valid = traj["valid"]
@@ -918,7 +935,7 @@ def track_logo_trajectory(
             and len(traj["sprite_shapes"]) == 4
             and np.array_equal(traj["sprite_shapes"].astype(np.int32), expected_shapes)
         )
-        if cur_ver == 4 and shapes_ok:
+        if cur_ver == 5 and shapes_ok:
             if "present" not in traj:
                 traj["present"] = _compute_present_mask(traj)
                 np.savez_compressed(cache_path, **traj)
@@ -1029,13 +1046,9 @@ def track_logo_trajectory(
                     tx, ty = half_tmpls[k]
                     if gx_m.shape[0] < tx.shape[0] or gx_m.shape[1] < tx.shape[1]:
                         continue
-                    res = (
-                        cv2.matchTemplate(gx_m, tx, cv2.TM_CCOEFF_NORMED)
-                        + cv2.matchTemplate(gy_m, ty, cv2.TM_CCOEFF_NORMED)
-                    ) * 0.5
-                    _, mv, _, ml = cv2.minMaxLoc(res)
+                    mv, ml = _match_sobel_bipolar(gx_m, gy_m, tx, ty)
                     if mv > best_sc:
-                        best_sc = float(mv)
+                        best_sc = mv
                         best_loc = ml
                         best_k = k
 
@@ -1137,7 +1150,7 @@ def track_logo_trajectory(
         "anchor_y": anchor_y,
         "anchor_scores": anchor_scores,
         "sprite_shapes": expected_shapes,
-        "traj_ver": np.array([4], dtype=np.int32),
+        "traj_ver": np.array([5], dtype=np.int32),
     }
     traj["present"] = _compute_present_mask(traj)
     if cache_path is not None:
@@ -2274,11 +2287,7 @@ def run_tracked_dual(
                     w_gray = cv2.cvtColor(f[wy1:wy2, wx1:wx2], cv2.COLOR_BGR2GRAY).astype(np.float32)
                     gx_w = cv2.Sobel(w_gray, cv2.CV_32F, 1, 0, ksize=3)
                     gy_w = cv2.Sobel(w_gray, cv2.CV_32F, 0, 1, ksize=3)
-                    res_w = (
-                        cv2.matchTemplate(gx_w, sp.gx, cv2.TM_CCOEFF_NORMED)
-                        + cv2.matchTemplate(gy_w, sp.gy, cv2.TM_CCOEFF_NORMED)
-                    ) * 0.5
-                    _, mv_w, _, ml_w = cv2.minMaxLoc(res_w)
+                    mv_w, ml_w = _match_sobel_bipolar(gx_w, gy_w, sp.gx, sp.gy)
                     if mv_w >= 0.18:
                         lx = wx1 + int(ml_w[0])
                         ly = wy1 + int(ml_w[1])
@@ -2295,11 +2304,7 @@ def run_tracked_dual(
                             ag = cv2.cvtColor(f[awy1:awy2, awx1:awx2], cv2.COLOR_BGR2GRAY).astype(np.float32)
                             agx = cv2.Sobel(ag, cv2.CV_32F, 1, 0, ksize=3)
                             agy = cv2.Sobel(ag, cv2.CV_32F, 0, 1, ksize=3)
-                            ares = (
-                                cv2.matchTemplate(agx, alt_sp.gx, cv2.TM_CCOEFF_NORMED)
-                                + cv2.matchTemplate(agy, alt_sp.gy, cv2.TM_CCOEFF_NORMED)
-                            ) * 0.5
-                            _, mv_alt, _, ml_alt = cv2.minMaxLoc(ares)
+                            mv_alt, ml_alt = _match_sobel_bipolar(agx, agy, alt_sp.gx, alt_sp.gy)
                             if mv_alt >= 0.18 and mv_alt > mv_w:
                                 sp = alt_sp
                                 sp_filled = sprite_filled_masks.get(alt_key, sp_filled)
@@ -2777,11 +2782,7 @@ def run_tracked_dual(
                 sub = gray_f[y_min:y_max, :]
                 gx_s = cv2.Sobel(sub, cv2.CV_32F, 1, 0, ksize=3)
                 gy_s = cv2.Sobel(sub, cv2.CV_32F, 0, 1, ksize=3)
-                res = (
-                    cv2.matchTemplate(gx_s, sp.gx, cv2.TM_CCOEFF_NORMED)
-                    + cv2.matchTemplate(gy_s, sp.gy, cv2.TM_CCOEFF_NORMED)
-                ) * 0.5
-                _, mv, _, ml = cv2.minMaxLoc(res)
+                mv, ml = _match_sobel_bipolar(gx_s, gy_s, sp.gx, sp.gy)
                 if mv >= 0.21:
                     prev_xy[sd] = (float(ml[0]), float(y_min + ml[1]))
                     miss_streak[sd] = 0

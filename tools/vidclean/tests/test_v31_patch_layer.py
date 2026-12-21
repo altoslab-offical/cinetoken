@@ -16,19 +16,21 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from vidclean.bumper import clean_bumper_entry_swirls  # noqa: E402
+from vidclean.bumper import clean_bumper_entry_swirls, yg_bouncing_mango_mask  # noqa: E402
 from vidclean.encode import (  # noqa: E402
     build_decode_vf,
     build_encode_vf,
     build_video_encode_args,
     verify_fidelity,
 )
+from vidclean.engines.tracked_dual import _match_sobel_bipolar  # noqa: E402
 from vidclean.patch_layer import (  # noqa: E402
     _extract_shot_rois_px,
     _group_disjoint_spans,
     audit_patches,
     finalize_video,
     render_patches,
+    scan_video_leaks,
     validate_edit_plan,
 )
 from vidclean.probe import probe_video  # noqa: E402
@@ -308,6 +310,44 @@ class TestV31PatchLayer(unittest.TestCase):
         )
         self.assertEqual(n_act, 1)
         self.assertEqual(touched, {4})
+
+    def test_match_sobel_bipolar_catches_negative_polarity(self) -> None:
+        img = np.full((120, 200), 100.0, dtype=np.float32)
+        tmpl = np.zeros((40, 60), dtype=np.float32)
+        cv2.rectangle(tmpl, (12, 10), (48, 30), 255.0, -1)
+        # Draw INVERTED (dark-on-gray) logo into scene
+        img[35:75, 70:130] = 100.0 - 0.5 * tmpl
+        gx_i, gy_i = cv2.Sobel(img, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(img, cv2.CV_32F, 0, 1, ksize=3)
+        gx_t, gy_t = cv2.Sobel(tmpl, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(tmpl, cv2.CV_32F, 0, 1, ksize=3)
+        score, loc = _match_sobel_bipolar(gx_i, gy_i, gx_t, gy_t)
+        self.assertGreater(score, 0.90)
+        self.assertEqual(loc, (70, 35))
+
+    def test_yg_bouncing_mango_mask_and_scan_video_leaks(self) -> None:
+        # Pure yellow without green must NOT trigger; yellow+adjacent green MUST trigger
+        only_y = np.full((180, 320, 3), 50, dtype=np.uint8)
+        cv2.circle(only_y, (160, 80), 14, (0, 230, 255), -1)
+        self.assertEqual(int(cv2.countNonZero(yg_bouncing_mango_mask(only_y))), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            frames = [np.full((180, 320, 3), 45, dtype=np.uint8) for _ in range(18)]
+            # Frame 5: 1-frame bouncing mango (yellow + green leaf)
+            cv2.circle(frames[5], (160, 75), 14, (0, 230, 255), -1)
+            cv2.ellipse(frames[5], (172, 58), (8, 5), -30, 0, 360, (40, 210, 45), -1)
+            self.assertGreater(int(cv2.countNonZero(yg_bouncing_mango_mask(frames[5]))), 500)
+            # Frame 12: dark inverted rectangle logo for bipolar template test
+            tmpl = np.full((40, 80, 3), 45, dtype=np.uint8)
+            cv2.rectangle(tmpl, (12, 8), (68, 32), (18, 18, 18), -1)
+            frames[12][60:100, 100:180] = tmpl
+            tmpl_path = root / "tmpl.png"
+            cv2.imwrite(str(tmpl_path), tmpl)
+
+            vid = _write_bt709_video(root / "leak.mp4", frames, fps=15)
+            rep = scan_video_leaks(vid, root / "scan", template_path=tmpl_path, float_step=2, float_thresh=0.50)
+            self.assertEqual(len(rep["yg_spans"]), 1)
+            self.assertEqual(rep["yg_spans"][0]["peak_frame"], 5)
+            self.assertTrue(any(sp["start"] <= 12 <= sp["end"] for sp in rep["floating_spans"]))
 
 
 if __name__ == "__main__":

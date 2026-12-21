@@ -562,6 +562,30 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     return 0 if res["fidelity"]["passed"] else 1
 
 
+def cmd_scan_leaks(args: argparse.Namespace) -> int:
+    from vidclean.patch_layer import scan_video_leaks
+
+    tmpl = Path(args.template) if args.template else None
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with ctx:
+        res = scan_video_leaks(
+            Path(args.input),
+            Path(args.out_dir),
+            template_path=tmpl,
+            float_step=args.float_step,
+            float_thresh=args.float_thresh,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(
+            f"[vidclean:scan-leaks] frames={res['frames_scanned']} yg_spans={len(res['yg_spans'])} "
+            f"corner_frames={len(res['corner_frames'])} float_spans={len(res['floating_spans'])} "
+            f"proof={res['proof_sheet']}"
+        )
+    return 0
+
+
 def cmd_setup_ai(_: argparse.Namespace) -> int:
     res = setup_ai()
     print("[vidclean] AI environment ready:", res)
@@ -706,6 +730,15 @@ def build_parser() -> argparse.ArgumentParser:
     fn_p.add_argument("--max-bgr-drift", type=float, default=3.0)
     fn_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
     fn_p.set_defaults(func=cmd_finalize)
+
+    sl_p = sub.add_parser("scan-leaks", help="30fps every-frame yellow+green + dual-polarity floating watermark leak scanner")
+    sl_p.add_argument("input", help="Video file path to audit")
+    sl_p.add_argument("--out-dir", required=True, help="Output directory for leaks.json + leaks_proof.jpg")
+    sl_p.add_argument("--template", help="Optional floating logo template crop PNG for dual-polarity Sobel scan")
+    sl_p.add_argument("--float-step", type=int, default=6, help="Frame stride for floating logo Sobel scan")
+    sl_p.add_argument("--float-thresh", type=float, default=0.22, help="Bipolar Sobel threshold for floating logo hits")
+    sl_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
+    sl_p.set_defaults(func=cmd_scan_leaks)
 
     ai_p = sub.add_parser("setup-ai", help="Download ProPainter & LaMa weights after uv sync --extra ai")
     ai_p.set_defaults(func=cmd_setup_ai)

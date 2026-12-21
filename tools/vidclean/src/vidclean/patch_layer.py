@@ -26,10 +26,15 @@ from vidclean.bumper import (
     calibrate_bumper_masks_multi,
     calibrate_bumper_masks_single,
     clean_bumper_entry_swirls,
+    yg_bouncing_mango_mask,
 )
 from vidclean.encode import _read_exact_frames, build_decode_vf, verify_fidelity
 from vidclean.engines.roi_inpaint import harmonize_inpaint_patch
-from vidclean.engines.tracked_dual import _BatchedLamaMPS
+from vidclean.engines.tracked_dual import (
+    _BatchedLamaMPS,
+    _match_sobel_bipolar,
+    propainter_adaptive_clip,
+)
 from vidclean.probe import VideoInfo, probe_video
 from vidclean.prop_clean import (
     _clear_mps,
@@ -138,7 +143,14 @@ def _clamp_box(box: list[int] | tuple[int, int, int, int], w: int, h: int) -> tu
     return (x1, y1, x2, y2)
 
 
-_VALID_PATCH_MODES = {"sam2", "solid_lama", "ref_transplant", "bumper_propainter"}
+_VALID_PATCH_MODES = {
+    "sam2",
+    "solid_lama",
+    "ref_transplant",
+    "bumper_propainter",
+    "bouncing_mango",
+    "floating_sweep",
+}
 
 
 def _resolve_roi_px(raw: list[int | float] | tuple[int | float, ...], w: int, h: int, *, normalized: bool = False) -> tuple[int, int, int, int]:
@@ -238,6 +250,18 @@ def validate_edit_plan(plan: dict[str, Any], w: int, h: int, total_frames: int) 
                     errs.append(f"shot[{idx}] ({sid}): ref_image not found: {ref_img}")
             elif "ref_frame" not in shot or not (0 <= int(shot["ref_frame"]) < max(1, total_frames)):
                 errs.append(f"shot[{idx}] ({sid}): ref_transplant requires valid ref_frame or existing ref_image")
+        elif mode == "floating_sweep":
+            t_img = shot.get("template_image")
+            if t_img:
+                if not Path(str(t_img)).expanduser().exists():
+                    errs.append(f"shot[{idx}] ({sid}): template_image not found: {t_img}")
+            elif "template_frame" not in shot or shot.get("template_roi_px") is None:
+                errs.append(f"shot[{idx}] ({sid}): floating_sweep requires template_image or (template_frame + template_roi_px)")
+            if shot.get("search_roi_px") is not None:
+                try:
+                    _resolve_roi_px(shot["search_roi_px"], w, h, normalized=False)
+                except ValueError as exc:
+                    errs.append(f"shot[{idx}] ({sid}) search_roi_px: {exc}")
     if errs:
         raise ValueError("edit_plan.json invalid:\n" + "\n".join(f"- {e}" for e in errs))
     return {"ok": True, "shots": len(shots), "spans": len(_group_disjoint_spans(shots)), "warnings": warns}
@@ -294,8 +318,8 @@ def _build_solid_mask(crop_bgr: np.ndarray, mask_mode: str, dilate_px: int) -> n
         med = float(np.percentile(gray, 75))
         m = (gray < max(45.0, med - 32.0)).astype(np.uint8) * 255
     elif mask_mode == "bright_and_warm":
-        white = (hsv[:, :, 1] < 60) & (hsv[:, :, 2] > 190)
-        warm = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] > 65) & (hsv[:, :, 2] > 65)
+        white = (hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 125)
+        warm = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 42) & (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 60)
         green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 50)
         m = np.where(white | warm | green, 255, 0).astype(np.uint8)
     else:  # brand_hsv
@@ -521,7 +545,12 @@ def _apply_bumper_shot(
     sub_frames = frames[rel_a:rel_b]
     if not sub_frames or not masks:
         return []
-    sub_masks = masks[: len(sub_frames)]
+    sub_masks = [m.copy() for m in masks[: len(sub_frames)]]
+    bx1, by1, bx2, by2 = roi
+    for idx_m, fr_m in enumerate(sub_frames):
+        bm = yg_bouncing_mango_mask(fr_m[by1:by2, bx1:bx2])
+        if np.any(bm):
+            sub_masks[idx_m] = np.maximum(sub_masks[idx_m], bm)
     if pp is not None:
         _inpaint_window_outside_in(pp, sub_frames, sub_masks, roi)
         if bool(shot.get("clean_swirls", True)) and len(sub_frames) >= 20:
@@ -534,7 +563,6 @@ def _apply_bumper_shot(
                 dilate_px=int(shot.get("swirl_dilate_px", 21)),
             )
     else:
-        bx1, by1, bx2, by2 = roi
         active = [i for i, m in enumerate(sub_masks) if np.any(m)]
         if active:
             crops = [sub_frames[i][by1:by2, bx1:bx2] for i in active]
@@ -547,6 +575,305 @@ def _apply_bumper_shot(
                     rep_h * fth + orig_c.astype(np.float32) * (1.0 - fth), 0, 255
                 ).astype(np.uint8)
     return [roi]
+
+
+def _apply_bouncing_mango_shot(
+    pp: _MovingProPainterRunner | None,
+    lama: _BatchedLamaMPS | None,
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    w: int,
+    h: int,
+    *,
+    extra_dilate: int,
+) -> list[tuple[int, int, int, int]]:
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    sub_frames = frames[rel_a:rel_b]
+    if not sub_frames:
+        return []
+    rois_px = _extract_shot_rois_px(shot, w, h)
+    roi = rois_px[0] if rois_px else _clamp_box((0, 0, w, int(h * 0.85)), w, h)
+    bx1, by1, bx2, by2 = roi
+    dil = int(shot.get("dilate_px", 29)) + extra_dilate
+    max_area = int(shot.get("max_area_px", 85000))
+    masks = [
+        yg_bouncing_mango_mask(fr[by1:by2, bx1:bx2], dilate_px=dil, max_area_px=max_area)
+        for fr in sub_frames
+    ]
+    active = [i for i, m in enumerate(masks) if np.any(m)]
+    if not active:
+        return []
+    if pp is not None and len(sub_frames) >= 4:
+        ctx_a, ctx_b = max(0, active[0] - 4), min(len(sub_frames), active[-1] + 5)
+        ctx_f = sub_frames[ctx_a:ctx_b]
+        ctx_m = masks[ctx_a:ctx_b]
+        _inpaint_window_outside_in(pp, ctx_f, ctx_m, roi, max_chunk=20)
+        frames[rel_a + ctx_a : rel_a + ctx_b] = ctx_f
+    elif lama is not None:
+        crops = [sub_frames[i][by1:by2, bx1:bx2] for i in active]
+        ms = [masks[i] for i in active]
+        preds = lama.inpaint_batch(crops, ms, max_subbatch=6)
+        for idx_i, orig_c, rep, m_u8 in zip(active, crops, preds, ms):
+            rep_h = harmonize_inpaint_patch(orig_c.astype(np.float32), rep.astype(np.float32), m_u8)
+            fth = cv2.GaussianBlur((m_u8 > 0).astype(np.float32), (11, 11), 2.5)[:, :, None]
+            sub_frames[idx_i][by1:by2, bx1:bx2] = np.clip(
+                rep_h * fth + orig_c.astype(np.float32) * (1.0 - fth), 0, 255
+            ).astype(np.uint8)
+    ys_all, xs_all = np.where(np.logical_or.reduce([masks[i] > 0 for i in active]))
+    return [_clamp_box((bx1 + int(xs_all.min()), by1 + int(ys_all.min()), bx1 + int(xs_all.max()), by1 + int(ys_all.max())), w, h)]
+
+
+def _load_floating_template(base_video: Path, info: VideoInfo, shot: dict[str, Any], ref_cache: dict[int, np.ndarray]) -> np.ndarray:
+    t_img = shot.get("template_image")
+    if t_img:
+        arr = cv2.imread(str(Path(str(t_img)).expanduser().resolve()), cv2.IMREAD_COLOR)
+        if arr is None:
+            raise RuntimeError(f"Could not read template_image: {t_img}")
+        return arr
+    fi = int(shot["template_frame"])
+    if fi not in ref_cache:
+        ref_cache[fi] = _read_single_frame_exact(base_video, info, fi)
+    x1, y1, x2, y2 = _resolve_roi_px(shot["template_roi_px"], info.width, info.height, normalized=False)
+    return ref_cache[fi][y1:y2, x1:x2].copy()
+
+
+def _build_floating_tmpl_mask(tmpl_bgr: np.ndarray, mask_mode: str, dilate_px: int) -> np.ndarray:
+    th, tw = tmpl_bgr.shape[:2]
+    if mask_mode == "solid_rect":
+        return np.full((th, tw), 255, dtype=np.uint8)
+    g = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.sqrt(gx * gx + gy * gy)
+    thr = max(12.0, float(np.percentile(mag, 72)))
+    m = (mag >= thr).astype(np.uint8) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
+    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if cnts:
+        cv2.drawContours(m, cnts, -1, 255, cv2.FILLED)
+    dk = max(3, dilate_px | 1)
+    return cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dk, dk)))
+
+
+def _track_floating_in_span(
+    sub_frames: list[np.ndarray],
+    tmpls: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+    search_roi: tuple[int, int, int, int],
+    min_score: float,
+) -> list[tuple[int, int, str, float] | None]:
+    sx1, sy1, sx2, sy2 = search_roi
+    sw_r, sh_r = sx2 - sx1, sy2 - sy1
+    half_tmpls = {}
+    for k, (tx, ty, _) in tmpls.items():
+        hw_t = max(8, tx.shape[1] // 2)
+        hh_t = max(8, tx.shape[0] // 2)
+        half_tmpls[k] = (
+            cv2.resize(tx, (hw_t, hh_t), interpolation=cv2.INTER_AREA),
+            cv2.resize(ty, (hw_t, hh_t), interpolation=cv2.INTER_AREA),
+        )
+    raw: list[tuple[int, int, str, float] | None] = []
+    for fr in sub_frames:
+        sub = fr[sy1:sy2, sx1:sx2]
+        sub_h = cv2.resize(sub, (max(8, sw_r // 2), max(8, sh_r // 2)), interpolation=cv2.INTER_AREA)
+        g = cv2.cvtColor(sub_h, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gx, gy = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+        best = (-1.0, (0, 0), "")
+        for k, (htx, hty) in half_tmpls.items():
+            if gx.shape[0] < htx.shape[0] or gx.shape[1] < htx.shape[1]:
+                continue
+            sc, loc = _match_sobel_bipolar(gx, gy, htx, hty)
+            if sc > best[0]:
+                best = (sc, loc, k)
+        if best[0] < min_score or not best[2]:
+            raw.append(None)
+            continue
+        k = best[2]
+        tx, ty, _ = tmpls[k]
+        th, tw = tx.shape[:2]
+        lx0, ly0 = sx1 + best[1][0] * 2, sy1 + best[1][1] * 2
+        wx1, wy1 = max(sx1, lx0 - 16), max(sy1, ly0 - 16)
+        wx2, wy2 = min(sx2, lx0 + tw + 16), min(sy2, ly0 + th + 16)
+        if wx2 - wx1 >= tw and wy2 - wy1 >= th:
+            wg = cv2.cvtColor(fr[wy1:wy2, wx1:wx2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+            sc_f, ml_f = _match_sobel_bipolar(cv2.Sobel(wg, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(wg, cv2.CV_32F, 0, 1, ksize=3), tx, ty)
+            lx0, ly0 = wx1 + ml_f[0], wy1 + ml_f[1]
+            best = (sc_f, (0, 0), k)
+        raw.append((lx0, ly0, k, float(best[0])))
+
+    # Bridge up to 12-frame low-contrast dips ONLY within the same shot (mean_absdiff < 22.0)
+    n = len(raw)
+    small = [cv2.resize(fr, (160, 90), interpolation=cv2.INTER_AREA) for fr in sub_frames]
+    filled = list(raw)
+    for i in range(n):
+        if filled[i] is not None:
+            continue
+        prev_i = next((j for j in range(i - 1, max(-1, i - 13), -1) if raw[j] is not None), None)
+        next_i = next((j for j in range(i + 1, min(n, i + 13)) if raw[j] is not None), None)
+        if prev_i is not None and next_i is not None and raw[prev_i][2] == raw[next_i][2]:  # type: ignore[index]
+            if float(np.mean(cv2.absdiff(small[prev_i], small[next_i]))) < 22.0:
+                p, q = raw[prev_i], raw[next_i]
+                assert p is not None and q is not None
+                t = (i - prev_i) / float(next_i - prev_i)
+                filled[i] = (int(round(p[0] + t * (q[0] - p[0]))), int(round(p[1] + t * (q[1] - p[1]))), p[2], 0.0)
+    out: list[tuple[int, int, str, float] | None] = []
+    for i in range(n):
+        if filled[i] is None:
+            out.append(None)
+            continue
+        k = filled[i][2]  # type: ignore[index]
+        nbrs = [filled[j] for j in range(max(0, i - 2), min(n, i + 3)) if filled[j] is not None and filled[j][2] == k]  # type: ignore[index]
+        mx = int(round(float(np.median([nb[0] for nb in nbrs]))))  # type: ignore[index]
+        my = int(round(float(np.median([nb[1] for nb in nbrs]))))  # type: ignore[index]
+        out.append((mx, my, k, filled[i][3]))  # type: ignore[index]
+    return out
+
+
+def _split_floating_subruns(
+    sub_frames: list[np.ndarray],
+    locs: list[tuple[int, int, str, float] | None],
+    active: list[int],
+    *,
+    max_gap: int = 6,
+    max_len: int = 36,
+    max_drift_px: int = 220,
+    cut_diff: float = 22.0,
+) -> list[list[int]]:
+    """Split tracked floating indices into same-shot, spatially bounded sub-runs."""
+    if not active:
+        return []
+    small = {i: cv2.resize(sub_frames[i], (160, 90), interpolation=cv2.INTER_AREA) for i in active}
+    runs: list[list[int]] = [[active[0]]]
+    xs = [locs[active[0]][0]]  # type: ignore[index]
+    ys = [locs[active[0]][1]]  # type: ignore[index]
+    for idx in active[1:]:
+        prev = runs[-1][-1]
+        lx, ly = locs[idx][0], locs[idx][1]  # type: ignore[index]
+        is_cut = float(np.mean(cv2.absdiff(small[prev], small[idx]))) > cut_diff
+        nx_span = max(max(xs), lx) - min(min(xs), lx)
+        ny_span = max(max(ys), ly) - min(min(ys), ly)
+        if (idx - prev > max_gap) or is_cut or len(runs[-1]) >= max_len or nx_span > max_drift_px or ny_span > max_drift_px:
+            runs.append([idx])
+            xs, ys = [lx], [ly]
+        else:
+            runs[-1].append(idx)
+            xs.append(lx)
+            ys.append(ly)
+    return runs
+
+
+def _inpaint_floating_subrun(
+    sub_frames: list[np.ndarray],
+    run: list[int],
+    locs: list[tuple[int, int, str, float] | None],
+    tmpls: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+    th: int,
+    tw: int,
+    w: int,
+    h: int,
+    *,
+    pp: _MovingProPainterRunner | None,
+    lama: _BatchedLamaMPS | None,
+    use_lama_only: bool,
+) -> tuple[int, int, int, int] | None:
+    boxes = [(locs[i][0], locs[i][1], locs[i][0] + tw, locs[i][1] + th) for i in run]  # type: ignore[index]
+    rx1, ry1, rx2, ry2 = _union_boxes(boxes, w, h, pad=44)
+    rw = min(w, ((rx2 - rx1 + 7) // 8) * 8)
+    rh = min(h, ((ry2 - ry1 + 7) // 8) * 8)
+    rx1 = max(0, min(w - rw, rx1))
+    ry1 = max(0, min(h - rh, ry1))
+
+    crops: list[np.ndarray] = []
+    masks: list[np.ndarray] = []
+    for i in run:
+        lx, ly, k, _ = locs[i]  # type: ignore[misc]
+        tmask = tmpls[k][2]
+        m_i = np.zeros((rh, rw), dtype=np.uint8)
+        dx1, dy1 = max(0, lx - rx1), max(0, ly - ry1)
+        dx2, dy2 = min(rw, lx - rx1 + tw), min(rh, ly - ry1 + th)
+        sx1_t, sy1_t = dx1 - (lx - rx1), dy1 - (ly - ry1)
+        if dx2 > dx1 and dy2 > dy1:
+            m_i[dy1:dy2, dx1:dx2] = tmask[sy1_t : sy1_t + (dy2 - dy1), sx1_t : sx1_t + (dx2 - dx1)]
+        crops.append(sub_frames[i][ry1 : ry1 + rh, rx1 : rx1 + rw].copy())
+        masks.append(m_i)
+
+    if not use_lama_only and pp is not None and len(run) >= 4:
+        preds = propainter_adaptive_clip(pp, crops, masks, max_w=448, max_h=240, scale=0.75, base_step=2, max_kf_chunk=20)
+    elif lama is not None:
+        preds = lama.inpaint_batch(crops, masks, max_subbatch=4)
+    else:
+        return None
+
+    sub_y0 = max(0, int(h * 0.80) - ry1)
+    for idx_i, orig_c, rep, m_u8 in zip(run, crops, preds, masks):
+        if not np.any(m_u8):
+            continue
+        m_use = m_u8.copy()
+        if sub_y0 < rh:
+            gray_s = cv2.cvtColor(orig_c[sub_y0:, :], cv2.COLOR_BGR2GRAY)
+            white_sub = (gray_s > 215).astype(np.uint8) * 255
+            m_use[sub_y0:, :][white_sub > 0] = 0
+        rep_h = harmonize_inpaint_patch(orig_c.astype(np.float32), rep.astype(np.float32), m_use)
+        fth = cv2.GaussianBlur((m_use > 0).astype(np.float32), (11, 11), 2.5)
+        fth = np.clip(np.maximum(fth, (m_use > 0).astype(np.float32) * 0.96), 0.0, 1.0)[:, :, None]
+        sub_frames[idx_i][ry1 : ry1 + rh, rx1 : rx1 + rw] = np.clip(
+            rep_h * fth + orig_c.astype(np.float32) * (1.0 - fth), 0, 255
+        ).astype(np.uint8)
+    return (rx1, ry1, rx1 + rw, ry1 + rh)
+
+
+def _apply_floating_sweep_shot(
+    base_video: Path,
+    info: VideoInfo,
+    pp: _MovingProPainterRunner | None,
+    lama: _BatchedLamaMPS | None,
+    frames: list[np.ndarray],
+    span_start: int,
+    shot: dict[str, Any],
+    ref_cache: dict[int, np.ndarray],
+    *,
+    extra_dilate: int,
+) -> list[tuple[int, int, int, int]]:
+    w, h = info.width, info.height
+    shot_a, shot_b = int(shot["start"]), int(shot["end"])
+    rel_a, rel_b = max(0, shot_a - span_start), min(len(frames), shot_b - span_start)
+    sub_frames = frames[rel_a:rel_b]
+    if not sub_frames:
+        return []
+    tmpl_bgr = _load_floating_template(base_video, info, shot, ref_cache)
+    orient = str(shot.get("orientation", "both")).lower()
+    mask_mode = str(shot.get("mask_mode", "template_edges")).lower()
+    dil = int(shot.get("dilate_px", 15)) + extra_dilate
+    min_score = float(shot.get("min_score", 0.16))
+    use_lama_only = bool(shot.get("use_lama", False))
+
+    tmpls: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for key, src_t in (("mirrored", tmpl_bgr), ("normal", cv2.flip(tmpl_bgr, 1))):
+        if orient != "both" and orient != key:
+            continue
+        tg = cv2.cvtColor(src_t, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        tmpls[key] = (
+            cv2.Sobel(tg, cv2.CV_32F, 1, 0, ksize=3),
+            cv2.Sobel(tg, cv2.CV_32F, 0, 1, ksize=3),
+            _build_floating_tmpl_mask(src_t, mask_mode, dil),
+        )
+    s_roi = _resolve_roi_px(shot["search_roi_px"], w, h, normalized=False) if shot.get("search_roi_px") is not None else (0, 0, w, h)
+    locs = _track_floating_in_span(sub_frames, tmpls, s_roi, min_score)
+    active = [i for i, lc in enumerate(locs) if lc is not None]
+    if not active:
+        return []
+
+    th, tw = tmpl_bgr.shape[:2]
+    hits: list[tuple[int, int, int, int]] = []
+    for run in _split_floating_subruns(sub_frames, locs, active):
+        box = _inpaint_floating_subrun(
+            sub_frames, run, locs, tmpls, th, tw, w, h,
+            pp=pp, lama=lama, use_lama_only=use_lama_only,
+        )
+        if box is not None:
+            hits.append(box)
+    return hits
 
 
 def build_plan_sheets(base_video: Path, out_dir: Path, *, cols: int = 4) -> dict[str, Any]:
@@ -636,6 +963,10 @@ def _dispatch_shot_mode(
         if sid not in bumper_masks:
             return []
         return _apply_bumper_shot(pp_runner, lama, frames, ga, shot, bumper_masks[sid])
+    if mode == "bouncing_mango":
+        return _apply_bouncing_mango_shot(pp_runner, lama, frames, ga, shot, info.width, info.height, extra_dilate=extra_dilate)
+    if mode == "floating_sweep":
+        return _apply_floating_sweep_shot(src, info, pp_runner, lama, frames, ga, shot, ref_cache, extra_dilate=extra_dilate)
     raise ValueError(f"Unsupported patch mode: {mode!r}")
 
 
@@ -722,16 +1053,22 @@ def render_patches(
             target_spans.append((ga, gb, sl))
 
     bumper_needed = [s for _, _, sl in target_spans for s in sl if s["mode"] == "bumper_propainter"]
+    needs_pp = bool(bumper_needed) or any(
+        s["mode"] in ("bouncing_mango", "floating_sweep") for _, _, sl in target_spans for s in sl
+    )
     bumper_masks = _precompute_bumper_masks(src, info, bumper_needed) if bumper_needed else {}
     pp_runner: _MovingProPainterRunner | None = None
-    if bumper_needed:
+    if needs_pp:
         try:
             pp_runner = _MovingProPainterRunner()
         except Exception as exc:
             print(f"[vidclean:patch] ProPainter unavailable ({exc}); falling back to LaMa", flush=True)
 
-    needs_lama = any(s["mode"] in ("sam2", "solid_lama") for _, _, sl in target_spans for s in sl)
-    lama = _BatchedLamaMPS(target_hw=(256, 384)) if (needs_lama or (bumper_needed and pp_runner is None)) else None
+    needs_lama = any(
+        s["mode"] in ("sam2", "solid_lama", "bouncing_mango", "floating_sweep")
+        for _, _, sl in target_spans for s in sl
+    )
+    lama = _BatchedLamaMPS(target_hw=(256, 384)) if (needs_lama or (needs_pp and pp_runner is None)) else None
     ref_idxs = sorted({
         int(s["ref_frame"])
         for _, _, sl in target_spans for s in sl
@@ -1089,3 +1426,213 @@ def finalize_video(
         "fidelity_json": str(fid_path),
         "elapsed_s": round(time.time() - t0, 2),
     }
+
+
+def _scan_yg_all_frames(
+    video_path: Path,
+    *,
+    yg_min_yellow: int = 8,
+    yg_min_green: int = 2,
+    prox_near: int = 6,
+) -> tuple[int, list[dict[str, Any]], list[int]]:
+    """Fast 30fps every-frame scan at 320x180 for adjacent yellow+green clusters & top corner leaks."""
+    tw, th = 320, 180
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(video_path),
+        "-vf", f"scale={tw}:{th}:flags=area", "-fps_mode", "passthrough",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    assert proc.stdout is not None
+    fb = tw * th * 3
+    k_near = np.ones((15, 15), np.uint8)
+    y_bot = int(th * 0.84)
+    c_top = max(1, int(th * 0.14))
+    c_l, c_r = int(tw * 0.28), int(tw * 0.72)
+
+    idx = 0
+    spans: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    corner_frames: list[int] = []
+    while True:
+        buf = proc.stdout.read(fb)
+        if len(buf) < fb:
+            break
+        fr = np.frombuffer(buf, dtype=np.uint8).reshape((th, tw, 3))
+        hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
+        hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        y = (hh >= 16) & (hh <= 34) & (ss >= 155) & (vv >= 175)
+        g = (hh >= 36) & (hh <= 82) & (ss >= 115) & (vv >= 105)
+
+        tl_hit = (int(y[:c_top, :c_l].sum()) >= 20) and (int(g[:c_top, :c_l].sum()) >= 4)
+        tr_hit = (int(y[:c_top, c_r:].sum()) >= 20) and (int(g[:c_top, c_r:].sum()) >= 4)
+        if tl_hit or tr_hit:
+            corner_frames.append(idx)
+
+        ym = y[:y_bot, :].astype(np.uint8)
+        gm = g[:y_bot, :].astype(np.uint8)
+        yc, gc = int(ym.sum()), int(gm.sum())
+        hit = False
+        if yc >= yg_min_yellow and gc >= yg_min_green:
+            near = int((ym & cv2.dilate(gm, k_near)).sum())
+            hit = near >= prox_near
+        if hit:
+            if cur is None:
+                cur = {"start": idx, "end": idx, "peak_frame": idx, "peak_score": yc + gc * 2}
+            else:
+                cur["end"] = idx
+                sc = yc + gc * 2
+                if sc > cur["peak_score"]:
+                    cur["peak_frame"] = idx
+                    cur["peak_score"] = sc
+        elif cur is not None:
+            spans.append(cur)
+            cur = None
+        idx += 1
+    if cur is not None:
+        spans.append(cur)
+    proc.stdout.close()
+    proc.wait()
+    return idx, spans, corner_frames
+
+
+def _scan_floating_bipolar(
+    video_path: Path,
+    info: VideoInfo,
+    template_path: Path,
+    *,
+    float_step: int = 6,
+    float_thresh: float = 0.22,
+) -> list[dict[str, Any]]:
+    """Dual-polarity Sobel scan across the whole video for both normal and mirrored floating logos."""
+    tmpl = cv2.imread(str(template_path.expanduser().resolve()), cv2.IMREAD_COLOR)
+    if tmpl is None:
+        raise RuntimeError(f"Could not read template image: {template_path}")
+    tw_s = max(12, int(round(tmpl.shape[1] * 960.0 / max(1, info.width))))
+    th_s = max(12, int(round(tmpl.shape[0] * 540.0 / max(1, info.height))))
+    t_mir = cv2.resize(tmpl, (tw_s, th_s), interpolation=cv2.INTER_AREA)
+    t_nor = cv2.flip(t_mir, 1)
+    pair = []
+    for tag, arr in (("mirrored", t_mir), ("normal", t_nor)):
+        tg = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        pair.append((tag, cv2.Sobel(tg, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(tg, cv2.CV_32F, 0, 1, ksize=3)))
+
+    step = max(1, int(float_step))
+    vf = f"select='not(mod(n\\,{step}))',scale=960:540:flags=area"
+    cmd = ["ffmpeg", "-v", "error", "-i", str(video_path), "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    assert proc.stdout is not None
+    fb = 960 * 540 * 3
+    sx, sy = info.width / 960.0, info.height / 540.0
+    hits: list[dict[str, Any]] = []
+    k = 0
+    while True:
+        buf = proc.stdout.read(fb)
+        if len(buf) < fb:
+            break
+        fr = np.frombuffer(buf, dtype=np.uint8).reshape((540, 960, 3))
+        g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gx, gy = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+        best_sc, best_tag, best_loc = -1.0, "", (0, 0)
+        for tag, tx, ty in pair:
+            if gx.shape[0] < tx.shape[0] or gx.shape[1] < tx.shape[1]:
+                continue
+            sc, loc = _match_sobel_bipolar(gx, gy, tx, ty)
+            if sc > best_sc:
+                best_sc, best_tag, best_loc = sc, tag, loc
+        if best_sc >= float_thresh:
+            hits.append({
+                "frame": k * step,
+                "score": round(float(best_sc), 3),
+                "orientation": best_tag,
+                "x": int(round(best_loc[0] * sx)),
+                "y": int(round(best_loc[1] * sy)),
+            })
+        k += 1
+    proc.stdout.close()
+    proc.wait()
+
+    spans: list[dict[str, Any]] = []
+    for h in hits:
+        if spans and (h["frame"] - spans[-1]["end"] <= max(40, step * 4)) and h["orientation"] == spans[-1]["orientation"]:
+            sp = spans[-1]
+            sp["end"] = h["frame"]
+            sp["samples"] += 1
+            if h["score"] > sp["peak_score"]:
+                sp["peak_score"] = h["score"]
+                sp["peak_frame"] = h["frame"]
+            sp["min_x"] = min(sp["min_x"], h["x"])
+            sp["min_y"] = min(sp["min_y"], h["y"])
+            sp["max_x"] = max(sp["max_x"], h["x"] + tmpl.shape[1])
+            sp["max_y"] = max(sp["max_y"], h["y"] + tmpl.shape[0])
+        else:
+            spans.append({
+                "start": h["frame"],
+                "end": h["frame"],
+                "orientation": h["orientation"],
+                "peak_frame": h["frame"],
+                "peak_score": h["score"],
+                "samples": 1,
+                "min_x": h["x"],
+                "min_y": h["y"],
+                "max_x": h["x"] + tmpl.shape[1],
+                "max_y": h["y"] + tmpl.shape[0],
+            })
+    return spans
+
+
+def scan_video_leaks(
+    video_path: Path,
+    out_dir: Path,
+    *,
+    template_path: Path | None = None,
+    yg_min_yellow: int = 8,
+    yg_min_green: int = 2,
+    float_step: int = 6,
+    float_thresh: float = 0.22,
+) -> dict[str, Any]:
+    """Full-video 0-token release gate: 30fps yellow+green scan + optional dual-polarity floating logo scan."""
+    t0 = time.time()
+    src = video_path.expanduser().resolve()
+    odir = out_dir.expanduser().resolve()
+    odir.mkdir(parents=True, exist_ok=True)
+    info = probe_video(src)
+    n_scanned, yg_spans, corner_frames = _scan_yg_all_frames(
+        src, yg_min_yellow=yg_min_yellow, yg_min_green=yg_min_green,
+    )
+    floating_spans = (
+        _scan_floating_bipolar(src, info, template_path, float_step=float_step, float_thresh=float_thresh)
+        if template_path is not None
+        else []
+    )
+    proof_items: list[tuple[str, int]] = []
+    for sp in yg_spans:
+        proof_items.append((f"YG f={sp['start']}..{sp['end']} (pk={sp['peak_frame']})", int(sp["peak_frame"])))
+    for sp in floating_spans:
+        proof_items.append((f"FL-{sp['orientation'][0].upper()} f={sp['start']}..{sp['end']} r={sp['peak_score']}", int(sp["peak_frame"])))
+    proof_path = odir / "leaks_proof.jpg"
+    if proof_items:
+        fidxs = sorted({fi for _, fi in proof_items})
+        fmap = _read_exact_frames(src, info, fidxs)
+        tiles: list[tuple[str, np.ndarray]] = []
+        for lbl, fi in proof_items:
+            if fi in fmap:
+                fr = fmap[fi]
+                if lbl.startswith("FL-"):
+                    fr = np.clip((fr.astype(np.float32) / 255.0) ** 0.70 * 255.0, 0, 255).astype(np.uint8)
+                tiles.append((lbl, fr))
+        if tiles:
+            sheet = build_contact_sheet(tiles, cols=4, tile_w=480, tile_h=270)
+            cv2.imwrite(str(proof_path), sheet, [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+    out = {
+        "video": str(src),
+        "frames_scanned": n_scanned,
+        "yg_spans": yg_spans,
+        "corner_frames": corner_frames,
+        "floating_spans": floating_spans,
+        "proof_sheet": str(proof_path) if proof_path.exists() else None,
+        "elapsed_s": round(time.time() - t0, 2),
+    }
+    (odir / "leaks.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out

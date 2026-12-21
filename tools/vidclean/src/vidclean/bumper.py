@@ -470,6 +470,46 @@ def _inpaint_window_outside_in(
             _clear_mps()
 
 
+def yg_bouncing_mango_mask(
+    crop_bgr: np.ndarray,
+    *,
+    dilate_px: int = 27,
+    max_area_px: int = 65000,
+    prox_px: int = 29,
+) -> np.ndarray:
+    """Detect ENTIRE bright mango yellow blob(s) touching a green leaf (never leaves bottom half of bouncing icon)."""
+    ch, cw = crop_bgr.shape[:2]
+    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    yellow = ((hh >= 12) & (hh <= 40) & (ss >= 130) & (vv >= 145)).astype(np.uint8) * 255
+    green = ((hh >= 35) & (hh <= 88) & (ss >= 90) & (vv >= 80)).astype(np.uint8) * 255
+    if int(cv2.countNonZero(yellow)) < 35 or int(cv2.countNonZero(green)) < 8:
+        return np.zeros((ch, cw), dtype=np.uint8)
+    pk = max(3, prox_px | 1)
+    p_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pk, pk))
+    g_dil = cv2.dilate(green, p_kern)
+    y_dil = cv2.dilate(yellow, p_kern)
+    # Keep ENTIRE connected yellow component if ANY pixel of it touches the dilated green leaf
+    comb = np.zeros((ch, cw), dtype=np.uint8)
+    n_lbl, lbl_map, stats, _ = cv2.connectedComponentsWithStats(yellow, connectivity=8)
+    kept_y = np.zeros((ch, cw), dtype=np.uint8)
+    for lb in range(1, n_lbl):
+        if int(stats[lb, cv2.CC_STAT_AREA]) < 35:
+            continue
+        cm = lbl_map == lb
+        if np.any(cm & (g_dil > 0)):
+            kept_y[cm] = 255
+    if int(cv2.countNonZero(kept_y)) < 35:
+        return np.zeros((ch, cw), dtype=np.uint8)
+    g_near_y = cv2.bitwise_and(green, y_dil)
+    comb = _remove_small_cc(cv2.bitwise_or(kept_y, g_near_y), 35)
+    dk = max(3, dilate_px | 1)
+    md = cv2.dilate(comb, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dk, dk)))
+    if max_area_px > 0 and int(cv2.countNonZero(md)) > max_area_px:
+        return np.zeros((ch, cw), dtype=np.uint8)
+    return md
+
+
 def clean_bumper_entry_swirls(
     pp: _MovingProPainterRunner,
     frames: list[np.ndarray],
@@ -587,9 +627,9 @@ def remove_center_bumpers(
     print(f"[vidclean:bumper] Detected {len(windows)} center bumper window(s) ({len(active_wins)} active): {active_wins[:6]}")
 
     cap_c = cv2.VideoCapture(str(clean_path))
-    pad_pre = 32 if len(windows) >= 2 else 16
-    all_padded = [(max(0, a - pad_pre), min(total - 1, b + 16)) for a, b in windows]
-    active_padded = [(max(0, a - pad_pre), min(total - 1, b + 16)) for a, b in active_wins]
+    pad_pre = 45 if len(windows) >= 2 else 24
+    all_padded = [(max(0, a - pad_pre), min(total - 1, b + 24)) for a, b in windows]
+    active_padded = [(max(0, a - pad_pre), min(total - 1, b + 24)) for a, b in active_wins]
     raw_by_occ: list[dict[int, np.ndarray]] = []
     cap_r = cv2.VideoCapture(str(src_raw))
     rel_len = max(b - a + 1 for a, b in all_padded)
@@ -650,6 +690,9 @@ def remove_center_bumpers(
                     if int(cv2.countNonZero(yg)) >= 450:
                         yg_d = cv2.dilate(yg, k_dil)
                         base_m[iy1:iy2, ix1:ix2] = np.maximum(base_m[iy1:iy2, ix1:ix2], yg_d)
+                bm = yg_bouncing_mango_mask(fr_i[by1:by2, bx1:bx2])
+                if np.any(bm):
+                    base_m = np.maximum(base_m, bm)
                 masks.append(base_m)
         else:
             masks = calibrate_bumper_masks_single(frames, roi)
