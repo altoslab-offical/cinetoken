@@ -7549,3 +7549,27 @@ GitHub commit 與 Release 連結。
 **因此交給 Helium 的正式狀態維持 HOLD。**
 
 接下來最值得做的是保留目前有效成果，補齊可靠驗收，針對真正存在的瑕疵進行最小範圍修復。只要還有任何讓 Tommy 一眼看出來的問題，就繼續處理，直到影片真正達到可以直接交貨的品質。
+
+
+---
+
+## Addendum: Astra 6.3 Five-Round Acceptance Hardening (V5.4d Verified, 2026-12-22)
+
+Applied and independently verified on `10767_v5.mp4` (`4082f`, `bt709/tv`, `12141db3c8f2...`) and `18149_v54d.mp4` (`4123f`, `smpte170m/unknown/unknown/tv`, `8d3d717cdd0f...`, **`VERDICT: ACCEPT (SHIP)` / `BLOCKERS: NONE`**).
+
+### Mandatory Automated Command Before Any Delivery
+```bash
+tools/vidclean/.venv/bin/vidclean verify-delivery <src.mp4> <candidate.mp4> --plan <shots.json> --out-dir <qa_dir> --json
+```
+- **Fail-closed OCR positive control** (`gates.verify_ocr_positive_control`): prevents silent `[]` Vision errors (`ocrmac` returns `[]` on `(False, None)`) from passing G3.
+- **Full 64-char ADTS audio SHA-256** (`delivery.verify_audio_exact`): never truncate audio hash checks to 12 chars.
+- **Temporal seam & ping-pong flicker audit** (`delivery.audit_temporal_seams`): checks `start-1 -> start`, `end -> end+1` block MAD spikes and 3-frame `bright->dark->bright` reversals inside every repaired window.
+- **TRUE 1:1 native pixel proof strips** (`delivery.export_native_1to1_strip`): zero `cv2.resize`; never label resized montages as "100% native 1:1".
+- **Exact size & honest disclosures**: report `bytes`, `MiB`, and decimal `MB`; preserve source color tags (`smpte170m / unknown / unknown / tv` must not be mislabeled as full BT.709); delete superseded/rejected Release assets after uploading replacements; always state whether V5 was built from raw downloads or an earlier clean master.
+
+### Key Visual Repair Guardrails Learned From `18149`
+1. **Never rely on `untouched_psnr` alone** — it averages the best 9/16 tiles and can stay `>49 dB` even when an entire hand (`f2880`) is erased.
+2. **Never blend `stride=12` or older smeared outputs across moving character outlines / eyeglass frames** — `V5_old` mixed into `f2475` collapsed black eyeglass frame contrast from `73.16` to `0.16`.
+3. **Match adjacent frame Y-plane slopes across every repair boundary** — hard cutoffs caused single-frame pops at `f2439->2440` (`61.90 -> 0.23`), `f2479->2480` (`28.12 -> 9.57`), `f2637->2638` (`14.55 -> 1.38`), and `f2641->2642` (`51.12 -> 1.21`).
+4. **Always use color-exact `vidclean.v4.io` pipes** — never round-trip `smpte170m` frames through `cv2.VideoCapture` + bare `ffmpeg bgr24->yuv420p` (dropped PSNR by ~7 dB).
+5. **Stabilize neon/glow edges with wide-sigma smooth non-binary masks + temporal mean** — prevents 6px checkerboard sparkle (`f1484 MAD 22.64 -> 1.83`, `f1485 22.09 -> 0.72`).

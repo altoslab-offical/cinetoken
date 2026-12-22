@@ -1,5 +1,15 @@
 # HANDOFF — CineToken
 
+## v5.4d（2026-12-22）：Astra 6.3 獨立五輪驗收防呆整合（交接必用）
+- **`10767` + `18149` 已通過 `gpt-6.3-astra` 最終獨立簽核：`VERDICT: ACCEPT (SHIP)` / `BLOCKERS: NONE`**（已發布至 Release `v20261222-v5` 與手機對照頁）。
+- 將 Astra 5 輪驗收揪出的所有實戰缺口直接固化進 `tools/vidclean` 硬閘門，確保接手方 `anti` 套用後達同樣品質：
+  1. **`gates.verify_ocr_positive_control()`**：`gate_ocr()` 開跑前強制測合成字 `TEST 2026 HELLO`，防 Apple Vision 靜默回空 `[]` 誤判 PASS（`ocrmac` 吞錯問題）。
+  2. **`delivery.verify_audio_exact()`**：比對 **完整 64 碼** ADTS 音軌 SHA-256（不再只比前 12 碼），不符直接 fail-closed。
+  3. **`delivery.audit_temporal_seams()`**：自動抓邊界單幀跳變（`boundary_jump`）與 3 幀乒乓閃爍（`pingpong_flicker`），精準攔截 `f2439→2440`、`f2479→2480`、`f1480–1486`、`f2640–2642` 類事故。
+  4. **`delivery.export_native_1to1_strip()`**：嚴格無縮放 **TRUE 1:1 原生裁切圖**（禁用 `cv2.resize`），報告同時記錄精確 `bytes / mib / decimal_mb`。
+  5. **新 CLI 指令 `vidclean verify-delivery <src.mp4> <out.mp4> --plan <shots.json> --out-dir <qa_dir> --json`**：一鍵跑完上述全部硬閘門，任一失敗直接回傳 exit code `1`；`render_plan` 同步納入 `audio_exact` 與 `seam_audit`。
+  6. 新增 [docs/VIDCLEAN_HANDOFF_SOP.md](docs/VIDCLEAN_HANDOFF_SOP.md) 頂部 **v5.4d Astra 6.3 防呆鐵律**、[docs/VIDCLEAN_V5_HELIUM_PLAYBOOK.md](docs/VIDCLEAN_V5_HELIUM_PLAYBOOK.md) 尾部實戰附錄與 `tests/test_astra_gates.py`。
+
 ## v1.8.1（2026-12-21）：vidclean v3.2 非破壞性 Patch Layer 與交接 SOP
 - 針對交接開箱、修正效率與零漏檢畫質全面稽核，補齊 7 項真實缺口：
   1. `clean_bumper_entry_swirls` 接線進 `remove_center_bumpers` 與 `patch_layer._apply_bumper_shot`（預設自動清除，加 `max_area_px=95000` 人臉安全上限與 `touched_out` 記錄）。

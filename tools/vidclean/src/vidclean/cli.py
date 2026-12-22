@@ -731,6 +731,34 @@ def cmd_v4(args: argparse.Namespace) -> int:
     return 0 if rep["verdict"] == "PASS" else 2 if rep["verdict"] == "REVIEW" else 1
 
 
+def cmd_verify_delivery(args: argparse.Namespace) -> int:
+    from vidclean.v4.delivery import verify_delivery
+
+    plan = json.loads(Path(args.plan).read_text()) if args.plan else []
+    rep = verify_delivery(
+        Path(args.input),
+        Path(args.output),
+        Path(args.out_dir),
+        plan=plan,
+        ocr_step=args.ocr_step,
+    )
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    else:
+        g0 = rep["g0_structure"]
+        au = rep["audio_exact"]
+        oc = rep["g3_ocr"]
+        sm = rep["seam_audit"]
+        print(
+            f"[vidclean verify-delivery] verdict={rep['verdict']} "
+            f"G0={g0['passed']} audio_exact={au['exact_match']} "
+            f"OCR={oc['passed']} seam_flags={len(sm['flags'])} "
+            f"size={rep['size']['mib']}MiB/{rep['size']['decimal_mb']}MB "
+            f"report={Path(args.out_dir) / 'delivery_audit.json'}"
+        )
+    return 0 if rep["verdict"] == "PASS" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vidclean", description="0-token local video downloader & watermark remover")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -838,6 +866,18 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--step",type=int,default=3)
     check.add_argument("--report",required=True)
     check.set_defaults(func=cmd_audit_encoded)
+
+    vd = sub.add_parser(
+        "verify-delivery",
+        help="Fail-closed Astra-grade acceptance audit (G0 + full ADTS audio + OCR(+pos ctrl) + seam/flicker + true 1:1 strips)",
+    )
+    vd.add_argument("input", help="Source/reference video path")
+    vd.add_argument("output", help="Candidate cleaned video path")
+    vd.add_argument("--plan", help="Optional shots.json manifest for boundary/flicker/1:1 strip checks")
+    vd.add_argument("--out-dir", required=True, help="Output directory for delivery_audit.json and 1:1 strips")
+    vd.add_argument("--ocr-step", type=int, default=3, help="G3 OCR frame step")
+    vd.add_argument("--json", action="store_true", help="Print full JSON report")
+    vd.set_defaults(func=cmd_verify_delivery)
 
     v4_p = sub.add_parser("v5", aliases=["v4"], help="Tracked overlays, cached window repair and post-encode audit")
     v4_p.add_argument("input", help="Input video file path")

@@ -220,11 +220,52 @@ def _ocr_both(args: tuple[int, np.ndarray]) -> tuple[int, list[tuple[str, float,
     return t, res, icons
 
 
-def gate_ocr(out: Path, info: VideoInfo, out_jpg: Path, *, step: int = 3, workers: int = 4) -> dict:
+def verify_ocr_positive_control() -> dict:
+    """Fail-closed positive control proving Apple Vision OCR is live (not silently returning [])."""
+    from vidclean.brand_ocr import ocr_frame
+
+    ctrl = np.full((120, 520, 3), 255, np.uint8)
+    cv2.putText(ctrl, "TEST 2026 HELLO", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 3)
+    try:
+        items = ocr_frame(ctrl)
+    except Exception as exc:
+        return {"passed": False, "detected": [], "error": repr(exc)}
+    detected = [t[0] for t in items]
+    ok = any("TEST" in txt.upper() for txt in detected)
+    return {
+        "passed": ok,
+        "detected": detected,
+        "error": None if ok else "OCR_POSITIVE_CONTROL_EMPTY",
+    }
+
+
+def gate_ocr(
+    out: Path,
+    info: VideoInfo,
+    out_jpg: Path,
+    *,
+    step: int = 3,
+    workers: int = 4,
+    check_control: bool = True,
+) -> dict:
     from concurrent.futures import ProcessPoolExecutor
 
     from vidclean.brand_ocr import is_brand
     from vidclean.v4.sprite_lock import THIRD_PARTY_RE
+
+    ctrl = verify_ocr_positive_control() if check_control else {"passed": True, "skipped": True}
+    if not ctrl["passed"]:
+        return {
+            "passed": False,
+            "error": ctrl.get("error") or "OCR_POSITIVE_CONTROL_FAILED",
+            "ocr_positive_control": ctrl,
+            "sampled": 0,
+            "hit_count": 0,
+            "hits": [],
+            "icon_hits": 0,
+            "icon_frames": [],
+            "jpg": None,
+        }
 
     hits, icon_hits, crops = [], [], []
     sampled = 0
@@ -255,6 +296,7 @@ def gate_ocr(out: Path, info: VideoInfo, out_jpg: Path, *, step: int = 3, worker
         cv2.imwrite(str(out_jpg), np.vstack([np.hstack(crops[i : i + 4]) for i in range(0, len(crops), 4)]))
     return {
         "passed": not hits and not icon_hits,
+        "ocr_positive_control": ctrl,
         "sampled": sampled,
         "hit_count": len(hits),
         "hits": hits,

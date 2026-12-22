@@ -4,6 +4,23 @@
 > **核心目標**：**100% 無痕看不到 Logo**、**原畫質清晰不色偏**、**單次 360p 掃描定位全部 5 類浮水印**、**單輪局部返工 15–45 秒內完成**、**預設免外部 API 金鑰（Zero-API）**。  
 > **鐵律**：**絕對不要對整部影片反覆重編碼；絕對不要跳過 `localize` / `validate-plan`、`zoom_sheet` 1:1 放大審核與 `verify_fidelity` + 30fps `scan-leaks` 硬關卡。**
 
+### v5.4d Astra 6.3 五輪獨立驗收防呆鐵律（2026-12-22，交接必守）
+
+> **一鍵交貨硬閘門**：任何候選母帶覆蓋正式檔或對外發布前，**必跑**：
+> ```bash
+> tools/vidclean/.venv/bin/vidclean verify-delivery <src.mp4> <candidate.mp4> --plan <shots.json> --out-dir <qa_dir> --json
+> ```
+> 任何一項硬閘門失敗都會回傳 **non-zero exit code**（fail-closed，禁止複製進母帶或網站）。
+
+| # | Astra 實戰抓到的真缺陷（`18149` 5 輪驗收） | 必守防呆規則（已寫入程式碼） |
+|---|---|---|
+| **1** | **`untouched_psnr` 假高分掩蓋局部誤刪**（`f2880` 手背整片抹掉但 PSNR 仍 49 dB） | `untouched_psnr` 只採計最好的 9/16 區塊，**不可單靠它判定通過**；必用 `verify-delivery` 輸出之 **零縮放 1:1 原生裁切圖**（禁止對宣稱「100% 原生」的圖跑 `cv2.resize`）與邊界前後連續檢查。 |
+| **2** | **Apple Vision OCR 靜默回空 `[]` 假 PASS**（沙盒／權限失敗時 `ocrmac` 吞掉錯誤回 `[]`） | `gates.verify_ocr_positive_control()` 強制先測合成字 `TEST 2026 HELLO`；失敗直接回傳 `passed: False, error: "OCR_POSITIVE_CONTROL_EMPTY"`，絕不允許空結果當 PASS。 |
+| **3** | **音軌比對只取 SHA-256 前 12 碼** | `delivery.verify_audio_exact()` 改比對 **完整 64 碼** ADTS 音軌 SHA-256，不符直接讓 `g0_structure.passed = False` 攔截交貨。 |
+| **4** | **單幀接縫跳變與 3 幀乒乓閃爍**（`f2439→2440` 突黑、`f2479→2480` 跳暗、`f1480–1486` 霓虹明暗交替、`f2640–2642` 黑塊突消） | `delivery.audit_temporal_seams()` 自動掃描每個修復窗的 `start-1→start`、`end→end+1` 16×16 區塊跳變與 3 幀往返振盪；修復遮罩**禁用**在移動人物／眼鏡框（`f2475` 對比曾從 `73.16` 崩至 `0.16`）上混用 `V5_old` 或 `stride=12` 硬切。 |
+| **5** | **二次重編造成色彩矩陣偏移**（OpenCV `VideoCapture` 忽視 `smpte170m` 造成 PSNR 掉 7 dB） | 讀寫一律走 `vidclean.v4.io.iter_frames` / `final_encode` 色彩精確 pipe，保留原始 `color_space / primaries / transfer / range` 標籤（含 `unknown` 不得虛報四項 `bt709`）。 |
+| **6** | **對外宣稱與實際檔案不一致** | Release／報告須區分 `MiB` 與十進位 `MB`、誠實標註是否以舊母帶為底重修（非原始檔）、`grid_review` 警示須人工覆核、`10767 f1` 類靜態開場 `lag_nonzero=1` 保留原始 `false` 並附人工覆核紀錄；重新發布時**務必刪除舊版被拒的 Release assets**。 |
+
 ### v4.0 品質優先＋高速量產（2026-12，目前預設入口）
 
 > **一鍵交接腳本**：單片 `bash scripts/run-vidclean-v4.sh input.mp4 out_clean_v4.mp4`；批次 `bash scripts/run-vidclean-v4.sh --dir ./raw ./clean`（自動偵測 `CUDA / MPS / CPU`、單 GPU 鎖 `/tmp/vidclean_gpu.lock`、`cwd=/tmp` 防遮蔽 stdlib `profile`、預設自動清理已結束的無損中繼檔，加 `--keep-intermediates` 才保留）。
