@@ -4,6 +4,17 @@
 > **核心目標**：**100% 無痕看不到 Logo**、**原畫質清晰不色偏**、**單次 360p 掃描定位全部 5 類浮水印**、**單輪局部返工 15–45 秒內完成**、**預設免外部 API 金鑰（Zero-API）**。  
 > **鐵律**：**絕對不要對整部影片反覆重編碼；絕對不要跳過 `localize` / `validate-plan`、`zoom_sheet` 1:1 放大審核與 `verify_fidelity` + 30fps `scan-leaks` 硬關卡。**
 
+### v4.0 品質優先＋高速量產（2026-12，目前預設入口）
+
+> **一鍵交接腳本**：單片 `bash scripts/run-vidclean-v4.sh input.mp4 out_clean_v4.mp4`；批次 `bash scripts/run-vidclean-v4.sh --dir ./raw ./clean`（自動偵測 `CUDA / MPS / CPU`、單 GPU 鎖 `/tmp/vidclean_gpu.lock`、`cwd=/tmp` 防遮蔽 stdlib `profile`、預設自動清理已結束的無損中繼檔，加 `--keep-intermediates` 才保留）。
+
+| 升級項目 | 核心機制 | 品質／速度收益 |
+|---|---|---|
+| **全無損中繼＋單次 CRF 16 封裝** | `s1/s3/s4/s5` 全程 `FFV1 bgr0`（`-g 1`），只有最後 `final_encode` 壓一次 `libx264 CRF 16 slow`＋原色彩空間／音軌 copy | 零世代畫質劣化，`untouched_psnr ~49 dB`、`lag=0` |
+| **G0–G6 硬閘門＋自動修復（<=2 輪）** | G0 結構、G1 飛球/插播（含 `detect_strict_mango_emblems`）、G2 雙向 Sprite 殘影、G3 正/鏡像 OCR、G4 四向非重疊 Laplacian、G5 `min(RAW, OUT)` 光流時域閃爍（`0.5×` DIS 加速 ~4×）、G6 拼圖 | 0-token 全片把關，自動濾掉輕微 G5 雜訊避免無意義重算 |
+| **16GB M3 防 Swap Thrash＋裝置自適應** | MPS 預設 `HIGH=0.45 / LOW=0.25`＋`raft_iters=6, neighbor_len=6`（CUDA 自動升 `8/8`），每批結束主動 `_release_mps()` | 避免 20GB SSD swap 拖慢，大幅縮短長片耗時 |
+| **靜態鏡頭無遮擋 Donor 快速直填** | `_try_static_donor_fill`：遮罩外 `diff med<2.0 / p95<6.0` 且 `>=99%` 像素有 `>=3` donor 幀時，直接 `nanmedian`＋1.2px 羽化略過 ProPainter | 靜態鏡頭零 GPU 耗時且比 AI 重畫更銳利 |
+
 ### v3.4 新增：1-Pass 預先全片定位 + 4 大零痕 VFX 引擎（2026-12）
 
 | 新能力 | 指令 / Mode | 適用場景與關鍵參數 | 實測表現（1080p 9m08s M3 16GB） |

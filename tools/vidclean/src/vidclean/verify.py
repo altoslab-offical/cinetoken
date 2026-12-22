@@ -585,3 +585,240 @@ def flicker_and_dropout_audit(
         "strip_jpg": str(strip_jpg) if (strip_jpg is not None and strip_saved) else None,
         "passed": passed,
     }
+
+
+def _local_gray_std(gray_f32: np.ndarray, ksize: int = 5) -> np.ndarray:
+    mean = cv2.boxFilter(gray_f32, -1, (ksize, ksize))
+    sq = cv2.boxFilter(gray_f32 * gray_f32, -1, (ksize, ksize))
+    return np.sqrt(np.maximum(sq - mean * mean, 0.0))
+
+
+def _measure_roi_blob_blur(
+    raw_fr: np.ndarray,
+    cln_fr: np.ndarray,
+    box: tuple[int, int, int, int],
+) -> dict | None:
+    """Measure sharpness collapse, flat-gray blob fraction, and seam jump inside one ROI box."""
+    h, w = cln_fr.shape[:2]
+    x, y, bw, bh = box
+    pad = 16
+    ox1, oy1 = max(0, x - pad), max(0, y - pad)
+    ox2, oy2 = min(w, x + bw + pad), min(h, y + bh + pad)
+    ix1, iy1 = max(0, x), max(0, y)
+    ix2, iy2 = min(w, x + bw), min(h, y + bh)
+    if ix2 - ix1 < 16 or iy2 - iy1 < 12 or ox2 - ox1 < 24 or oy2 - oy1 < 20:
+        return None
+    gc = cv2.cvtColor(cln_fr[oy1:oy2, ox1:ox2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gr = cv2.cvtColor(raw_fr[oy1:oy2, ox1:ox2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    in_m = np.zeros(gc.shape, dtype=bool)
+    in_m[iy1 - oy1 : iy2 - oy1, ix1 - ox1 : ix2 - ox1] = True
+    ring_m = ~in_m
+    if int(in_m.sum()) < 100 or int(ring_m.sum()) < 120:
+        return None
+    ring_lap = float(np.var(cv2.Laplacian(gc, cv2.CV_32F)[ring_m]))
+    ring_std = float(np.std(gc[ring_m]))
+    if ring_lap < 30.0 and ring_std < 10.0:
+        return None
+    in_lap = float(np.var(cv2.Laplacian(gc, cv2.CV_32F)[in_m]))
+    sharp_ratio = in_lap / max(ring_lap, 1.0)
+    lstd = _local_gray_std(gc, 5)
+    ring_lstd_med = float(np.median(lstd[ring_m]))
+    if ring_lstd_med >= 6.0:
+        flat_blob_frac = float(np.mean(lstd[in_m] < 1.8))
+    elif ring_lstd_med >= 3.0:
+        flat_blob_frac = float(np.mean(lstd[in_m] < 1.0))
+    else:
+        flat_blob_frac = 0.0
+
+    # Inner 4px vs outer 4px seam step compared against RAW step
+    in_u8 = in_m.astype(np.uint8)
+    er4 = cv2.erode(in_u8, np.ones((9, 9), np.uint8)) > 0
+    di4 = cv2.dilate(in_u8, np.ones((9, 9), np.uint8)) > 0
+    edge_in = in_m & (~er4)
+    edge_out = di4 & (~in_m)
+    seam_jump = 0.0
+    if np.any(edge_in) and np.any(edge_out):
+        c_step = abs(float(np.mean(gc[edge_in])) - float(np.mean(gc[edge_out])))
+        r_step = abs(float(np.mean(gr[edge_in])) - float(np.mean(gr[edge_out])))
+        seam_jump = max(0.0, c_step - r_step)
+
+    flagged = (
+        (ring_lap >= 45.0 and sharp_ratio < 0.25)
+        or (flat_blob_frac > 0.35)
+        or (seam_jump > 18.0)
+    )
+    return {
+        "ring_lap": round(ring_lap, 2),
+        "sharp_ratio": round(sharp_ratio, 3),
+        "flat_blob_frac": round(flat_blob_frac, 3),
+        "seam_jump": round(seam_jump, 2),
+        "flagged": bool(flagged),
+    }
+
+
+def roi_blob_blur_audit(
+    raw_path: Path,
+    clean_path: Path,
+    roi_boxes_by_frame: dict[int, tuple[int, int, int, int]],
+    *,
+    max_samples: int = 48,
+    start_time: float = 0.0,
+) -> dict:
+    """Layer-1 zero-token hard gate catching flat gray blobs or blurry smudges inside watermark ROIs."""
+    if not roi_boxes_by_frame:
+        return {"passed": True, "sampled": 0, "flagged_frames": [], "worst_sharp_ratio": 1.0, "max_flat_blob_frac": 0.0, "max_seam_jump": 0.0, "reason": "no_roi"}
+    raw_info = probe_video(raw_path)
+    fps = raw_info.fps or 30.0
+    start_off = int(round(start_time * fps))
+    cap_c = cv2.VideoCapture(str(clean_path))
+    cap_r = cv2.VideoCapture(str(raw_path))
+    clean_tot = int(cap_c.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+    valid_keys = sorted(k for k in roi_boxes_by_frame if 0 <= k < clean_tot)
+    if not valid_keys:
+        cap_c.release()
+        cap_r.release()
+        return {"passed": True, "sampled": 0, "flagged_frames": [], "worst_sharp_ratio": 1.0, "max_flat_blob_frac": 0.0, "max_seam_jump": 0.0, "reason": "empty_keys"}
+    picks = [valid_keys[int(i)] for i in np.linspace(0, len(valid_keys) - 1, min(max_samples, len(valid_keys)), dtype=int)]
+    sampled = 0
+    flagged_frames: list[dict] = []
+    worst_sharp = 99.0
+    max_flat = 0.0
+    max_seam = 0.0
+    for fi in picks:
+        cap_c.set(cv2.CAP_PROP_POS_FRAMES, fi)
+        cap_r.set(cv2.CAP_PROP_POS_FRAMES, start_off + fi)
+        ok_c, fc = cap_c.read()
+        ok_r, fr = cap_r.read()
+        if not ok_c or not ok_r or fc is None or fr is None:
+            continue
+        m = _measure_roi_blob_blur(fr, fc, roi_boxes_by_frame[fi])
+        if m is None:
+            continue
+        sampled += 1
+        worst_sharp = min(worst_sharp, m["sharp_ratio"])
+        max_flat = max(max_flat, m["flat_blob_frac"])
+        max_seam = max(max_seam, m["seam_jump"])
+        if m["flagged"]:
+            flagged_frames.append({"frame": fi, "time_s": round(fi / fps, 2), **m})
+    cap_c.release()
+    cap_r.release()
+    flat_hits = sum(1 for x in flagged_frames if x["flat_blob_frac"] > 0.35)
+    blur_hits = sum(1 for x in flagged_frames if x["ring_lap"] >= 45.0 and x["sharp_ratio"] < 0.25)
+    seam_hits = sum(1 for x in flagged_frames if x["seam_jump"] > 18.0)
+    failed = (max_flat > 0.50) or (flat_hits >= 2) or (blur_hits >= 3) or (seam_hits >= 3)
+    reason = "BLOB_OR_SMUDGE_DETECTED" if failed else "ok"
+    return {
+        "passed": not failed,
+        "sampled": sampled,
+        "flagged_count": len(flagged_frames),
+        "flagged_frames": flagged_frames[:20],
+        "worst_sharp_ratio": round(worst_sharp if sampled else 1.0, 3),
+        "max_flat_blob_frac": round(max_flat, 3),
+        "max_seam_jump": round(max_seam, 2),
+        "reason": reason,
+    }
+
+
+def _select_qa_windows(
+    clean_tot: int,
+    fps: float,
+    roi_boxes: dict[int, tuple[int, int, int, int]],
+    flagged_frames: list[dict] | None,
+    clip_len: int,
+    max_clips: int,
+) -> list[int]:
+    starts: list[int] = [0]
+    if flagged_frames:
+        ranked = sorted(flagged_frames, key=lambda d: (d.get("flat_blob_frac", 0.0), -d.get("sharp_ratio", 1.0)), reverse=True)
+        for item in ranked:
+            s = max(0, min(clean_tot - clip_len, int(item["frame"]) - clip_len // 2))
+            if all(abs(s - prev) >= clip_len for prev in starts):
+                starts.append(s)
+            if len(starts) >= max_clips:
+                break
+    for frac in (0.20, 0.45, 0.70, 0.90):
+        if len(starts) >= max_clips:
+            break
+        s = max(0, min(clean_tot - clip_len, int(clean_tot * frac)))
+        if roi_boxes and all(k not in roi_boxes for k in range(s, min(clean_tot, s + clip_len))):
+            continue
+        if all(abs(s - prev) >= clip_len for prev in starts):
+            starts.append(s)
+    return sorted(starts)[:max_clips]
+
+
+def build_roi_qa_video(
+    raw_path: Path,
+    clean_path: Path,
+    out_mp4: Path,
+    roi_boxes_by_frame: dict[int, tuple[int, int, int, int]],
+    *,
+    flagged_frames: list[dict] | None = None,
+    clip_sec: float = 2.0,
+    max_clips: int = 5,
+    crop_w: int = 560,
+    crop_h: int = 240,
+    start_time: float = 0.0,
+    strip_png: Path | None = None,
+) -> dict:
+    """Layer-2 generator: build a ~10s 1:1 native-res side-by-side (RAW | CLEAN) ROI QA video."""
+    import subprocess
+
+    raw_info = probe_video(raw_path)
+    fps = raw_info.fps or 24.0
+    w, h = raw_info.width, raw_info.height
+    cw = min(w, (int(crop_w) // 2) * 2)
+    ch = min(h, (int(crop_h) // 2) * 2)
+    cap_c = cv2.VideoCapture(str(clean_path))
+    cap_r = cv2.VideoCapture(str(raw_path))
+    clean_tot = int(cap_c.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+    clip_len = max(12, int(round(clip_sec * fps)))
+    starts = _select_qa_windows(clean_tot, fps, roi_boxes_by_frame, flagged_frames, clip_len, max_clips)
+    start_off = int(round(start_time * fps))
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    enc = subprocess.Popen(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{cw * 2}x{ch}", "-r", f"{fps:.3f}", "-i", "pipe:0",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", str(out_mp4),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    assert enc.stdin is not None
+    sample_tiles: list[np.ndarray] = []
+    written = 0
+    default_box = next(iter(roi_boxes_by_frame.values()), (w // 4, h // 4, cw // 2, ch // 2))
+    try:
+        for bs in starts:
+            cap_c.set(cv2.CAP_PROP_POS_FRAMES, bs)
+            cap_r.set(cv2.CAP_PROP_POS_FRAMES, start_off + bs)
+            for k in range(clip_len):
+                ok_c, fc = cap_c.read()
+                ok_r, fr = cap_r.read()
+                if not ok_c or not ok_r or fc is None or fr is None:
+                    break
+                fi = bs + k
+                bx, by, bw, bh = roi_boxes_by_frame.get(fi, default_box)
+                cx, cy = bx + bw // 2, by + bh // 2
+                x1 = max(0, min(w - cw, cx - cw // 2))
+                y1 = max(0, min(h - ch, cy - ch // 2))
+                rt = fr[y1 : y1 + ch, x1 : x1 + cw].copy()
+                ct = fc[y1 : y1 + ch, x1 : x1 + cw].copy()
+                cv2.putText(rt, f"RAW f={fi} t={fi/fps:.2f}s", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 255), 2)
+                cv2.putText(ct, f"CLEAN 1:1", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 100), 2)
+                pair = np.hstack([rt, ct])
+                enc.stdin.write(pair.tobytes())
+                if k == clip_len // 2 and len(sample_tiles) < 6:
+                    sample_tiles.append(pair)
+                written += 1
+    finally:
+        enc.stdin.close()
+        enc.wait()
+        cap_c.release()
+        cap_r.release()
+    if strip_png is not None and sample_tiles:
+        strip_png.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(strip_png), np.vstack(sample_tiles))
+    return {"out_mp4": str(out_mp4), "strip_png": str(strip_png) if strip_png else None, "frames": written, "windows": starts}

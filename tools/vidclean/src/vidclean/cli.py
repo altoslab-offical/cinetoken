@@ -10,6 +10,7 @@ import re
 import sys
 from pathlib import Path
 
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.45")
 os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.25")
 
@@ -332,6 +333,8 @@ def cmd_clean(args: argparse.Namespace) -> int:
             start_time=args.start,
             duration_limit=args.duration,
             hw=args.hw,
+            clean_props=args.clean_props,
+            decision_qa=args.decision_qa,
         )
 
     if args.json:
@@ -681,6 +684,19 @@ def _add_patch_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParse
     ai_p.set_defaults(func=cmd_setup_ai)
 
 
+def cmd_v4(args: argparse.Namespace) -> int:
+    from vidclean.v4.run import run_v4
+
+    rep = run_v4(
+        Path(args.input).expanduser(), Path(args.out).expanduser(), Path(args.work_dir).expanduser(),
+        max_heal=args.max_heal, ocr_step=args.ocr_step,
+        reuse_logo_stage=Path(args.reuse_logo_stage).expanduser() if args.reuse_logo_stage else None,
+        keep_intermediates=args.keep_intermediates,
+    )
+    print(json.dumps({"verdict": rep["verdict"], "report": str(Path(args.work_dir).expanduser() / "v4_report.json")}, ensure_ascii=False))
+    return 0 if rep["verdict"] == "PASS" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vidclean", description="0-token local video downloader & watermark remover")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -723,6 +739,8 @@ def build_parser() -> argparse.ArgumentParser:
     clean_p.add_argument("--sheet", help="Verification montage JPEG path")
     clean_p.add_argument("--report", help="JSON report output path")
     clean_p.add_argument("--hw", action="store_true", help="Use Apple VideoToolbox hardware encoder")
+    clean_p.add_argument("--clean-props", action="store_true", help="Also run in-scene AI prop brand removal (off by default)")
+    clean_p.add_argument("--decision-qa", action="store_true", help="Optionally invoke gemini-decision-2 on final verify sheet")
     clean_p.add_argument("--json", action="store_true", help="Emit single JSON result object on stdout")
     clean_p.set_defaults(func=cmd_clean)
 
@@ -773,6 +791,16 @@ def build_parser() -> argparse.ArgumentParser:
     uia_p.set_defaults(func=cmd_ui_apply)
 
     _add_patch_subparsers(sub)
+
+    v4_p = sub.add_parser("v4", help="V4 quality-first: lossless stages + hard 0-token gates + auto-heal + ONE final encode")
+    v4_p.add_argument("input", help="Input video file path")
+    v4_p.add_argument("--out", required=True, help="Output cleaned MP4 path")
+    v4_p.add_argument("--work-dir", required=True, help="Working directory (lossless stages, caches, gate reports)")
+    v4_p.add_argument("--max-heal", type=int, default=2, help="Auto-heal rounds before hard failure")
+    v4_p.add_argument("--ocr-step", type=int, default=3, help="G3 OCR frame step (forward + flipped)")
+    v4_p.add_argument("--reuse-logo-stage", help="Reuse an existing lossless S1 (logo) stage file")
+    v4_p.add_argument("--keep-intermediates", action="store_true", help="Keep lossless stage FFV1 videos after final encode")
+    v4_p.set_defaults(func=cmd_v4)
 
     return parser
 

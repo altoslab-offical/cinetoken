@@ -41,11 +41,18 @@ echo "[3/4] Downloading SAM 2.1 Tiny checkpoint (149 MB, Apple Silicon MPS) ..."
 
 echo "[4/4] Verifying imports, CLI, and CineToken bridge (NO external Gemini API key required) ..."
 "$VENV_DIR/bin/vidclean" --help >/dev/null
-"$VENV_DIR/bin/python" -c "import cv2, torch, sam2, simple_lama_inpainting, vidclean.patch_layer; print('vidclean v3.2 imports OK (mps=' + str(torch.backends.mps.is_available()) + ')')"
+"$VENV_DIR/bin/python" -c "
+import cv2, torch, sam2
+import vidclean.engines.roi_inpaint, vidclean.patch_layer, vidclean.v4.run, vidclean.v4.gates, vidclean.v4.pill_v4, vidclean.v4.orb, vidclean.v4.fill
+dev = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
+print(f'vidclean v4 imports OK (device={dev})')
+"
 if [ -x "$ROOT/.venv/bin/ct" ]; then
   "$ROOT/.venv/bin/ct" clean --doctor
 else
   echo "Main CineToken .venv not found yet. Once installed, verify with: .venv/bin/ct clean --doctor"
 fi
-echo "Done. Optional headless API mode: export GEMINI_API_KEY=... (NOT required inside Antigravity)."
+echo "Done. Quick V4 run: bash scripts/run-vidclean-v4.sh input.mp4 output_clean_v4.mp4"
+echo "Batch V4 run: bash scripts/run-vidclean-v4.sh --dir ./raw ./clean"
+echo "Optional headless API mode: export GEMINI_API_KEY=... (NOT required inside Antigravity)."
 echo "Optional override: export CINETOKEN_VIDCLEAN_PYTHON=$VENV_DIR/bin/python"

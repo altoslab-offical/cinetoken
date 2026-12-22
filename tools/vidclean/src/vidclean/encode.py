@@ -12,6 +12,31 @@ import numpy as np
 from vidclean.probe import VideoInfo
 
 _VALID_PIX_FMTS = {"yuv420p", "yuv420p10le", "yuv422p", "yuv444p"}
+
+# V4 single-encode: when enabled, every intermediate stage writes RGB-lossless FFV1 (bgr0, all-intra)
+# so only the final `final_encode()` performs a lossy BGR->YUV conversion + H.264 encode.
+_LOSSLESS_INTERMEDIATE = False
+
+
+class lossless_intermediates:
+    """Context manager routing `build_encode_vf` / `build_video_encode_args` to FFV1 bgr0."""
+
+    def __enter__(self) -> "lossless_intermediates":
+        global _LOSSLESS_INTERMEDIATE
+        self._prev = _LOSSLESS_INTERMEDIATE
+        _LOSSLESS_INTERMEDIATE = True
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        global _LOSSLESS_INTERMEDIATE
+        _LOSSLESS_INTERMEDIATE = self._prev
+
+
+def lossless_active() -> bool:
+    return _LOSSLESS_INTERMEDIATE
+
+
+_FFV1_ARGS = ["-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "16", "-slicecrc", "0", "-pix_fmt", "bgr0"]
 _VALID_MATRICES = {"bt709", "bt601", "bt470", "bt470bg", "smpte170m", "smpte240m", "bt2020"}
 
 
@@ -51,6 +76,8 @@ def build_decode_vf(info: VideoInfo) -> list[str]:
 
 def build_encode_vf(info: VideoInfo) -> list[str]:
     """FFmpeg `-vf` args for exact BGR24->YUV rawvideo pipes matching source color matrix/range."""
+    if _LOSSLESS_INTERMEDIATE:
+        return []
     cs, cp, ct, cr = _resolve_color_params(info)
     mat = _scale_matrix_name(cs or "bt709")
     rng = _scale_range_name(cr)
@@ -71,6 +98,8 @@ def build_video_encode_args(
     preset: str = "fast",
 ) -> list[str]:
     """Build FFmpeg video encoder args preserving source fidelity and explicit BT.709 metadata."""
+    if _LOSSLESS_INTERMEDIATE:
+        return list(_FFV1_ARGS)
     is_hevc = info.codec_name.lower() in {"hevc", "h265"}
     args: list[str] = []
 

@@ -29,7 +29,7 @@ from vidclean.verify import corner_banner_audit, flicker_and_dropout_audit, ocr_
 
 
 def choose_dual_logo_mode(max_alpha: float, quality: str = "invisible") -> str:
-    """Route ALL invisible-grade floating logos to adaptive-stride ProPainter (0 shimmer); fast mode: inpaint."""
+    """Video-12 v3.6 parity: always route invisible quality to temporal ProPainter (fast mode: unblend)."""
     _ = max_alpha
     if quality != "invisible":
         return "inpaint"
@@ -175,6 +175,35 @@ def _build_verify_sheet(
     return out_jpg
 
 
+_PILL_RE_PAT = r"永久域名|中转域名|huangguoac|hgac\d*|黄果漫剧"
+
+
+def _has_pill_watermark(src: Path, info: VideoInfo) -> bool:
+    """Fast 6-frame OCR probe detecting floating glass-pill variants before running tracked_dual."""
+    import re
+    from vidclean.brand_ocr import ocr_frame
+
+    pat = re.compile(_PILL_RE_PAT, re.IGNORECASE)
+    cap = cv2.VideoCapture(str(src))
+    if not cap.isOpened():
+        return False
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or max(1, int(info.duration * (info.fps or 24.0)))
+    hits = 0
+    try:
+        for frac in (0.15, 0.30, 0.45, 0.60, 0.75, 0.88):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min(total - 1, int(total * frac))))
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                continue
+            if any(pat.search(txt) for txt, _, _ in ocr_frame(fr, max_side=1280)):
+                hits += 1
+                if hits >= 2:
+                    return True
+    finally:
+        cap.release()
+    return False
+
+
 def _run_dual_branch(
     src: Path,
     dst: Path,
@@ -189,16 +218,13 @@ def _run_dual_branch(
     use_vlm: bool = False,
     brand_desc: str | None = None,
     skip_heuristic_props: bool = False,
+    clean_props: bool = False,
 ) -> tuple[str, dict, dict | None]:
-    try:
-        sprites, traj = calibrate_and_track(src, info, banners, work_dir=work_dir)
-    except RuntimeError as exc:
-        if "Both sides failed sprite OCR brand check" not in str(exc):
-            raise
+    if _has_pill_watermark(src, info):
         from vidclean.engines.pill_dual import run_pill_dual
 
-        print("[vidclean:dual] Falling back to compact floating-pill engine (pill_dual) ...")
-        run_pill_dual(
+        print("[vidclean:dual] Detected floating glass-pill variant -> routing directly to pill_dual ...")
+        pill_res = run_pill_dual(
             src,
             dst,
             info,
@@ -207,7 +233,25 @@ def _run_dual_branch(
             start_time=start_time,
             duration_limit=duration_limit,
         )
-        return "pill_inpaint", {}, None
+        return str(pill_res.get("logo_mode", "pill_unblend")), {}, pill_res.get("pill_traj")
+    try:
+        sprites, traj = calibrate_and_track(src, info, banners, work_dir=work_dir)
+    except RuntimeError as exc:
+        if "Both sides failed sprite OCR brand check" not in str(exc):
+            raise
+        from vidclean.engines.pill_dual import run_pill_dual
+
+        print("[vidclean:dual] Falling back to two-stage alpha-unblend pill engine (pill_dual) ...")
+        pill_res = run_pill_dual(
+            src,
+            dst,
+            info,
+            work_dir,
+            hw=hw,
+            start_time=start_time,
+            duration_limit=duration_limit,
+        )
+        return str(pill_res.get("logo_mode", "pill_unblend")), {}, pill_res.get("pill_traj")
     max_alpha = max((float(sp.alpha.max()) for sp in sprites.values()), default=0.0)
     logo_mode = choose_dual_logo_mode(max_alpha, quality=quality)
     traj_cache = work_dir / f"{src.stem}_traj.npz"
@@ -229,19 +273,20 @@ def _run_dual_branch(
     )
     if quality == "invisible":
         remove_center_bumpers(src, dst, info, work_dir, start_time=start_time, duration_limit=duration_limit)
-        if use_vlm:
-            from vidclean.prop_clean import remove_inscene_props_vlm
-            from vidclean.vlm_detect import HUANGGUO_BRAND_DESC
+        if clean_props:
+            if use_vlm:
+                from vidclean.prop_clean import remove_inscene_props_vlm
+                from vidclean.vlm_detect import HUANGGUO_BRAND_DESC
 
-            remove_inscene_props_vlm(
-                dst,
-                info,
-                work_dir,
-                brand_desc=brand_desc or HUANGGUO_BRAND_DESC,
-                hw=hw or True,
-            )
-        elif not skip_heuristic_props:
-            remove_inscene_props(dst, info, work_dir)
+                remove_inscene_props_vlm(
+                    dst,
+                    info,
+                    work_dir,
+                    brand_desc=brand_desc or HUANGGUO_BRAND_DESC,
+                    hw=hw or True,
+                )
+            elif not skip_heuristic_props:
+                remove_inscene_props(dst, info, work_dir)
     return logo_mode, sprites, traj
 
 
@@ -275,23 +320,51 @@ def _verify_dual_output(
         audit = ocr_audit(dst, ocr_jpg, step=ocr_step, start_time=start_time)
 
     res_rep: dict | None = None
-    if traj is not None and sprites:
+    is_pill_traj = isinstance(traj, dict) and "pill_w" in traj
+    if traj is not None and sprites and not is_pill_traj:
         try:
             res_rep = residual_report(src, dst, traj, sprites, res_jpg, step=res_step, start_time=start_time)
         except RuntimeError:
             res_rep = None
 
+    from vidclean.verify import roi_blob_blur_audit
+
+    roi_boxes: dict[int, tuple[int, int, int, int]] = {}
+    if is_pill_traj and traj is not None:
+        pw_arr, ph_arr = traj["pill_w"], traj["pill_h"]
+        for i in range(len(traj["x"])):
+            roi_boxes[i] = (int(traj["x"][i]), int(traj["y"][i]), int(pw_arr[i]), int(ph_arr[i]))
+    elif traj is not None and sprites:
+        present_arr = traj.get("present", traj["valid"])
+        for i in range(len(present_arr)):
+            if not present_arr[i]:
+                continue
+            sp_key = "L" if traj["sprite_side"][i] == 0 else "R"
+            sp = sprites.get(sp_key) or next(iter(sprites.values()))
+            sh, sw = sp.alpha.shape[:2]
+            roi_boxes[i] = (int(round(float(traj["x"][i]))), int(round(float(traj["y"][i]))), sw, sh)
+
+    blob_rep = roi_blob_blur_audit(src, dst, roi_boxes, start_time=start_time) if roi_boxes else {"passed": True, "flagged_frames": [], "worst_sharp_ratio": 1.0, "max_flat_blob_frac": 0.0, "reason": "no_roi"}
     corner = corner_banner_audit(dst, banners, raw_path=src, start_time=start_time)
-    fd = flicker_and_dropout_audit(src, dst, traj, sprites, banners, start_time=start_time, strip_jpg=strip_jpg)
+    fd = (
+        flicker_and_dropout_audit(src, dst, None if is_pill_traj else traj, sprites, banners, start_time=start_time, strip_jpg=strip_jpg)
+    )
+    hit_times = [round(float(h.get("time_s", 0.0)), 2) for h in audit.get("hits", [])[:20]]
     return {
         "brand_hits": int(audit.get("hit_count", 0)),
         "icon_hits": int(audit.get("icon_hits", 0)),
         "corner_hits": int(corner.get("corner_hits", 0)),
         "ocr_sampled": int(audit.get("sampled", 0)),
         "touched_up": touched,
+        "inscene_prop_warning": bool(int(audit.get("hit_count", 0)) > 0 or int(audit.get("icon_hits", 0)) > 0),
+        "brand_hit_times_s": hit_times,
         "residual_pass": bool(res_rep["passed"]) if res_rep is not None else None,
         "residual_p95": round(float(res_rep["clean_p95"]), 4) if res_rep is not None else None,
         "residual_max": round(float(res_rep["clean_max"]), 4) if res_rep is not None else None,
+        "blob_blur_pass": bool(blob_rep["passed"]),
+        "blob_blur_worst_sharp_ratio": blob_rep.get("worst_sharp_ratio"),
+        "blob_blur_max_flat_frac": blob_rep.get("max_flat_blob_frac"),
+        "blob_blur_flagged": blob_rep.get("flagged_frames", [])[:12],
         "flicker_ratio": fd.get("banner_flicker_ratio"),
         "logo_flicker_ratio": fd.get("logo_flicker_ratio"),
         "logo_max_jump_ratio": fd.get("logo_max_jump_ratio"),
@@ -325,6 +398,7 @@ def _run_verify_and_build_result(
     duration_limit: float | None,
     hw: bool,
     t0: float,
+    decision_qa: bool = False,
 ) -> dict:
     clean_info = probe_video(dst)
     metrics: dict = {"ffprobe": _ffprobe_parity(info, clean_info, duration_limit)}
@@ -343,6 +417,7 @@ def _run_verify_and_build_result(
                 or dual_m["icon_hits"] > 0
                 or dual_m["corner_hits"] > 0
                 or dual_m["residual_pass"] is False
+                or dual_m.get("blob_blur_pass") is False
                 or dual_m["logo_dropouts"] > 0
                 or dual_m["flicker_pass"] is False
             ):
@@ -363,6 +438,8 @@ def _run_verify_and_build_result(
                 verdict = "FAIL"
         built = _build_verify_sheet(src, dst, sheet_path, start_time=start_time, banners=banners, rois=active_rois)
         out_sheet = str(built) if built.exists() else None
+        if decision_qa and out_sheet:
+            metrics["decision_qa"] = _run_optional_decision_qa(Path(out_sheet))
 
     result = {
         "verdict": verdict,
@@ -394,6 +471,26 @@ def _run_verify_and_build_result(
     return result
 
 
+def _run_optional_decision_qa(sheet_path: Path) -> dict:
+    """Optional gemini-decision-2 hook (only invoked with --decision-qa)."""
+    import shutil
+    import subprocess
+
+    exe = shutil.which("gemini-api")
+    if not exe:
+        return {"ran": False, "reason": "gemini-api not installed"}
+    cmd = [
+        exe, "decide", "-m", "gemini-decision-2",
+        "--file", str(sheet_path),
+        "--prompt", "Is there any visible watermark remnant, gray blob over a face, or heavy blurry smudge in the cleaned panels?",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return {"ran": proc.returncode == 0, "rc": proc.returncode, "stdout": proc.stdout[:500], "stderr": proc.stderr[:300]}
+    except Exception as exc:
+        return {"ran": False, "reason": str(exc)}
+
+
 def clean_video_invisible(
     src: Path,
     dst: Path,
@@ -411,8 +508,10 @@ def clean_video_invisible(
     start_time: float = 0.0,
     duration_limit: float | None = None,
     hw: bool = False,
+    clean_props: bool = False,
+    decision_qa: bool = False,
 ) -> dict:
-    """Run invisible-grade watermark removal (optional Gemini VLM + SAM 2.1 Tiny) + mandatory QA."""
+    """Run two-stage v3.5 watermark removal (alpha unblend + residual stroke fill) + Layer-1 QA."""
     from vidclean.vlm_detect import HUANGGUO_BRAND_DESC, gemini_api_available
 
     _ = brands
@@ -453,6 +552,7 @@ def clean_video_invisible(
             use_vlm=use_vlm,
             brand_desc=eff_brand_desc,
             skip_heuristic_props=agent_vlm,
+            clean_props=clean_props,
         )
     else:
         if not active_rois:
@@ -478,4 +578,5 @@ def clean_video_invisible(
         banners=banners, sprites=sprites, traj=traj, active_rois=active_rois,
         use_vlm=use_vlm, agent_vlm=agent_vlm, eff_brand_desc=eff_brand_desc,
         verify=verify, start_time=start_time, duration_limit=duration_limit, hw=hw, t0=t0,
+        decision_qa=decision_qa,
     )

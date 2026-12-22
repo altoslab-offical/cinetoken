@@ -180,6 +180,140 @@ def _bootstrap_bad_sides(video_path: Path, sprites: dict[str, LogoSprite]) -> di
     return out
 
 
+def _refine_sprite_via_donors(
+    src: Path,
+    info: VideoInfo,
+    sp_old: LogoSprite,
+    traj: dict[str, np.ndarray],
+    side: str,
+    max_pairs: int = 24,
+) -> LogoSprite | None:
+    """Extract zero-cloud studio-grade sprite alpha via DIS-flow same-shot donor subtraction `(I-B)/(W-B)`."""
+    side_int = 0 if side == "L" else 1
+    xs, ys = traj["x"], traj["y"]
+    valid = traj.get("present", traj["valid"])
+    sp_side = traj["sprite_side"]
+    scores = traj.get("scores", np.ones(len(xs), dtype=np.float32))
+    n = len(xs)
+    sh, sw = sp_old.alpha.shape[:2]
+    cands = [i for i in range(30, max(30, n - 30)) if valid[i] and int(sp_side[i]) == side_int and float(scores[i]) >= 0.25]
+    if len(cands) < 3:
+        cands = [i for i in range(30, max(30, n - 30)) if valid[i] and int(sp_side[i]) == side_int]
+    if len(cands) < 3:
+        return None
+    picks = [cands[int(k)] for k in np.linspace(0, len(cands) - 1, min(80, len(cands)), dtype=int)]
+    cap = cv2.VideoCapture(str(src))
+    if not cap.isOpened():
+        return None
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+    alphas: list[np.ndarray] = []
+    try:
+        for fi in picks:
+            if len(alphas) >= max_pairs:
+                break
+            tx, ty = int(round(float(xs[fi]))), int(round(float(ys[fi])))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+            ok_i, fr_i = cap.read()
+            if not ok_i or fr_i is None:
+                continue
+            h, w = fr_i.shape[:2]
+            wx1, wy1 = max(0, tx - 6), max(0, ty - 6)
+            wx2, wy2 = min(w, tx + sw + 6), min(h, ty + sh + 6)
+            if wx2 - wx1 < sw or wy2 - wy1 < sh:
+                continue
+            gw = cv2.cvtColor(fr_i[wy1:wy2, wx1:wx2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+            sc_i, loc_i = _match_sobel_bipolar(
+                cv2.Sobel(gw, cv2.CV_32F, 1, 0, ksize=3),
+                cv2.Sobel(gw, cv2.CV_32F, 0, 1, ksize=3),
+                sp_old.gx, sp_old.gy,
+            )
+            if sc_i < 0.28:
+                continue
+            xi, yi = wx1 + int(loc_i[0]), wy1 + int(loc_i[1])
+            pad = 32
+            rx1, ry1 = max(0, xi - pad), max(0, yi - pad)
+            rx2, ry2 = min(w, xi + sw + pad), min(h, yi + sh + pad)
+            if rx2 - rx1 < sw + 8 or ry2 - ry1 < sh + 8:
+                continue
+            ci = fr_i[ry1:ry2, rx1:rx2]
+            gi = cv2.cvtColor(ci, cv2.COLOR_BGR2GRAY)
+            rh, rw = ci.shape[:2]
+            grid_x, grid_y = np.meshgrid(np.arange(rw, dtype=np.float32), np.arange(rh, dtype=np.float32))
+            for delta in (30, -30, 48, -48, 20, -20, 65, -65):
+                fj = fi + delta
+                if fj < 0 or fj >= n:
+                    continue
+                xj, yj = int(round(float(xs[fj]))), int(round(float(ys[fj])))
+                if valid[fj] and abs(xj - xi) < 24 and abs(yj - yi) < 24:
+                    continue
+                cap.set(cv2.CAP_PROP_POS_FRAMES, fj)
+                ok_j, fr_j = cap.read()
+                if not ok_j or fr_j is None:
+                    continue
+                cj = fr_j[ry1:ry2, rx1:rx2]
+                fl = dis.calc(gi, cv2.cvtColor(cj, cv2.COLOR_BGR2GRAY), None)
+                mx, my = grid_x + fl[:, :, 0], grid_y + fl[:, :, 1]
+                wj = cv2.remap(cj, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+                ring = np.ones((rh, rw), dtype=bool)
+                ring[yi - ry1 : yi - ry1 + sh, xi - rx1 : xi - rx1 + sw] = False
+                if valid[fj]:
+                    jx1, jy1 = max(0, xj - rx1), max(0, yj - ry1)
+                    jx2, jy2 = min(rw, xj + sw - rx1), min(rh, yj + sh - ry1)
+                    if jx2 > jx1 and jy2 > jy1:
+                        ring[jy1:jy2, jx1:jx2] = False
+                if int(ring.sum()) < 64:
+                    continue
+                if float(np.mean(np.abs(wj[ring] - ci.astype(np.float32)[ring]))) >= 5.0:
+                    continue
+                pi = ci[yi - ry1 : yi - ry1 + sh, xi - rx1 : xi - rx1 + sw].astype(np.float32)
+                bj = wj[yi - ry1 : yi - ry1 + sh, xi - rx1 : xi - rx1 + sw]
+                a_est = np.mean((pi - bj) / np.maximum(248.0 - bj, 45.0), axis=2)
+                a_est[np.mean(bj, axis=2) > 205.0] = np.nan
+                if valid[fj]:
+                    px_m = mx[yi - ry1 : yi - ry1 + sh, xi - rx1 : xi - rx1 + sw] + rx1
+                    py_m = my[yi - ry1 : yi - ry1 + sh, xi - rx1 : xi - rx1 + sw] + ry1
+                    ov = (px_m >= xj) & (px_m < xj + sw) & (py_m >= yj) & (py_m < yj + sh)
+                    a_est[ov] = np.nan
+                if int(np.isfinite(a_est).sum()) >= int(0.40 * sh * sw):
+                    alphas.append(a_est)
+                    break
+    finally:
+        cap.release()
+    if len(alphas) < 3:
+        return None
+    stack = np.stack(alphas, axis=0)
+    cnt = np.sum(np.isfinite(stack), axis=0)
+    a_med = np.clip(np.nan_to_num(np.nanmedian(stack, axis=0), nan=0.0), 0.0, 0.72).astype(np.float32)
+    a_med[cnt < 2] = 0.0
+    a_clean = np.where(a_med > 0.04, a_med, 0.0).astype(np.float32)
+    fg_u8 = cv2.morphologyEx((a_clean > 0.04).astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n_l, lbls, st, _ = cv2.connectedComponentsWithStats(fg_u8, connectivity=8)
+    keep = np.zeros_like(fg_u8)
+    for cid in range(1, n_l):
+        if int(st[cid, cv2.CC_STAT_AREA]) >= 12:
+            keep[lbls == cid] = 255
+    a_clean = np.where(keep > 0, a_clean, 0.0).astype(np.float32)
+    bridge = cv2.morphologyEx(keep, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (55, 29)))
+    bn_l, b_lbls, b_st, _ = cv2.connectedComponentsWithStats(bridge, connectivity=8)
+    if bn_l > 1:
+        main_lbl = 1 + int(np.argmax(b_st[1:, cv2.CC_STAT_AREA]))
+        a_clean = np.where(b_lbls == main_lbl, a_clean, 0.0).astype(np.float32)
+    ys_nz, xs_nz = np.where(a_clean > 0.04)
+    if len(xs_nz) < 120:
+        return None
+    cy1, cy2 = max(0, int(ys_nz.min()) - 4), min(a_clean.shape[0], int(ys_nz.max()) + 5)
+    cx1, cx2 = max(0, int(xs_nz.min()) - 4), min(a_clean.shape[1], int(xs_nz.max()) + 5)
+    a_clean = a_clean[cy1:cy2, cx1:cx2].copy()
+    fill_frac = float((a_clean > 0.04).mean())
+    if float(a_clean.max()) < 0.12 or not (0.08 <= fill_frac <= 0.48):
+        return None
+    new_sp = _sprite_from_alpha(a_clean, side)
+    if not _sprite_has_brand(new_sp) and fill_frac > 0.42:
+        return None
+    print(f"[vidclean:calib] Donor Sprite {side}: pairs={len(alphas)}, shape={a_clean.shape}, max_alpha={a_clean.max():.3f}, fill_frac={fill_frac:.3f}")
+    return new_sp
+
+
 def refine_sprites_from_traj(
     src: Path,
     info: VideoInfo,
@@ -188,7 +322,7 @@ def refine_sprites_from_traj(
     max_frames: int = 160,
     min_score: float = 0.40,
 ) -> dict[str, LogoSprite]:
-    """Re-estimate each side sprite over up to 160 trajectory frames with big-kernel solid disc recovery."""
+    """Re-estimate each side sprite via DIS-flow donor subtraction first, with k_big morphological fallback."""
     af = traj["anchor_frames"]
     ax = traj["anchor_x"]
     ay = traj["anchor_y"]
@@ -205,6 +339,11 @@ def refine_sprites_from_traj(
     failed_sides: list[str] = []
     try:
         for side, sp_old in sprites.items():
+            donor_sp = _refine_sprite_via_donors(src, info, sp_old, traj, side)
+            if donor_sp is not None:
+                refined[side] = donor_sp
+                refined_ok.append(side)
+                continue
             side_int = 0 if side == "L" else 1
             cand_indices = [
                 idx
@@ -257,7 +396,7 @@ def refine_sprites_from_traj(
                     + cv2.matchTemplate(gy_w, sp_old.gy, cv2.TM_CCOEFF_NORMED)
                 ) * 0.5
                 _, mv_w, _, ml_w = cv2.minMaxLoc(res_w)
-                if mv_w < 0.35:
+                if mv_w < 0.26:
                     continue
                 px = wx1 + int(ml_w[0])
                 py = wy1 + int(ml_w[1])
@@ -285,8 +424,8 @@ def refine_sprites_from_traj(
                 aligned_big.append(cbig)
 
             print(f"[vidclean:calib] Side {side}: candidates={len(spaced)}, valid_aligned={len(aligned55)}")
-            if len(aligned55) < 25:
-                print(f"[vidclean:calib] WARN side={side} valid_aligned={len(aligned55)} < 25")
+            if len(aligned55) < 10:
+                print(f"[vidclean:calib] WARN side={side} valid_aligned={len(aligned55)} < 10")
                 failed_sides.append(side)
                 continue
 
@@ -345,8 +484,20 @@ def refine_sprites_from_traj(
         cap.release()
 
     if not refined_ok:
-        raise RuntimeError(f"Both sides failed refine_sprites_from_traj for {src.name}")
+        print(f"[vidclean:calib] WARN refine_sprites_from_traj fell back to initial OCR-verified sprites for {src.name}")
+        return dict(sprites)
 
+    if "L" in refined_ok and "R" in refined_ok:
+        a_l, a_r = refined["L"].alpha, refined["R"].alpha
+        sh_diff = abs(a_l.shape[0] - a_r.shape[0]) / float(max(1, a_l.shape[0]))
+        sw_diff = abs(a_l.shape[1] - a_r.shape[1]) / float(max(1, a_l.shape[1]))
+        if abs(float(a_l.max()) - float(a_r.max())) > 0.08 or sh_diff > 0.12 or sw_diff > 0.12:
+            best_s = "L" if float(a_l.max()) <= float(a_r.max()) else "R"
+            other_s = "R" if best_s == "L" else "L"
+            picks = _pick_orientation_for_sides(src, refined[best_s].alpha, [other_s])
+            chosen, _, _, _ = picks[other_s]
+            refined[other_s] = _sprite_from_alpha(chosen, other_s)
+            print(f"[vidclean:calib] Unified noisy side {other_s} from clean donor side {best_s}")
     if failed_sides:
         good_s = refined_ok[0]
         picks = _pick_orientation_for_sides(src, refined[good_s].alpha, failed_sides)
@@ -864,6 +1015,26 @@ def _match_sobel_bipolar(
     return float(abs(minv)), minl
 
 
+def _rescue_strong_anchors(present: np.ndarray, i: int, j: int, seg_af: np.ndarray, seg_asc: np.ndarray) -> None:
+    strong_idx = np.where(seg_asc >= 0.35)[0]
+    if len(strong_idx) == 0:
+        return
+    grp: list[int] = [int(strong_idx[0])]
+
+    def _mark_grp(g: list[int]) -> None:
+        if len(g) >= 2 or float(seg_asc[g[0]]) >= 0.45:
+            present[max(i, int(seg_af[g[0]]) - 3) : min(j, int(seg_af[g[-1]]) + 4)] = True
+
+    for si in strong_idx[1:]:
+        si_i = int(si)
+        if int(seg_af[si_i]) - int(seg_af[grp[-1]]) <= 15:
+            grp.append(si_i)
+        else:
+            _mark_grp(grp)
+            grp = [si_i]
+    _mark_grp(grp)
+
+
 def _compute_present_mask(traj: dict[str, np.ndarray]) -> np.ndarray:
     """Gate floating-logo removal to sub-segments where >=25% of anchors have score >= 0.35."""
     valid = traj["valid"]
@@ -897,8 +1068,90 @@ def _compute_present_mask(traj: dict[str, np.ndarray]) -> np.ndarray:
                 sub_sc = seg_asc[sub_m]
                 if len(sub_sc) > 0 and float(np.mean(sub_sc >= 0.22)) >= 0.20:
                     present[sa:sb] = True
+            # Expand active spans outward ±30f within the same (valid, side) run so lead-in/out frames
+            # before the first / after the last anchor (e.g. after a >30f gap) are still checked by Stage A/B.
+            seg_pres = present[i:j].copy()
+            if np.any(seg_pres):
+                k_pad = 30
+                idx_true = np.where(seg_pres)[0]
+                rs = idx_true[0]
+                for idx_k in range(1, len(idx_true)):
+                    if idx_true[idx_k] > idx_true[idx_k - 1] + 1:
+                        re = idx_true[idx_k - 1] + 1
+                        present[i + max(0, rs - k_pad) : i + min(j - i, re + k_pad)] = True
+                        rs = idx_true[idx_k]
+                re = idx_true[-1] + 1
+                present[i + max(0, rs - k_pad) : i + min(j - i, re + k_pad)] = True
+            _rescue_strong_anchors(present, i, j, seg_af, seg_asc)
         i = j
     return present
+
+
+def _bridge_gap_points(
+    g0: int, g1: int, valid: np.ndarray, x: np.ndarray, y: np.ndarray, sp_side: np.ndarray,
+    target_side: int, af: np.ndarray, ax: np.ndarray, ay: np.ndarray, asc: np.ndarray,
+) -> list[tuple[float, float, float]]:
+    n = len(valid)
+    pts: list[tuple[float, float, float]] = []
+    left = [t for t in range(g0 - 1, max(-1, g0 - 13), -1) if valid[t] and int(sp_side[t]) == target_side][:3]
+    right = [t for t in range(g1, min(n, g1 + 12)) if valid[t] and int(sp_side[t]) == target_side][:3]
+    for t in sorted(left):
+        pts.append((float(t), float(x[t]), float(y[t])))
+    in_gap = (af >= g0) & (af < g1) & (asc >= 0.35)
+    for fi, x_i, y_i in zip(af[in_gap], ax[in_gap], ay[in_gap]):
+        pts.append((float(fi), float(x_i), float(y_i)))
+    for t in right:
+        pts.append((float(t), float(x[t]), float(y[t])))
+    pts.sort(key=lambda p: p[0])
+    dedup: list[tuple[float, float, float]] = []
+    for p in pts:
+        if not dedup or p[0] > dedup[-1][0]:
+            dedup.append(p)
+    return dedup
+
+
+def _fill_gap_values(pts: list[tuple[float, float, float]], g0: int, g1: int, x: np.ndarray, y: np.ndarray) -> None:
+    fs = np.array([p[0] for p in pts], dtype=np.float64)
+    xs = np.array([p[1] for p in pts], dtype=np.float64)
+    ys = np.array([p[2] for p in pts], dtype=np.float64)
+    t_eval = np.arange(g0, g1, dtype=np.float64)
+    if len(pts) < 3:
+        x[g0:g1] = np.interp(t_eval, fs, xs).astype(np.float32)
+        y[g0:g1] = np.interp(t_eval, fs, ys).astype(np.float32)
+        return
+    px_v = PchipInterpolator(fs, xs, extrapolate=False)(t_eval)
+    py_v = PchipInterpolator(fs, ys, extrapolate=False)(t_eval)
+    x[g0:g1] = np.where(np.isfinite(px_v), px_v, np.interp(t_eval, fs, xs)).astype(np.float32)
+    y[g0:g1] = np.where(np.isfinite(py_v), py_v, np.interp(t_eval, fs, ys)).astype(np.float32)
+
+
+def repair_traj_gaps(traj: dict[str, np.ndarray], *, max_gap: int = 20) -> dict[str, np.ndarray]:
+    """Bridge short ~valid flicker gaps using neighboring valid frames + strong anchors, then refresh `present`."""
+    valid, x, y, sp_side = traj["valid"].copy(), traj["x"].copy(), traj["y"].copy(), traj["sprite_side"].copy()
+    af, ax, ay, asc = traj["anchor_frames"], traj["anchor_x"], traj["anchor_y"], traj["anchor_scores"]
+    n, i = len(valid), 0
+    while i < n:
+        if valid[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and not valid[j]:
+            j += 1
+        same_nb = i > 0 and j < n and valid[i - 1] and valid[j] and int(sp_side[i - 1]) == int(sp_side[j])
+        has_strong = bool(np.any((af >= i) & (af < j) & (asc >= 0.35)))
+        if j - i <= max_gap and (same_nb or has_strong):
+            votes = [int(sp_side[k]) for k in (i - 1, j) if 0 <= k < n and valid[k]]
+            target_side = int(sp_side[i]) if not votes else (1 if sum(votes) * 2 >= len(votes) else 0)
+            pts = _bridge_gap_points(i, j, valid, x, y, sp_side, target_side, af, ax, ay, asc)
+            if len(pts) >= 2:
+                _fill_gap_values(pts, i, j, x, y)
+                valid[i:j] = True
+                sp_side[i:j] = target_side
+        i = j
+    out = dict(traj)
+    out.update(valid=valid, x=x, y=y, sprite_side=sp_side)
+    out["present"] = _compute_present_mask(out)
+    return out
 
 
 def _sprite_shapes_vec(sprites: dict[str, LogoSprite]) -> np.ndarray:
@@ -935,9 +1188,10 @@ def track_logo_trajectory(
             and len(traj["sprite_shapes"]) == 4
             and np.array_equal(traj["sprite_shapes"].astype(np.int32), expected_shapes)
         )
-        if cur_ver == 5 and shapes_ok:
-            if "present" not in traj:
-                traj["present"] = _compute_present_mask(traj)
+        if cur_ver in (5, 6) and shapes_ok:
+            if cur_ver < 6 or "present" not in traj:
+                traj = repair_traj_gaps(traj)
+                traj["traj_ver"] = np.array([6], dtype=np.int32)
                 np.savez_compressed(cache_path, **traj)
             valid_pct = 100.0 * float(traj["valid"].mean()) if len(traj["valid"]) else 0.0
             present_pct = 100.0 * float(traj["present"].mean()) if len(traj["present"]) else 0.0
@@ -996,6 +1250,8 @@ def track_logo_trajectory(
         str(src),
         "-vf",
         f"scale={hw}:{hh}",
+        "-fps_mode",
+        "passthrough",
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -1150,9 +1406,9 @@ def track_logo_trajectory(
         "anchor_y": anchor_y,
         "anchor_scores": anchor_scores,
         "sprite_shapes": expected_shapes,
-        "traj_ver": np.array([5], dtype=np.int32),
+        "traj_ver": np.array([6], dtype=np.int32),
     }
-    traj["present"] = _compute_present_mask(traj)
+    traj = repair_traj_gaps(traj)
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(cache_path, **traj)
@@ -1628,10 +1884,10 @@ def _fit_unblend_params(
 
     best_score = float("inf")
     best_gw = (1.0, 218.0)
-    for g in (0.7, 0.85, 1.0, 1.15, 1.3, 1.5):
+    for g in (0.65, 0.80, 0.90, 1.0, 1.10, 1.25):
         a_eff = np.clip(g * a3, 0.0, 0.92)
         denom = np.maximum(1.0 - a_eff, 0.25)
-        for W in (200.0, 218.0, 240.0, 255.0):
+        for W in (220.0, 238.0, 248.0, 255.0):
             clean = np.clip((patch - a_eff * W) / denom, 0.0, 255.0)
             c_gray = 0.114 * clean[:, :, 0] + 0.587 * clean[:, :, 1] + 0.299 * clean[:, :, 2]
             gx_c = cv2.Sobel(c_gray, cv2.CV_32F, 1, 0, ksize=3)[active2d]
@@ -1676,7 +1932,11 @@ def _unblend_floating_logo(
     clean = np.clip(clean, floor_val, 255.0)
     is_sub = np.min(patch, axis=2, keepdims=True) > 236.0
     out = np.where(active & (~is_sub), clean, patch)
-    frame[fy1:fy2, fx1:fx2] = out.astype(np.uint8)
+    out_u8 = out.astype(np.uint8)
+    opaque_2d = (a_eff[:, :, 0] > 0.72) & (~is_sub[:, :, 0])
+    if np.any(opaque_2d):
+        out_u8 = cv2.inpaint(out_u8, opaque_2d.astype(np.uint8) * 255, 2, cv2.INPAINT_TELEA)
+    frame[fy1:fy2, fx1:fx2] = out_u8
 
 
 def _round8(val: float) -> int:
@@ -1779,18 +2039,10 @@ def run_tracked_dual(
         mt = cv2.dilate(mt, tight_kern)
         sprite_tight_masks[k] = mt
 
+        # Thin-stroke native silhouette for ProPainter: keep interior gaps open so eyes/mouths/details
+        # visible between strokes survive cleanly (requires zero-cloud donor sprite; no brick fill!).
         mp = (eff_a > 0.035).astype(np.uint8) * 255
-        mp = cv2.morphologyEx(mp, cv2.MORPH_CLOSE, close_11)
-        cnts, _ = cv2.findContours(mp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if cnts:
-            cv2.drawContours(mp, cnts, -1, 255, cv2.FILLED)
-        if mp.shape[1] >= 200:
-            rx1, rx2 = (mp.shape[1] - 170, mp.shape[1]) if k == "L" else (0, 170)
-            m_end_p = mp[:, rx1:rx2]
-            c_end_p, _ = cv2.findContours(m_end_p, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if c_end_p:
-                cv2.drawContours(m_end_p, [cv2.convexHull(max(c_end_p, key=cv2.contourArea))], -1, 255, cv2.FILLED)
-        mp = cv2.dilate(mp, pp_kern)
+        mp = cv2.dilate(mp, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
         sprite_pp_masks[k] = mp
 
     lama = _BatchedLamaMPS(target_hw=lama_size)
@@ -1820,7 +2072,7 @@ def run_tracked_dual(
     dec_cmd.extend(["-i", str(src)])
     if duration_limit is not None:
         dec_cmd.extend(["-t", f"{duration_limit:.3f}"])
-    dec_cmd.extend([*build_decode_vf(info), "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
+    dec_cmd.extend([*build_decode_vf(info), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
 
     enc_cmd = [
         "ffmpeg",
@@ -2523,9 +2775,9 @@ def run_tracked_dual(
                             propainter,
                             pp_crops,
                             pp_masks,
-                            max_w=384,
-                            max_h=176,
-                            scale=0.65,
+                            max_w=512,
+                            max_h=256,
+                            scale=0.85,
                             base_step=1,
                             max_kf_chunk=16,
                             raft_iters=2,
@@ -2699,6 +2951,18 @@ def run_tracked_dual(
                     )
 
                     prot_full = _build_protect_mask(i, f, solid_rect=True) if brand_sweep else None
+                    # Exact 1px full-res lock before unblending prevents sub-pixel ghost ringing
+                    rx1_l, ry1_l = max(0, lx - 3), max(0, ly - 3)
+                    rx2_l, ry2_l = min(info.width, lx + sw + 3), min(info.height, ly + sh + 3)
+                    if rx2_l - rx1_l >= sw and ry2_l - ry1_l >= sh:
+                        g_l = cv2.cvtColor(f[ry1_l:ry2_l, rx1_l:rx2_l], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                        sc_l, loc_l = _match_sobel_bipolar(
+                            cv2.Sobel(g_l, cv2.CV_32F, 1, 0, ksize=3),
+                            cv2.Sobel(g_l, cv2.CV_32F, 0, 1, ksize=3),
+                            sp.gx, sp.gy,
+                        )
+                        if sc_l >= 0.24:
+                            lx, ly = rx1_l + int(loc_l[0]), ry1_l + int(loc_l[1])
 
                     _unblend_floating_logo(f, sp, lx, ly, g=med_g, W=med_w)
 

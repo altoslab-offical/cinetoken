@@ -165,11 +165,12 @@ class PipelineSmokeTest(unittest.TestCase):
         from vidclean.engines.roi_inpaint import harmonize_inpaint_patch
         from vidclean.pipeline import choose_dual_logo_mode
 
+        # Video-12 v3.6 parity: all invisible-quality floating logos route to temporal ProPainter
         self.assertEqual(choose_dual_logo_mode(0.68, "invisible"), "propainter")
         self.assertEqual(choose_dual_logo_mode(0.45, "invisible"), "propainter")
-        # Semi-transparent logos (e.g. 10586 max_alpha=0.35) MUST use temporal ProPainter, never 2D LaMa
         self.assertEqual(choose_dual_logo_mode(0.35, "invisible"), "propainter")
-        self.assertEqual(choose_dual_logo_mode(0.68, "fast"), "inpaint")
+        self.assertEqual(choose_dual_logo_mode(0.85, "invisible"), "propainter")
+        self.assertEqual(choose_dual_logo_mode(0.85, "fast"), "inpaint")
 
         orig = np.full((120, 120, 3), 180.0, dtype=np.float32)
         rep = np.full((120, 120, 3), 160.0, dtype=np.float32)
@@ -341,6 +342,33 @@ class PipelineSmokeTest(unittest.TestCase):
             res = corner_banner_audit(cln_v, {"R": spec}, raw_path=raw_v)
             self.assertEqual(res["corner_hits"], 0)
             self.assertTrue(res["passed"])
+
+    def test_compute_present_mask_expands_lead_in_within_segment(self) -> None:
+        import numpy as np
+        from vidclean.engines.tracked_dual import _compute_present_mask
+
+        n = 260
+        valid = np.ones(n, dtype=bool)
+        valid[40] = False  # hard boundary before side=1 active run
+        side = np.zeros(n, dtype=np.int32)
+        side[41:200] = 1
+        side[200:] = 2  # side flip boundary at 200
+        # Gap > 30f between frame 70 (low) and frame 140 (high); lead-in frames 105..139 must be covered
+        traj = {
+            "valid": valid,
+            "side": side,
+            "anchor_frames": np.array([60, 70, 140, 150, 160, 175], dtype=np.int32),
+            "anchor_scores": np.array([0.05, 0.05, 0.50, 0.55, 0.60, 0.50], dtype=np.float32),
+        }
+        pres = _compute_present_mask(traj)
+        # Split between 70 and 140 is at 105 -> active [105, 200) expands -30f to [75, 200)
+        self.assertTrue(bool(pres[75]))
+        self.assertTrue(bool(pres[100]))
+        self.assertTrue(bool(pres[140]))
+        self.assertFalse(bool(pres[74]))
+        self.assertFalse(bool(pres[40]))
+        # Must NOT bleed across side flip at 200
+        self.assertFalse(bool(pres[200]))
 
 
 if __name__ == "__main__":
