@@ -1,7 +1,8 @@
-# AGENTS.md — CineToken v1.8 AI Execution Contract
+# AGENTS.md — CineToken v1.8.2 + vidclean V5.4d AI Execution Contract
 
+> **First read:** [AI_ONBOARDING.md](AI_ONBOARDING.md) (complete architecture logic, setup, workflow, and Astra 6.3 pitfalls).
 > For Antigravity (primary zero-API workflow), Claude Code, Codex, Cursor, or any MCP-compatible agent.
-> **Goal:** 0-leak watermark removal, maximum visual/audio quality, minimum token burn, **zero external API keys required**.
+> **Goal:** 0-leak watermark removal, maximum visual/audio quality, bit-exact audio, minimum token burn, **zero external API keys required**.
 
 ## 1. One-time Setup & Health Check
 
@@ -39,7 +40,12 @@ Read this before touching any media file. Violating rule #1 burned **383k input 
 | Job | Exact command / MCP tool |
 |---|---|
 | Watermark removal doctor | `ct clean --doctor` |
-| Watermark Stage 1 (BT.709 CRF 15 base) | `tools/vidclean/.venv/bin/vidclean clean in.mp4 --out base.mp4 --vlm agent --json` |
+| **V5.4d Default Entry** (lossless `FFV1 bgr0` + color-exact pipe + single GPU lock) | `bash scripts/run-vidclean-v5.sh in.mp4 out.mp4 _work/job [--plan shots.json]` |
+| **V5.4d Batch Mode** | `bash scripts/run-vidclean-v4.sh --dir raw_dir out_dir _work/batch` |
+| **V5.4d Shot-level Repair** (same-shot keyframes/donors) | `vidclean shot-plan in.mp4 --plan shots.json --out out.mp4 --work-dir _work/fix` |
+| **V5.4d Grid Texture Audit** | `vidclean audit-encoded out.mp4 --step 3 --report _work/grid.json` |
+| **V5.4d Mandatory Delivery Gate (fail-closed)** | `vidclean verify-delivery src.mp4 out.mp4 --plan shots.json --out-dir _work/qa --ocr-step 3 --json` |
+| Watermark Stage 1 (BT.709 CRF 15 base, v3.4 compat) | `tools/vidclean/.venv/bin/vidclean clean in.mp4 --out base.mp4 --vlm agent --json` |
 | **v3.4 Phase 0.5**: 1-pass upfront localization (360p@30fps VT + ANE OCR + shape matcher) | `vidclean localize in.mp4 --out-dir _work/loc [--template mango.png] --json` |
 | **v3.4 Phase 1**: Export discover sheets | `vidclean plan-sheets base.mp4 --out-dir _work/discover --json` |
 | **v3.4 Pre-flight**: Validate `edit_plan.json` | `vidclean validate-plan base.mp4 --plan edit_plan.json --json` |
@@ -76,7 +82,15 @@ Full deep playbook: **[docs/VIDCLEAN_HANDOFF_SOP.md](docs/VIDCLEAN_HANDOFF_SOP.m
 
 ## 5. Definition of Done (Never Skip)
 
-- **Watermark removal v3.2 (Non-Destructive Zero-API SOP — see [docs/VIDCLEAN_HANDOFF_SOP.md](docs/VIDCLEAN_HANDOFF_SOP.md))**:
+- **Watermark removal V5.4d (Astra 6.3 Hardened Delivery Gate — see [AI_ONBOARDING.md](AI_ONBOARDING.md) & [docs/VIDCLEAN_HANDOFF_SOP.md](docs/VIDCLEAN_HANDOFF_SOP.md))**:
+  1. **Use `run-vidclean-v5.sh` / `vidclean.v4.io` color-exact pipes** (lossless `FFV1 bgr0` intermediates + single `libx264 CRF 16` encode). Never use `cv2.VideoCapture` for color-tagged sources (`smpte170m` double-shift) and never claim 4/4 `bt709` when source tags are `unknown`.
+  2. **MUST pass `vidclean verify-delivery <src.mp4> <candidate.mp4> --plan <shots.json> --out-dir <qa_dir> --ocr-step 3 --json` with exit code `0`** (fail-closed):
+     - Full **64-char ADTS audio SHA-256** exact match (`delivery.verify_audio_exact()`).
+     - **Apple Vision OCR positive control** (`"TEST 2026 HELLO"`) must pass before forward/flipped OCR runs (prevents silent `[]` false PASS in restricted sandboxes).
+     - **`delivery.audit_temporal_seams()`**: zero unexpected boundary jumps (`start-1->start`, `end->end+1`) and zero 3-frame ping-pong flicker reversals.
+     - **TRUE 1:1 native strips** (`delivery.export_native_1to1_strip()`, zero `cv2.resize`) + exact `bytes / mib / decimal_mb`.
+  3. **Do NOT trust `untouched_psnr` alone** (best 9/16 tiles can mask a wiped hand/face). Visually inspect ALL TRUE 1:1 strips + actual `.mp4` playback (hands, faces, eyeglass frames, subtitles, neon backgrounds, corners). When republishing Releases, delete superseded rejected assets.
+- **Watermark removal v3.4 (Patch Layer workflow when doing complex multi-logo rework)**:
   1. **NEVER repeatedly re-encode the full video** (destroys sharpness and drifts BT.709 color). Build `base.mp4` once with exact BT.709 pipes (`scale=flags=accurate_rnd+full_chroma_int` + `setparams=` + `libx264 -crf 15`). `--vlm agent` automatically skips heuristic `remove_inscene_props` and secondary `touch_up` to protect `base.mp4`.
   2. **Plan once + `validate-plan`**: run `vidclean plan-sheets` -> fan out across 3–4 parallel vision subagents (`Gemini Helium (Medium)`) to produce `edit_plan.json` (ALL 4 modes accept `roi_px`/`roi_2d`/`box_2d`) -> MUST pass `vidclean validate-plan` (`ok: true`) before rendering.
   3. **Render disjoint CRF 10 chunks with `spec_hash` incremental cache**: run `vidclean render-patches` (unchanged spans hit cache, deleted spans auto-prune, rework completes in 15–45s per batch; `clean_bumper_entry_swirls` runs automatically with `max_area_px=95000` face safety).

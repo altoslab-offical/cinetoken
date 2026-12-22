@@ -1,16 +1,21 @@
 <p align="center"><img src="brand/logo-light.png" alt="CineToken" height="96"></p>
 
-# CineToken v1.8.2 (with Zero-API Antigravity-Native v3.4 Watermark Removal)
+# CineToken v1.8.2 (with vidclean V5.4d Zero-API Watermark Removal)
+
+> **🤖 接手方 AI 第一步請直接讀 [AI_ONBOARDING.md](AI_ONBOARDING.md)**（一頁看懂完整架構邏輯、安裝、V5.4d 標準流程、`verify-delivery` fail-closed 交貨硬閘門、以及 Astra 6.3 五輪驗收踩出的 6 大防呆鐵律）。
 
 **Text in, finished video out.**
 
-給 AI 用的剪輯編譯器 + **內建 v3.4 零痕、非破壞性無痕去浮水印引擎（`ct clean` / `vidclean`）**：
-- **預設免外部 API 金鑰（Antigravity 原生模式）**：`vidclean localize` 單次 360p@30fps 預先定位（9 分鐘 1080p 約 91s、零 VLM Token）→ `validate-plan` 秒級預檢 → 非破壞性 `CRF 10` disjoint patch chunks（支援 `planar_biharmonic`、`aligned_plate`、`floating_unblend`、`face_donor` 與高解析 stride-1 `floating_sweep`，`spec_hash` 增量快取 + 自動清舊 chunk，絕不重編底片）→ **1:1 原解析度 `BEFORE | AFTER` 放大審核 + 全片 `1fps` 盲審 + 30fps `scan-leaks`** → 單次 **BT.709 `libx264 -crf 15`** 封裝 ＋ `verify_fidelity` 硬關卡。
+給 AI 用的剪輯編譯器 + **內建 `vidclean` V5.4d 無痕去浮水印引擎（`ct clean` / `vidclean`）**：
+- **V5.4d 預設主線（品質優先、Zero-API）**：`bash scripts/run-vidclean-v5.sh <in.mp4> <out.mp4> _work/job [--plan <shots.json>]`（全無損 `FFV1 bgr0` 中繼 + `vidclean.v4.io` 色彩精確 pipe + 單次 `libx264 CRF 16` 封裝 + 單 GPU 鎖）→ 交貨前必跑 **`tools/vidclean/.venv/bin/vidclean verify-delivery <src.mp4> <out.mp4> --plan <shots.json> --out-dir <qa_dir> --ocr-step 3 --json`**（完整 64 碼 ADTS 音軌 SHA-256、Apple Vision OCR 正控制、邊界跳變／3 幀乒乓閃爍偵測、零縮放 TRUE 1:1 裁切圖，任一失敗直接 exit `1`）。
+- **v3.4 增量局部修補（複雜多浮水印）**：`vidclean localize` 單次 360p@30fps 預先定位 → `validate-plan` 秒級預檢 → 非破壞性 `CRF 10` disjoint patch chunks（支援 `planar_biharmonic`、`aligned_plate`、`floating_unblend`、`face_donor` 與高解析 stride-1 `floating_sweep`，`spec_hash` 增量快取）→ 1:1 原解析度 `BEFORE | AFTER` 審核 + 30fps `scan-leaks` → 單次封裝。
 - **選配無人值守 API 模式**：設定 `GEMINI_API_KEY` 後可加 `--vlm on` 全自動 CLI 執行。
 
-- **AI Agent 入口（必讀）**：[AGENTS.md](AGENTS.md)（短合約：省 Token 紀律、硬體鎖、驗收標準）
-- **去浮水印交接手冊與防呆 SOP（接手必讀）**：[docs/VIDCLEAN_HANDOFF_SOP.md](docs/VIDCLEAN_HANDOFF_SOP.md)（5 分鐘開箱、7 大踩坑復盤、高速局部返工 SOP、絕對品質紅線、30 秒排錯表）
-- **AI 詳細操作手冊**：[docs/AI_AGENT_GUIDE.md](docs/AI_AGENT_GUIDE.md)（無痕去浮水印、9:16 短影音、長片解說、CLI↔MCP 對照表、排錯表）
+- **AI 接手單一入口（必讀）**：[AI_ONBOARDING.md](AI_ONBOARDING.md)（架構邏輯、5 分鐘上手、V5.4d 硬閘門、6 大真實踩坑總表）
+- **AI Agent 執行合約**：[AGENTS.md](AGENTS.md)（短合約：省 Token 紀律、硬體鎖、DoD）
+- **去浮水印交接細部手冊**：[docs/VIDCLEAN_HANDOFF_SOP.md](docs/VIDCLEAN_HANDOFF_SOP.md)（Astra 6.3 鐵律、`edit_plan.json` 範本、30 秒排錯表）
+- **最新改動紀錄**：[HANDOFF.md](HANDOFF.md)（`v5.4d` 整合明細）｜**逐幀修片長手冊**：[docs/VIDCLEAN_V5_HELIUM_PLAYBOOK.md](docs/VIDCLEAN_V5_HELIUM_PLAYBOOK.md)
+- **AI 詳細剪輯操作手冊**：[docs/AI_AGENT_GUIDE.md](docs/AI_AGENT_GUIDE.md)（9:16 短影音、長片解說、CLI↔MCP 對照表）
 - 設計與研究見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；片型技能總機見 [skills/cinetoken-omni/SKILL.md](skills/cinetoken-omni/SKILL.md)（依片型只載入一個 mode 檔）。
 
 ## 安裝（一次）
