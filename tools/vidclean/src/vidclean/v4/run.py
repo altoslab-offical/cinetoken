@@ -1,4 +1,4 @@
-"""V4 quality-first orchestrator: lossless stages -> hard gates -> auto-heal (<=2) -> ONE final encode."""
+"""Tracked overlay repair with bounded retries and post-encode verification."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 import shutil
 import time
 from pathlib import Path
+from collections.abc import Mapping
 
 import cv2
 import numpy as np
@@ -14,11 +15,11 @@ import numpy as np
 from vidclean import encode as enc
 from vidclean.probe import VideoInfo, probe_video
 from vidclean.v4 import gates
-from vidclean.v4.io import final_encode, iter_frames, read_frames, shot_cut_flags, stream_patch
+from vidclean.v4.io import final_encode, iter_frames, read_frames
 
 
 def _log(msg: str) -> None:
-    print(f"[vidclean:v4] {msg}", flush=True)
+    print(f"[vidclean:v5] {msg}", flush=True)
 
 
 class _PP:
@@ -65,7 +66,7 @@ def _shot_map(video: Path, info: VideoInfo) -> tuple[set[int], dict[int, int]]:
 
 def _fill_stage(
     stage_in: Path, stage_out: Path, info: VideoInfo, masks: dict[int, np.ndarray], cuts: set[int],
-    ctx: int = 8, batch: int = 260, chunk: int = 24, max_side: int = 640,
+    ctx: int = 8, batch: int = 96, chunk: int = 24, max_side: int = 640, stats: dict | None = None,
 ) -> int:
     """Single-pass streaming rolling-window fill -> lossless FFV1 pipe (bounds RAM, zero re-seeks)."""
     import subprocess
@@ -97,7 +98,7 @@ def _fill_stage(
         sub = {t: masks[t] for t in range(core_lo, core_hi + ctx) if t in masked_set and t in frames}
         if sub:
             for t, pl in fill_masked(
-                _PP.get(), frames, sub, cuts, chunk=chunk, ctx=ctx, max_side=max_side, only_frames=core_set,
+                _PP.get(), frames, sub, cuts, chunk=chunk, ctx=ctx, max_side=max_side, only_frames=core_set, stats=stats,
             ).items():
                 if pl:
                     crops_done.add(t)
@@ -144,7 +145,6 @@ def stage_logo(src: Path, out: Path, info: VideoInfo, work: Path) -> tuple[str, 
     from vidclean.engines.tracked_dual import calibrate_and_track, calibrate_banners, run_tracked_dual
     from vidclean.pipeline import _has_pill_watermark
 
-    banners = calibrate_banners(src)
     if _has_pill_watermark(src, info):
         from vidclean.v4.pill_v4 import fill_pill_stage, pill_and_banner_masks
 
@@ -156,6 +156,7 @@ def stage_logo(src: Path, out: Path, info: VideoInfo, work: Path) -> tuple[str, 
         meta["subtitles"] = fill_pill_stage(_PP.get(), mid, out, info, pill_m, cuts)
         _log(f"pill stage subtitles: {meta['subtitles']['restored']}/{meta['subtitles']['frames']} restored, unresolved={len(meta['subtitles']['unresolved'])}")
         return "pill_v4_temporal", {}, traj, {"pill_meta": meta}
+    banners = calibrate_banners(src)
     sprites, traj = calibrate_and_track(src, info, banners, work_dir=work)
     run_tracked_dual(
         src, out, info, hw=False, stride=2, logo_mode="propainter", banner_scale=0.60,
@@ -252,34 +253,57 @@ def _discover_and_lock(stage_in: Path, info: VideoInfo, shot_of: dict[int, int],
     return locked
 
 
-def stage_third_party(stage_in: Path, stage_out: Path, info: VideoInfo, shot_of: dict[int, int], cuts: set[int], work: Path, dilate_extra: int = 0) -> tuple[list, dict]:
-    from vidclean.v4.sprite_lock import sprite_masks_for_frame
+class SpriteMasks(Mapping):
+    """Store the trajectories once. Rasterize only the current sliding window."""
+    def __init__(self, locked, info):
+        self.locked, self.info = locked, info
+        self.frames = {t for sp in locked for seg in sp.segs for t in range(seg.t0, seg.t1+1)}
 
-    locked = _discover_and_lock(stage_in, info, shot_of, work)
-    masks: dict[int, np.ndarray] = {}
-    for sp in locked:
-        if dilate_extra:
-            sp.mask = cv2.dilate(sp.mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_extra + 1,) * 2))
-        for s in sp.segs:
-            for t in range(s.t0, s.t1 + 1):
-                m = sprite_masks_for_frame(sp, t, info.height, info.width)
-                if m is not None and np.any(m):
-                    masks[t] = np.maximum(masks.get(t, m), m)
-    n = _fill_stage(stage_in, stage_out, info, masks, cuts)
-    return locked, {"n_locked": len(locked), "filled_frames": n}
+    def __iter__(self):
+        return iter(self.frames)
+
+    def __len__(self):
+        return len(self.frames)
+
+    def __contains__(self,t):
+        return t in self.frames
+
+    def __getitem__(self,t):
+        from vidclean.v4.sprite_lock import sprite_masks_for_frame
+        if t not in self.frames:
+            raise KeyError(t)
+        out = np.zeros((self.info.height,self.info.width),np.uint8)
+        for sp in self.locked:
+            m = sprite_masks_for_frame(sp,t,*out.shape)
+            if m is not None:
+                np.maximum(out,m,out=out)
+        return out
+
+
+def stage_third_party(stage_in: Path, stage_out: Path, info: VideoInfo, shot_of: dict[int,int], cuts: set[int], work: Path, dilate_extra: int=0) -> tuple[list,dict]:
+    locked = _discover_and_lock(stage_in,info,shot_of,work)
+    if dilate_extra:
+        for sp in locked:
+            sp.mask=cv2.dilate(sp.mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*dilate_extra+1,)*2))
+    stats={}
+    n=_fill_stage(stage_in,stage_out,info,SpriteMasks(locked,info),cuts,stats=stats)
+    return locked, {"n_locked":len(locked),"filled_frames":n,"fill":stats}
 
 
 # ---------------------------------------------------------------- heal
 
-def heal_masks_from_gates(rep: dict, info: VideoInfo, probes: list, sprite_masks: dict[str, np.ndarray], round_i: int) -> dict[int, np.ndarray]:
+def heal_masks_from_gates(
+    rep: dict, info: VideoInfo, probes: list, sprite_masks: dict[str, np.ndarray], round_i: int
+) -> dict[int, np.ndarray]:
     masks: dict[int, np.ndarray] = {}
     grow = 2 + 2 * round_i
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1,) * 2)
     g2 = rep.get("g2_sprites", {}).get("sprites", {})
-    g5_frames = {
-        int(f["frame"]) for f in rep.get("g5_temporal", {}).get("flags", [])
+    g5_frames = [
+        (int(f["frame"]), f.get("xy"))
+        for f in rep.get("g5_temporal", {}).get("flags", [])
         if float(f.get("fter", 0.0)) >= 4.0 and float(f.get("e_in", 0.0)) >= 12.0
-    }
+    ]
     for pr in probes:
         r = g2.get(pr.name)
         bad: set[int] = set()
@@ -287,9 +311,11 @@ def heal_masks_from_gates(rep: dict, info: VideoInfo, probes: list, sprite_masks
             bad.update(r["fail_frames"])
             for t_end in r["stack_fail_end_frames"]:
                 bad.update(range(t_end - 15, t_end + 1))
-        for tf in g5_frames:
+        for tf, xy in g5_frames:
             if tf in pr.positions:
-                bad.add(tf)
+                x, y = pr.positions[tf]
+                if not xy or (x - 16 <= xy[0] <= x + pr.tw + 16 and y - 16 <= xy[1] <= y + pr.th + 16):
+                    bad.add(tf)
         if not bad:
             continue
         base = sprite_masks.get(pr.name)
@@ -298,19 +324,18 @@ def heal_masks_from_gates(rep: dict, info: VideoInfo, probes: list, sprite_masks
         if bool(getattr(pr, "flipped", False)):
             base = cv2.flip(base, 1)
         base = cv2.dilate(base, k)
-        for t0 in bad:
-            for t in range(t0 - 4, t0 + 5):
-                if t not in pr.positions:
-                    continue
-                x, y = pr.positions[t]
-                ix, iy = int(round(x)), int(round(y))
-                m = masks.get(t, np.zeros((info.height, info.width), np.uint8))
-                bh, bw = base.shape
-                xa, ya = max(0, ix), max(0, iy)
-                xb, yb = min(info.width, ix + bw), min(info.height, iy + bh)
-                if xb > xa and yb > ya:
-                    m[ya:yb, xa:xb] = np.maximum(m[ya:yb, xa:xb], base[ya - iy : yb - iy, xa - ix : xb - ix])
-                    masks[t] = m
+        for t in {i for t0 in bad for i in range(t0 - 4, t0 + 5)}:
+            if t not in pr.positions:
+                continue
+            x, y = pr.positions[t]
+            ix, iy = int(round(x)), int(round(y))
+            m = masks[t] if t in masks else np.zeros((info.height, info.width), np.uint8)
+            bh, bw = base.shape
+            xa, ya = max(0, ix), max(0, iy)
+            xb, yb = min(info.width, ix + bw), min(info.height, iy + bh)
+            if xb > xa and yb > ya:
+                m[ya:yb, xa:xb] = np.maximum(m[ya:yb, xa:xb], base[ya - iy : yb - iy, xa - ix : xb - ix])
+                masks[t] = m
     return masks
 
 
@@ -323,11 +348,10 @@ def _build_probes(work: Path, logo_mode: str, sprites: dict, traj, locked: list)
         for pr in gates.SpriteProbe.from_locked(sp):
             probes.append(pr)
             sprite_masks[pr.name] = sp.mask
-    pill_pkl = work / "pill_track.pkl"
-    if str(logo_mode).startswith("pill") and pill_pkl.exists():
-        import pickle
-
-        _bn, pills, ptraj = pickle.loads(pill_pkl.read_bytes())
+    pill_cache = work / "pill_track.npz"
+    if str(logo_mode).startswith("pill") and pill_cache.exists():
+        from vidclean.v4.pill_v4 import _read_track
+        _bn,pills,ptraj=_read_track(pill_cache)
         for side, pl in pills.items():
             if pl.gx_full is None:
                 continue
@@ -353,7 +377,7 @@ def _run_gates(stage: Path, src: Path, info: VideoInfo, windows: list, probes: l
     return g
 
 
-def _heal(stage: Path, work: Path, info: VideoInfo, g: dict, probes: list, sprite_masks: dict, windows: list, cuts: set[int], rnd: int) -> Path | None:
+def _repair_masks(stage: Path, work: Path, info: VideoInfo, g: dict, probes: list, sprite_masks: dict, windows: list, cuts: set[int], rnd: int) -> dict:
     heal_m = heal_masks_from_gates(g, info, probes, sprite_masks, rnd)
     if not g["g1_orb_bumper"]["passed"] and windows:
         from vidclean.v4.orb import detect_orb_tracks, track_masks
@@ -362,12 +386,7 @@ def _heal(stage: Path, work: Path, info: VideoInfo, g: dict, probes: list, sprit
         for tr in trs:
             for t, m in track_masks(tr, info.height, info.width, grow=1.5 + 0.2 * rnd, pad_px=9.0).items():
                 heal_m[t] = np.maximum(heal_m.get(t, m), m)
-    if not heal_m:
-        _log(f"heal round {rnd + 1}: no auto-healable failure (OCR-only hits are never box-smeared)")
-        return None
-    nxt = work / f"s5_heal{rnd + 1}.mp4"
-    _fill_stage(stage, nxt, info, heal_m, cuts)
-    return nxt
+    return heal_m
 
 
 def _proof_picks(info: VideoInfo, windows: list, locked: list, last: dict) -> list:
@@ -382,6 +401,8 @@ def _proof_picks(info: VideoInfo, windows: list, locked: list, last: dict) -> li
             picks.append((t, (max(0, x - 40), max(0, y - 30), min(W, x + tw + 40), min(H, y + th + 30)), "3p"))
     for f in last["g4_detail"]["flags"][:6] + last["g5_temporal"]["flags"][:6]:
         picks.append((f["frame"], (0, 0, W, H), "flag"))
+    if not picks:
+        picks.append((0,(0,0,W,H),"overview"))
     return picks
 
 
@@ -390,7 +411,7 @@ def _logo_stage(src: Path, s1: Path, info: VideoInfo, work: Path, reuse: Path | 
         return stage_logo(src, s1, info, work)
     if reuse.resolve() != s1.resolve():
         shutil.copyfile(reuse, s1)
-    if (work / "pill_track.pkl").exists():
+    if (work / "pill_track.npz").exists():
         return "pill_reused", {}, None, {}
     from vidclean.engines.tracked_dual import calibrate_and_track, calibrate_banners
 
@@ -417,7 +438,7 @@ def _cleanup_intermediates(work: Path) -> int:
 
 def run_v4(
     src: Path, dst: Path, work: Path, *,
-    max_heal: int = 2, ocr_step: int = 3, reuse_logo_stage: Path | None = None,
+    max_heal: int = 1, ocr_step: int = 3, reuse_logo_stage: Path | None = None,
     keep_intermediates: bool = False,
 ) -> dict:
     from vidclean.bumper import detect_center_bumpers
@@ -425,7 +446,19 @@ def run_v4(
     t_all = time.time()
     src, dst, work = src.resolve(), dst.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=True)
+    from vidclean.v4.delivery import validate_paths, gate_encoded, write_report, validate_source
+    from vidclean.v4.plates import fingerprint
+    from vidclean.v4.repair import repair_windows
+    from vidclean.v4.io import apply_patches
+    validate_paths(src,dst)
+    if max_heal < 0 or ocr_step < 1:
+        raise ValueError("max_heal must be non-negative and ocr_step must be positive")
+    report_root=work
+    input_id=fingerprint(src)
+    work=work/("v5-"+input_id[:24])
+    work.mkdir(exist_ok=True)
     info = probe_video(src)
+    validate_source(src, info)
     rep: dict = {"input": str(src), "output": str(dst), "stages": {}, "timing": {}}
 
     def tick(name: str, t0: float) -> None:
@@ -434,12 +467,29 @@ def run_v4(
 
     with enc.lossless_intermediates():
         t0 = time.time()
-        cuts, shot_of = _shot_map(src, info)
+        shot_path = work / "shots.json"
+        if shot_path.is_file():
+            shot_data = json.loads(shot_path.read_text())
+            cuts = set(shot_data["cuts"])
+            shot_of = dict(enumerate(shot_data["shot_of"]))
+        else:
+            cuts, shot_of = _shot_map(src, info)
+            write_report(shot_path, {"cuts": sorted(cuts), "shot_of": list(shot_of.values())})
         rep["n_cuts"] = len(cuts)
         s1, s3, s4 = work / "s1_logo.mp4", work / "s3_bumper.mp4", work / "s4_thirdparty.mp4"
-        logo_mode, sprites, traj, _ = _logo_stage(src, s1, info, work, reuse_logo_stage)
+        checkpoint = work / "logo.json"
+        cached = json.loads(checkpoint.read_text()) if checkpoint.is_file() else {}
+        resume = reuse_logo_stage is None and s1.exists() and cached.get("sha256") == fingerprint(s1)
+        logo_mode, sprites, traj, metadata = _logo_stage(src, s1, info, work, s1 if resume else reuse_logo_stage)
+        if resume:
+            metadata = cached.get("metadata", {})
+        elif reuse_logo_stage is None:
+            write_report(
+                checkpoint, {"sha256": fingerprint(s1), "metadata": {"pill_meta": metadata.get("pill_meta", {})}}
+            )
+        rep["logo_cache_hit"] = resume
         _PP.release()
-        rep["stages"]["logo"] = {"mode": logo_mode}
+        rep["stages"]["logo"] = {"mode": logo_mode, "pill_meta": metadata.get("pill_meta", {})}
         tick("s1_logo", t0)
 
         t0 = time.time()
@@ -448,43 +498,68 @@ def run_v4(
         if windows:
             rep["stages"]["bumper"] = stage_bumper(s1, s3, src, info, windows, cuts, work)
         else:
-            shutil.copyfile(s1, s3)
+            s3 = s1
             rep["stages"]["bumper"] = {"skipped": True}
         _PP.release()
         tick("s3_bumper_orbs", t0)
 
         t0 = time.time()
-        locked, rep["stages"]["third_party"] = stage_third_party(s3, s4, info, shot_of, cuts, work)
+        tp_work = work / ("third-" + fingerprint(s3)[:24])
+        tp_work.mkdir(exist_ok=True)
+        locked, rep["stages"]["third_party"] = stage_third_party(s3, s4, info, shot_of, cuts, tp_work)
         tick("s4_third_party", t0)
 
         probes, sprite_masks = _build_probes(work, logo_mode, sprites, traj, locked)
+        # Discover repairable problems on the lossless stage. OCR, optical flow
+        # and the release decision belong to the final file, not every draft.
         stage = s4
-        for rnd in range(max_heal + 1):
-            t0 = time.time()
-            g = _run_gates(stage, src, info, windows, probes, cuts, work, rnd, ocr_step)
-            rep[f"gates_round{rnd}"] = g
-            tick(f"gates_round{rnd}", t0)
-            if all(g[k]["passed"] for k in ("g1_orb_bumper", "g2_sprites", "g3_ocr", "g4_detail", "g5_temporal")) or rnd == max_heal:
-                break
-            t0 = time.time()
-            nxt = _heal(stage, work, info, g, probes, sprite_masks, windows, cuts, rnd)
-            if nxt is None:
-                break
-            stage = nxt
-            tick(f"heal_round{rnd + 1}", t0)
+        patches = {}
         _PP.release()
-
+        if max_heal:
+            t0 = time.time()
+            draft = {
+                "g1_orb_bumper": gates.gate_orb_bumper(stage, info, windows)
+                if windows
+                else {"passed": True, "skipped": True},
+                "g2_sprites": gates.gate_sprite_residue(stage, info, probes),
+            }
+            rep["preflight"] = draft
+            tick("repair_scan", t0)
+            masks = _repair_masks(stage, work, info, draft, probes, sprite_masks, windows, cuts, 0)
+            if masks:
+                t0 = time.time()
+                patches = repair_windows(_PP.get(), stage, info, masks, cuts, work / "patches")
+                rep["repair_frames"] = len(patches)
+                _PP.release()
+                tick("repair_windows", t0)
     t0 = time.time()
-    final_encode(stage, src, dst, info, crf=16, preset="slow")
-    rep["g0_structure"] = gates.gate_structure(src, dst, info)
-    tick("final_encode_g0", t0)
-    last = rep[[k for k in rep if k.startswith("gates_round")][-1]]
-    rep["proof_sheet"] = gates.build_proof_sheet(src, dst, info, _proof_picks(info, windows, locked, last), work / "g6_proof.jpg")
-    hard = all(last[k]["passed"] for k in ("g1_orb_bumper", "g2_sprites", "g3_ocr")) and rep["g0_structure"]["passed"]
-    rep["verdict"] = "PASS" if hard and last["g4_detail"]["passed"] and last["g5_temporal"]["passed"] else "FAIL"
+
+    def compose(t, fr):
+        return apply_patches(fr, patches[t]) if t in patches else fr
+
+    final_encode(stage, src, dst, info, crf=15, preset="fast", transform=compose)
+    tick("final_encode", t0)
+    t0 = time.time()
+    last = _run_gates(dst, src, info, windows, probes, cuts, work, 0, ocr_step)
+    rep["gates_round0"] = last
+    rep.update(gate_encoded(src, dst, info))
+    rep["input_sha256"] = input_id
+    tick("encoded_audit", t0)
+    rep["proof_sheet"] = gates.build_proof_sheet(
+        src, dst, info, _proof_picks(info, windows, locked, last), work / "g6_proof.jpg"
+    )
+    unresolved = rep["stages"]["logo"]["pill_meta"].get("subtitles", {}).get("unresolved", [])
+    hard = (
+        all(v["passed"] for v in last.values())
+        and rep["g0_structure"]["passed"]
+        and rep["grid_review"]["decode_complete"]
+    )
+    rep["verdict"] = (
+        "FAIL" if not hard else ("REVIEW" if unresolved or not probes or not rep["grid_review"]["passed"] else "PASS")
+    )
     rep["elapsed_s"] = round(time.time() - t_all, 1)
-    if not keep_intermediates:
+    if not keep_intermediates and rep["verdict"] == "PASS":
         rep["intermediates_removed"] = _cleanup_intermediates(work)
-    (work / "v4_report.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
+    write_report(report_root / "v4_report.json", rep)
     _log(f"VERDICT {rep['verdict']} in {rep['elapsed_s']}s -> {dst}")
     return rep

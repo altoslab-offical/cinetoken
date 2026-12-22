@@ -108,7 +108,7 @@ def stream_patch(
     return n
 
 
-def final_encode(stage_path: Path, raw_path: Path, dst: Path, info: VideoInfo, *, crf: int = 16, preset: str = "slow") -> None:
+def final_encode(stage_path: Path, raw_path: Path, dst: Path, info: VideoInfo, *, crf: int = 16, preset: str = "slow", transform=None) -> None:
     """The ONE lossy encode: lossless BGR stage -> source-matched YUV H.264 + raw audio copy."""
     assert not enc.lossless_active(), "final_encode must run outside lossless_intermediates()"
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -125,13 +125,21 @@ def final_encode(stage_path: Path, raw_path: Path, dst: Path, info: VideoInfo, *
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     assert proc.stdin is not None
     try:
-        for _, fr in iter_frames(stage_path, info):
-            proc.stdin.write(fr.tobytes())
+        n = 0
+        for t, fr in iter_frames(stage_path, info):
+            if transform is not None:
+                fr = transform(t, fr)
+                if fr.dtype != np.uint8 or fr.shape != (info.height, info.width, 3):
+                    raise ValueError(f"Invalid output frame {t}")
+            proc.stdin.write(memoryview(np.ascontiguousarray(fr)))
+            n += 1
     finally:
         proc.stdin.close()
         proc.wait()
     if proc.returncode != 0:
         raise RuntimeError(f"final_encode failed rc={proc.returncode}")
+    if n != count_frames(raw_path) or count_frames(tmp) != n:
+        raise RuntimeError("Incomplete decode or encode, candidate withheld")
     tmp.replace(dst)
 
 

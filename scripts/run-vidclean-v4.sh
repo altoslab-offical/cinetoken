@@ -7,11 +7,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PY="${CINETOKEN_VIDCLEAN_PYTHON:-$ROOT/tools/vidclean/.venv/bin/python}"
+if [ ! -x "$PY" ] && [ -z "${CINETOKEN_VIDCLEAN_PYTHON:-}" ] && [ -x "$HOME/.gemini/antigravity/scratch/vidclean/.venv/bin/python" ]; then
+  PY="$HOME/.gemini/antigravity/scratch/vidclean/.venv/bin/python"
+fi
 LOCK_DIR="/tmp/vidclean_gpu.lock"
 
 usage() {
   cat <<'EOF'
 Usage:
+  bash scripts/run-vidclean-v5.sh <input.mp4> <output.mp4> [work_dir] --plan <shots.json>
   bash scripts/run-vidclean-v4.sh <input.mp4> <output.mp4> [work_dir] [--keep-intermediates] [--max-heal N] [--ocr-step N]
   bash scripts/run-vidclean-v4.sh --dir <raw_dir> <out_dir> [work_root] [--keep-intermediates] [--max-heal N] [--ocr-step N]
 EOF
@@ -24,14 +28,16 @@ if [ ! -x "$PY" ]; then
   exit 1
 fi
 
+PLAN=""
 KEEP_FLAG=""
-MAX_HEAL=2
+MAX_HEAL=1
 OCR_STEP=3
 MODE="single"
 POSITIONAL=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --plan) PLAN="$2"; shift 2 ;;
     --dir) MODE="batch"; shift ;;
     --keep-intermediates) KEEP_FLAG="--keep-intermediates"; shift ;;
     --max-heal) MAX_HEAL="$2"; shift 2 ;;
@@ -43,6 +49,11 @@ done
 
 [ "${#POSITIONAL[@]}" -ge 2 ] || usage
 
+if [ -n "$PLAN" ]; then
+  [ "$MODE" = single ] && [ -f "$PLAN" ] || { echo "A shot plan requires a single input and an existing plan file" >&2; exit 1; }
+  PLAN="$(cd "$(dirname "$PLAN")" && pwd)/$(basename "$PLAN")"
+fi
+
 acquire_lock() {
   if mkdir "$LOCK_DIR" 2>/dev/null; then
     echo "$$" > "$LOCK_DIR/pid"
@@ -53,11 +64,14 @@ acquire_lock() {
       echo "ERROR: another vidclean GPU job is active (pid=$old_pid, lock=$LOCK_DIR)." >&2
       exit 3
     fi
-    rm -rf "$LOCK_DIR"
+    [ -n "$old_pid" ] || { echo "Busy or unknown lock directory"; exit 3; }
+    rm -f "$LOCK_DIR/pid"
+    rmdir "$LOCK_DIR"
     mkdir "$LOCK_DIR"
     echo "$$" > "$LOCK_DIR/pid"
   fi
-  trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
+  trap 'rm -f "$LOCK_DIR/pid"; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+  trap 'exit 130' INT TERM
 }
 
 detect_device() {
@@ -96,16 +110,27 @@ print(f\"  proof={r.get('proof_sheet')}\")
 run_one() {
   local src="$1" dst="$2" work="$3"
   mkdir -p "$(dirname "$dst")" "$work"
-  echo "[run-vidclean-v4] device=$DEVICE src=$src -> dst=$dst (work=$work)"
+  echo "[run-vidclean-v5] device=$DEVICE src=$src -> dst=$dst (work=$work)"
+  local rc=0
+  src="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")"
+  dst="$(cd "$(dirname "$dst")" && pwd)/$(basename "$dst")"
+  work="$(cd "$work" && pwd)"
+  touch "$work/.started"
   local extra=()
   [ -n "$KEEP_FLAG" ] && extra+=("$KEEP_FLAG")
   (
     cd /tmp
+    if [ -n "$PLAN" ]; then
+      PYTHONPATH="$ROOT/tools/vidclean/src" exec "$PY" -m vidclean.cli shot-plan "$src" --out "$dst" --work-dir "$work" --plan "$PLAN"
+    fi
     PYTHONPATH="$ROOT/tools/vidclean/src" \
-    "$PY" -m vidclean.cli v4 "$src" --out "$dst" --work-dir "$work" \
-      --max-heal "$MAX_HEAL" --ocr-step "$OCR_STEP" "${extra[@]}"
-  )
-  print_summary "$work/v4_report.json"
+    "$PY" -m vidclean.cli v5 "$src" --out "$dst" --work-dir "$work" \
+      --max-heal "$MAX_HEAL" --ocr-step "$OCR_STEP" ${extra[@]+"${extra[@]}"}
+  ) || rc=$?
+  if [ -z "$PLAN" ] && [ -f "$work/v4_report.json" ] && [ "$work/v4_report.json" -nt "$work/.started" ]; then
+    print_summary "$work/v4_report.json"
+  fi
+  return "$rc"
 }
 
 acquire_lock
@@ -134,6 +159,6 @@ else
     base="$(basename "${f%.*}")"
     run_one "$f" "$OUT_DIR/${base}_clean_v4.mp4" "$WORK_ROOT/$base" || FAILS=$((FAILS + 1))
   done
-  echo "[run-vidclean-v4] batch finished: total=${#FILES[@]} failed=$FAILS"
+  echo "[run-vidclean-v5] batch finished: total=${#FILES[@]} failed=$FAILS"
   [ "$FAILS" -eq 0 ]
 fi

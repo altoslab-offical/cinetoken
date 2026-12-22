@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+import hashlib
 
 from vidclean.v4.io import Patch
 
@@ -213,7 +214,7 @@ def _try_static_donor_fill(
             core_m |= masks[t][y1:y2, x1:x2] > 0
     if not np.any(core_m) or not _is_static_outside_union(frames, clip, (x1, y1, x2, y2), union_c):
         return False
-    stack = np.stack([frames[t][y1:y2, x1:x2].astype(np.float32) for t in clip], axis=0)
+
     valid = np.stack(
         [(np.ones((bh, bw), bool) if masks.get(t) is None else (masks[t][y1:y2, x1:x2] == 0)) for t in clip],
         axis=0,
@@ -222,6 +223,7 @@ def _try_static_donor_fill(
     covered = float((donor_cnt[core_m] >= 3).sum()) / float(core_m.sum())
     if covered < 0.99:
         return False
+    stack = np.stack([frames[t][y1:y2, x1:x2].astype(np.float32) for t in clip], axis=0)
     stack[~valid] = np.nan
     with np.errstate(all="ignore"):
         med = np.nanmedian(stack, axis=0)
@@ -233,6 +235,61 @@ def _try_static_donor_fill(
         med_u8 = np.nan_to_num(med, nan=0.0).clip(0, 255).astype(np.uint8)
     _composite_core_frames(frames, masks, clip, core, [med_u8] * len(clip), (x1, y1, x2, y2), feather, out, done)
     return True
+
+
+def _static_reuse_key(
+    frames: dict[int, np.ndarray], masks: dict[int, np.ndarray], clip: list[int],
+    core: list[int], box: tuple[int, int, int, int],
+) -> tuple | None:
+    """Return a cache key only for a fixed, stable overlay on a static shot.
+
+    Reusing a generated patch is deliberately stricter than the donor median path.
+    The mask geometry must be identical throughout the clip and the pixels next to
+    the mask must be stable. This keeps moving people and shot transitions on the
+    temporal model path.
+    """
+    if len(clip) < 5 or not core:
+        return None
+    x1, y1, x2, y2 = box
+    local = []
+    for t in clip:
+        m = masks.get(t)
+        if m is None:
+            return None
+        local.append(m[y1:y2, x1:x2] > 0)
+    ref = local[0]
+    if not ref.any() or any(np.count_nonzero(m ^ ref) > max(4, int(ref.size * 0.0005)) for m in local[1:]):
+        return None
+    # Check a narrow ring around the watermark. It catches a hand/face crossing
+    # the hidden area even when a distant background is static.
+    ring = cv2.dilate(ref.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    ring &= ~ref
+    if int(ring.sum()) < 50:
+        return None
+    # Earlier context frames may already contain the composited result from a
+    # previous chunk. Compare only the new core frames so the cache remains
+    # reusable without ever trusting a modified frame as evidence.
+    first = frames[core[0]][y1:y2, x1:x2].astype(np.int16)
+    for t in core[1:]:
+        cur = frames[t][y1:y2, x1:x2].astype(np.int16)
+        d = np.abs(cur - first)
+        if (float(np.mean(d[ring])) >= 1.0 or float(np.median(d[ring])) >= 2.0
+                or float(np.percentile(d[ring], 95)) >= 8.0):
+            return None
+    digest = hashlib.blake2b(ref.tobytes(), digest_size=12).hexdigest()
+    # A still camera can jump between two individually static backgrounds.
+    # Include the unmasked context in the key, not only the logo geometry.
+    context = hashlib.blake2b(first[ring].tobytes(), digest_size=12).hexdigest()
+    return (x1, y1, x2, y2, digest, context)
+
+
+def _reuse_static_patch(
+    frames: dict[int, np.ndarray], masks: dict[int, np.ndarray], clip: list[int], core: list[int],
+    result: np.ndarray, box: tuple[int, int, int, int], feather: float,
+    out: dict[int, list[Patch]], done: set[int],
+) -> None:
+    """Composite one temporally generated background patch over all core frames."""
+    _composite_core_frames(frames, masks, clip, core, [result] * len(clip), box, feather, out, done)
 
 
 def _fill_chunk(
@@ -247,6 +304,8 @@ def _fill_chunk(
     feather: float,
     out: dict[int, list[Patch]],
     done: set[int] | None = None,
+    static_cache: dict[tuple, np.ndarray] | None = None,
+    stats: dict[str, int] | None = None,
 ) -> None:
     h, w = next(iter(frames.values())).shape[:2]
     done = done if done is not None else set()
@@ -262,6 +321,8 @@ def _fill_chunk(
     x2 = min(w, -(-(int(xs.max()) + pad) // 8) * 8)
     y2 = min(h, -(-(int(ys.max()) + pad) // 8) * 8)
     if _try_static_donor_fill(frames, masks, clip, core, x1, y1, x2, y2, feather, out, done):
+        if stats is not None:
+            stats["static_donor_chunks"] = stats.get("static_donor_chunks", 0) + 1
         return
     bw, bh = x2 - x1, y2 - y1
     sc = min(1.0, max_side / float(max(bw, bh)))
@@ -278,7 +339,24 @@ def _fill_chunk(
             m = cv2.dilate(m, np.ones((3, 3), np.uint8))
         crops.append(np.ascontiguousarray(c))
         mks.append(m)
+    reuse_key = _static_reuse_key(frames, masks, clip, core, (x1, y1, x2, y2)) if static_cache is not None else None
+    if reuse_key is not None and reuse_key in static_cache:
+        _reuse_static_patch(frames, masks, clip, core, static_cache[reuse_key], (x1, y1, x2, y2), feather, out, done)
+        if stats is not None:
+            stats["static_reuse_chunks"] = stats.get("static_reuse_chunks", 0) + 1
+        return
     res = _inpaint_with_backoff(pp, crops, mks)
+    if reuse_key is not None and static_cache is not None:
+        # Temporal median of only the core frames removes model noise before the
+        # patch is reused. Do not cache context frames or a partial mask result.
+        start = max(0, clip.index(core[0]))
+        vals = res[start : start + len(core)]
+        if vals:
+            static_cache[reuse_key] = np.median(np.stack(vals, axis=0), axis=0).astype(np.uint8)
+            if stats is not None:
+                stats["static_reuse_seeds"] = stats.get("static_reuse_seeds", 0) + 1
+    if stats is not None:
+        stats["propainter_chunks"] = stats.get("propainter_chunks", 0) + 1
     _composite_core_frames(frames, masks, clip, core, res, (x1, y1, x2, y2), feather, out, done)
     _release_mps()
 
@@ -295,6 +373,7 @@ def fill_masked(
     pad: int = 20,
     feather: float = 1.2,
     only_frames: set[int] | None = None,
+    stats: dict[str, int] | None = None,
 ) -> dict[int, list[Patch]]:
     """Fill `masks` (full-frame uint8) in `frames` (modified in place). Returns pasted patches per frame.
 
@@ -321,15 +400,25 @@ def fill_masked(
             groups.append(cur)
 
     done: set[int] = set()
+    static_cache: dict[tuple, np.ndarray] = {}
     for grp in groups:
         shot = sid[grp[0]]
+        # A cache never crosses a discontinuity in the requested mask run. This
+        # is a conservative guard for cuts and for disjoint rework windows that
+        # happen to share the same crop geometry.
+        static_cache = {}
         for c0 in range(0, len(grp), chunk):
             core = grp[c0 : c0 + chunk]
             lo, hi = core[0], core[-1]
             clip = [t for t in range(lo - ctx, hi + ctx + 1) if t in frames and sid.get(t) == shot]
             if len(clip) < 2:
-                clip = sorted({*clip, *[t for t in (lo - 1, hi + 1) if t in frames]})
-            if len(clip) < 2:
                 continue
-            _fill_chunk(pp, frames, masks, clip, core, max_side=max_side, pad=pad, feather=feather, out=out, done=done)
+            _fill_chunk(pp, frames, masks, clip, core, max_side=max_side, pad=pad, feather=feather,
+                        out=out, done=done, static_cache=static_cache, stats=stats)
+    if stats is not None:
+        stats.setdefault("static_donor_chunks", 0)
+        stats.setdefault("static_reuse_seeds", 0)
+        stats.setdefault("static_reuse_chunks", 0)
+        stats.setdefault("propainter_chunks", 0)
+        stats["static_cache_entries"] = len(static_cache)
     return out

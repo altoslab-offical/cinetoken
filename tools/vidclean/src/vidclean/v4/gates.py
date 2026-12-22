@@ -41,20 +41,35 @@ def gate_structure(raw: Path, out: Path, info: VideoInfo, n_samples: int = 48) -
 
     n_raw, n_out = count_frames(raw), count_frames(out)
     oi = probe_video(out)
-    picks = set(np.linspace(2, min(n_raw, n_out) - 3, n_samples, dtype=int).tolist())
-    need = picks | {p - 1 for p in picks} | {p + 1 for p in picks}
-    raw_fr = {i: f for i, f in iter_frames(raw, info, stop=max(need)) if i in need}
-    lags, psnrs = [], []
-    for i, f in iter_frames(out, info, stop=max(picks)):
+    if min(n_raw,n_out)<1 or (info.width,info.height)!=(oi.width,oi.height):
+        return {"passed":False, "frames_raw":n_raw,"frames_out":n_out,"error":"empty or resized output"}
+    margin=1 if min(n_raw,n_out)>2 else 0
+    picks=set(np.linspace(margin,min(n_raw,n_out)-1-margin,n_samples,dtype=int).tolist())
+    # Keep three frames instead of 144 full frames. Both decoders advance once.
+    lags,psnrs=[],[]
+    original=iter(iter_frames(raw,info))
+    ring={}
+    next_raw=0
+    for i,f in iter_frames(out,oi,stop=max(picks)):
+        if i>max(picks):
+            break
+        while next_raw<=i+margin:
+            pair=next(original,None)
+            if pair is None:
+                return {"passed":False,"frames_raw":n_raw,"frames_out":n_out,"error":"incomplete reference decode"}
+            ring[pair[0]]=pair[1]
+            ring.pop(next_raw-3,None)
+            next_raw+=1
         if i not in picks:
             continue
-        sc = {lag: _tile_psnr(raw_fr[i + lag], f) for lag in (-1, 0, 1)}
-        best = 0 if sc[0] >= max(sc[-1], sc[1]) - 0.15 else max(sc, key=sc.get)
-        lags.append(best)
+        sc={lag:_tile_psnr(ring[i+lag],f) for lag in range(-margin,margin+1)}
+        lags.append(0 if sc[0]>=max(sc.values())-0.15 else max(sc,key=sc.get))
         psnrs.append(sc[0])
+    if len(psnrs)!=len(picks):
+        return {"passed":False,"frames_raw":n_raw,"frames_out":n_out,"error":"incomplete output decode"}
     lag_ok = all(lg == 0 for lg in lags)
     psnr = float(np.mean(psnrs))
-    color_ok = (oi.color_space or "") == (info.color_space or "") and (oi.color_range or "") == (info.color_range or "")
+    color_ok = all(not expected or expected == "unknown" or actual == expected for actual, expected in ((oi.color_space,info.color_space),(oi.color_range,info.color_range),(getattr(oi,"color_transfer",None),getattr(info,"color_transfer",None)),(getattr(oi,"color_primaries",None),getattr(info,"color_primaries",None))))
     return {
         "passed": bool(n_raw == n_out and lag_ok and psnr >= 42.0 and oi.has_audio == info.has_audio and color_ok),
         "frames_raw": n_raw, "frames_out": n_out, "lag_nonzero": int(sum(lg != 0 for lg in lags)),
@@ -86,8 +101,8 @@ def gate_orb_bumper(out: Path, info: VideoInfo, bumper_windows: list[tuple[int, 
     return {
         "passed": not tracks and not bump_hits and not orb_icon_frames,
         "orb_tracks": diag["tracks"],
-        "bumper_hit_frames": bump_hits[:40],
-        "orb_icon_frames": orb_icon_frames[:40],
+        "bumper_hit_frames": bump_hits,
+        "orb_icon_frames": orb_icon_frames,
         "orb_frames": sorted({d.t for tr in tracks for d in tr.dets}),
     }
 
@@ -179,10 +194,12 @@ def gate_sprite_residue(out: Path, info: VideoInfo, probes: list[SpriteProbe], *
             "passed": ok, "n": len(a["per"]),
             "per_max": round(max(a["per"]), 3) if a["per"] else None,
             "per_p99": round(float(np.percentile(a["per"], 99)), 3) if a["per"] else None,
-            "fail_frames": a["fail_frames"][:80],
+            # Keep the complete evidence.  The old slice made the gate repair only
+            # the first part of a long failure and hid the remainder from reports.
+            "fail_frames": a["fail_frames"],
             "n_fail": len(a["fail_frames"]),
             "stack_max": round(max((c for _, c in a["stack"]), default=0.0), 3),
-            "stack_fail_end_frames": stack_fail[:40],
+            "stack_fail_end_frames": stack_fail,
         }
         rep["passed"] = rep["passed"] and ok
     return rep
@@ -240,9 +257,9 @@ def gate_ocr(out: Path, info: VideoInfo, out_jpg: Path, *, step: int = 3, worker
         "passed": not hits and not icon_hits,
         "sampled": sampled,
         "hit_count": len(hits),
-        "hits": hits[:30],
+        "hits": hits,
         "icon_hits": len(icon_hits),
-        "icon_frames": sorted({h["frame"] for h in icon_hits})[:40],
+        "icon_frames": sorted({h["frame"] for h in icon_hits}),
         "jpg": str(out_jpg) if crops else None,
     }
 
@@ -388,10 +405,10 @@ def gate_detail_temporal(
     d, dw, tf = acc["detail"], acc["detail_warn"], acc["temporal"]
     return {
         "detail": {
-            "passed": len(d) <= max_flag, "flags": d[:40], "warn_flags": dw[:40],
+            "passed": len(d) <= max_flag, "flags": d, "warn_flags": dw,
             "n_flags": len(d), "n_warn": len(dw), "worst_ratio": round(acc["worst_ratio"], 3),
         },
-        "temporal": {"passed": len(tf) <= max_flag, "flags": tf[:40], "n_flags": len(tf), "worst_fter": round(acc["worst_fter"], 2)},
+        "temporal": {"passed": len(tf) <= max_flag, "flags": tf, "n_flags": len(tf), "worst_fter": round(acc["worst_fter"], 2)},
         "n_eval": acc["n_eval"],
     }
 
@@ -443,6 +460,8 @@ def build_temporal_diff_strip(
 
 def build_proof_sheet(raw: Path, out: Path, info: VideoInfo, picks: list[tuple[int, tuple[int, int, int, int], str]], out_jpg: Path, cols: int = 6) -> str:
     """G6: zoomed RAW|OUT pairs for (frame, roi, label) — high-density low-token visual audit."""
+    if not picks:
+        return ""
     want = {p[0] for p in picks}
     raw_f = {i: f for i, f in iter_frames(raw, info, stop=max(want)) if i in want}
     out_f = {i: f for i, f in iter_frames(out, info, stop=max(want)) if i in want}

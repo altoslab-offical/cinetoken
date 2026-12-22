@@ -684,17 +684,51 @@ def _add_patch_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParse
     ai_p.set_defaults(func=cmd_setup_ai)
 
 
+def cmd_shot_plan(args: argparse.Namespace) -> int:
+    from vidclean.v4.delivery import render_plan
+
+    plan = json.loads(Path(args.plan).read_text())
+    rep = render_plan(args.input, args.out, args.work_dir, plan)
+    print(json.dumps({"verdict": rep["verdict"], "report": str(Path(args.work_dir) / "plan_report.json")}))
+    return 2 if rep["verdict"] == "REVIEW" else 1
+
+
+def cmd_audit_encoded(args: argparse.Namespace) -> int:
+    from vidclean.v4.artifacts import audit_encoded_video
+    from vidclean.v4.delivery import validate_paths, write_report
+    from vidclean.v4.plates import fingerprint
+
+    src = Path(args.input)
+    report = Path(args.report)
+    validate_paths(src, report)
+    if args.step < 1:
+        raise ValueError("step must be positive")
+    result = audit_encoded_video(src, sample_step=args.step)
+    result["sha256"] = fingerprint(src)
+    write_report(report, result)
+    print(json.dumps({"grid_runs": len(result["runs"]), "frames": result["n_decoded"], "report": str(report)}))
+    return 0 if result["passed"] else 2 if result["decode_complete"] else 1
+
+
 def cmd_v4(args: argparse.Namespace) -> int:
     from vidclean.v4.run import run_v4
 
     rep = run_v4(
-        Path(args.input).expanduser(), Path(args.out).expanduser(), Path(args.work_dir).expanduser(),
-        max_heal=args.max_heal, ocr_step=args.ocr_step,
+        Path(args.input).expanduser(),
+        Path(args.out).expanduser(),
+        Path(args.work_dir).expanduser(),
+        max_heal=args.max_heal,
+        ocr_step=args.ocr_step,
         reuse_logo_stage=Path(args.reuse_logo_stage).expanduser() if args.reuse_logo_stage else None,
         keep_intermediates=args.keep_intermediates,
     )
-    print(json.dumps({"verdict": rep["verdict"], "report": str(Path(args.work_dir).expanduser() / "v4_report.json")}, ensure_ascii=False))
-    return 0 if rep["verdict"] == "PASS" else 1
+    print(
+        json.dumps(
+            {"verdict": rep["verdict"], "report": str(Path(args.work_dir).expanduser() / "v4_report.json")},
+            ensure_ascii=False,
+        )
+    )
+    return 0 if rep["verdict"] == "PASS" else 2 if rep["verdict"] == "REVIEW" else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -792,11 +826,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     _add_patch_subparsers(sub)
 
-    v4_p = sub.add_parser("v4", help="V4 quality-first: lossless stages + hard 0-token gates + auto-heal + ONE final encode")
+    shot = sub.add_parser("shot-plan",help="Render reviewed same-shot keyframes or donors to a preview (exit 2 for review)")
+    shot.add_argument("input")
+    shot.add_argument("--plan",required=True)
+    shot.add_argument("--out",required=True)
+    shot.add_argument("--work-dir",required=True)
+    shot.set_defaults(func=cmd_shot_plan)
+
+    check = sub.add_parser("audit-encoded",help="Detect persistent grid texture in an encoded video")
+    check.add_argument("input")
+    check.add_argument("--step",type=int,default=3)
+    check.add_argument("--report",required=True)
+    check.set_defaults(func=cmd_audit_encoded)
+
+    v4_p = sub.add_parser("v5", aliases=["v4"], help="Tracked overlays, cached window repair and post-encode audit")
     v4_p.add_argument("input", help="Input video file path")
     v4_p.add_argument("--out", required=True, help="Output cleaned MP4 path")
     v4_p.add_argument("--work-dir", required=True, help="Working directory (lossless stages, caches, gate reports)")
-    v4_p.add_argument("--max-heal", type=int, default=2, help="Auto-heal rounds before hard failure")
+    v4_p.add_argument("--max-heal", type=int, default=1, help="0 skips preflight repair. Positive values allow one cached repair pass.")
     v4_p.add_argument("--ocr-step", type=int, default=3, help="G3 OCR frame step (forward + flipped)")
     v4_p.add_argument("--reuse-logo-stage", help="Reuse an existing lossless S1 (logo) stage file")
     v4_p.add_argument("--keep-intermediates", action="store_true", help="Keep lossless stage FFV1 videos after final encode")

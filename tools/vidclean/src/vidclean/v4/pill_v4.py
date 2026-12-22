@@ -9,7 +9,10 @@ separate passes so each crop stays near native resolution.
 
 from __future__ import annotations
 
-import pickle
+from dataclasses import fields
+from zipfile import BadZipFile
+import hashlib
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import cv2
@@ -18,16 +21,172 @@ import numpy as np
 from vidclean.probe import VideoInfo
 
 
+_TRACK_CACHE_VERSION = 2
+
+
+class LazyFrameMasks(Mapping[int, np.ndarray]):
+    """Dictionary-compatible frame masks without retaining one full-frame array per frame.
+
+    The old implementation allocated a 1280x720 mask for every frame.  This class keeps one
+    local template and trajectory coordinates, then materializes a full-frame uint8 mask only
+    when a consumer asks for that frame.  Callers can continue using ``get``, ``items``,
+    membership, and iteration exactly as with the old dict.
+    """
+
+    def __init__(
+        self,
+        height: int,
+        width: int,
+        frame_positions: Mapping[int, tuple[int, int]],
+        template: np.ndarray | None = None,
+        static_mask: np.ndarray | None = None,
+    ) -> None:
+        if template is not None and template.ndim != 2:
+            raise ValueError("template must be a 2D uint8 mask")
+        if template is not None and template.dtype != np.uint8:
+            template = np.asarray(template, dtype=np.uint8)
+        if static_mask is not None:
+            static_mask = np.asarray(static_mask, dtype=np.uint8)
+            if static_mask.shape != (height, width):
+                raise ValueError("static_mask must match frame dimensions")
+        self.height = int(height)
+        self.width = int(width)
+        self._positions = dict(frame_positions)
+        self._template = template.copy() if template is not None else None
+        self._static = static_mask.copy() if static_mask is not None else None
+
+    def __len__(self) -> int:
+        return len(self._positions) if self._static is None else len(self._positions)
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._positions)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._positions
+
+    def __getitem__(self, t: int) -> np.ndarray:
+        if t not in self._positions:
+            raise KeyError(t)
+        if self._static is not None:
+            return self._static.copy()
+        if self._template is None:
+            raise KeyError(t)
+        x, y = self._positions[t]
+        out = np.zeros((self.height, self.width), dtype=np.uint8)
+        th, tw = self._template.shape
+        xa, ya = max(0, int(x)), max(0, int(y))
+        xb, yb = min(self.width, int(x) + tw), min(self.height, int(y) + th)
+        if xb > xa and yb > ya:
+            out[ya:yb, xa:xb] = self._template[ya - int(y) : yb - int(y), xa - int(x) : xb - int(x)]
+        return out
+
+    @property
+    def template_bytes(self) -> int:
+        return int(0 if self._template is None else self._template.nbytes)
+
+    @property
+    def resident_bytes(self) -> int:
+        return int((self._template.nbytes if self._template is not None else 0) + (self._static.nbytes if self._static is not None else 0))
+
+
+class _SideAwareLazyMasks(LazyFrameMasks):
+    """Lazy mask mapping for trajectories whose compact template changes by side."""
+
+    def __init__(self, height: int, width: int, traj: Mapping[str, object], templates: Mapping[str, np.ndarray], positions: Mapping[int, tuple[int, int]], *, side_key: str = "pill_side") -> None:
+        super().__init__(height, width, positions)
+        self._templates = {str(k): np.asarray(v, dtype=np.uint8).copy() for k, v in templates.items()}
+        sides = traj.get(side_key, traj.get("side", []))
+        self._sides = {int(t): str(sides[t]) for t in positions if int(t) < len(sides)}
+
+    def __getitem__(self, t: int) -> np.ndarray:
+        if t not in self._positions:
+            raise KeyError(t)
+        template = self._templates.get(self._sides.get(t, ""))
+        if template is None and self._templates:
+            template = next(iter(self._templates.values()))
+        if template is None:
+            raise KeyError(t)
+        x, y = self._positions[t]
+        out = np.zeros((self.height, self.width), dtype=np.uint8)
+        th, tw = template.shape
+        xa, ya = max(0, int(x)), max(0, int(y))
+        xb, yb = min(self.width, int(x) + tw), min(self.height, int(y) + th)
+        if xb > xa and yb > ya:
+            out[ya:yb, xa:xb] = template[ya - int(y) : yb - int(y), xa - int(x) : xb - int(x)]
+        return out
+
+    @property
+    def resident_bytes(self) -> int:
+        return int(sum(v.nbytes for v in self._templates.values()))
+
+
+def _cache_signature(src: Path, info: VideoInfo) -> str:
+    st = src.stat()
+    # Include small content sentinels as well as stat metadata. This invalidates a copied-over
+    # video that preserves size and timestamps, while avoiding a full multi-GB hash before every run.
+    with src.open("rb") as fh:
+        head = fh.read(65536)
+        if st.st_size > 65536:
+            fh.seek(max(0, st.st_size - 65536))
+        tail = fh.read(65536)
+    content = hashlib.sha256(head + tail).hexdigest()[:16]
+    payload = f"{_TRACK_CACHE_VERSION}|{st.st_size}|{st.st_mtime_ns}|{content}|{info.width}x{info.height}|{info.r_frame_rate}"
+    return hashlib.sha256(payload.encode()).hexdigest()[:20]
+
+
+def _save_track(cache, sig, banners, pills, traj):
+    data={"signature":np.asarray(sig)}
+    for kind,items in (("banner",banners),("pill",pills)):
+        for side,obj in items.items():
+            for field in fields(obj):
+                value=getattr(obj,field.name)
+                if value is not None:
+                    data[f"{kind}/{side}/{field.name}"]=np.asarray(value)
+    for name,value in traj.items():
+        arr=np.asarray(value)
+        if arr.dtype.hasobject:
+            if name not in ("side","pill_side"):
+                raise TypeError(f"Unsupported trajectory dtype: {name}")
+            arr=arr.astype(str)
+        data[f"traj/{name}"]=arr
+    tmp=cache.with_suffix(".partial.npz")
+    np.savez(tmp,**data)
+    tmp.replace(cache)
+
+
+def _read_track(cache, sig=None):
+    from vidclean.engines.pill_dual import PillBanner,PillTemplate
+    with np.load(cache,allow_pickle=False) as z:
+        if sig is not None and z["signature"].item()!=sig:
+            raise ValueError("Stale trajectory")
+        def load(kind,cls):
+            out={}
+            for side in ("L","R"):
+                prefix=f"{kind}/{side}/"
+                values={}
+                for key in z.files:
+                    if key.startswith(prefix):
+                        arr=z[key]
+                        values[key[len(prefix):]]=arr.item() if arr.ndim==0 else arr
+                if values:
+                    out[side]=cls(**values)
+            return out
+        return load("banner",PillBanner),load("pill",PillTemplate),{k[5:]:z[k] for k in z.files if k.startswith("traj/")}
+
+
 def _track(src: Path, info: VideoInfo, work: Path):
     from vidclean.engines.pill_dual import calibrate_pill_assets, track_pill_video
-
-    cache = work / "pill_track.pkl"
-    if cache.exists():
-        return pickle.loads(cache.read_bytes())
-    banners, pills = calibrate_pill_assets(src, info)
-    traj = track_pill_video(src, info, banners, pills)
-    cache.write_bytes(pickle.dumps((banners, pills, traj)))
-    return banners, pills, traj
+    cache=work/"pill_track.npz"
+    sig=_cache_signature(src,info)
+    if cache.is_file():
+        try:
+            return _read_track(cache,sig)
+        except (OSError,EOFError,ValueError,TypeError,BadZipFile,KeyError):
+            pass
+    banners,pills=calibrate_pill_assets(src,info)
+    traj=track_pill_video(src,info,banners,pills)
+    _save_track(cache,sig,banners,pills,traj)
+    return banners,pills,traj
 
 
 def _capsule_bounds(src: Path, info: VideoInfo, traj: dict, pills: dict) -> dict[str, np.ndarray]:
@@ -76,25 +235,37 @@ def pill_and_banner_masks(src: Path, info: VideoInfo, work: Path, *, pill_grow: 
     kp = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pill_grow + 1,) * 2)
     h, w = info.height, info.width
     completed_banners = {side: _complete_banner_box(bn, w, h, banner_grow=banner_grow) for side, bn in banners.items()}
-    pill_m: dict[int, np.ndarray] = {}
-    ban_m: dict[int, np.ndarray] = {}
+    chosen_sides = {}
+    pill_positions: dict[int, tuple[int, int]] = {}
+    ban_positions: dict[int, tuple[int, int]] = {}
     n = len(traj["x"])
     for t in range(n):
         side = str(traj["side"][t])
         bm = completed_banners.get(side)
         if bm is not None:
-            ban_m[t] = bm
+            # Coordinates are irrelevant for static frame masks, but retaining the frame set
+            # keeps dictionary membership semantics for shot-local consumers.
+            ban_positions[t] = (0, 0)
         ps = side if side in caps else str(traj["pill_side"][t])
+        chosen_sides[t] = ps
         cm = caps.get(ps)
         if cm is None or float(traj["score"][t]) < 0.0:
             continue
         x, y = int(traj["x"][t]), int(traj["y"][t])
         ph, pw = cm.shape
-        m = np.zeros((h, w), np.uint8)
-        xa, ya, xb, yb = max(0, x), max(0, y), min(w, x + pw), min(h, y + ph)
-        if xb > xa and yb > ya:
-            m[ya:yb, xa:xb] = cm[ya - y : yb - y, xa - x : xb - x]
-            pill_m[t] = cv2.dilate(m, kp)
+        if max(0, x) < min(w, x + pw) and max(0, y) < min(h, y + ph):
+            # Store only the tracked origin. Dilation is applied once to a compact padded
+            # template below. Padding preserves the old full-frame dilation halo at edges.
+            pill_positions[t] = (x - pill_grow, y - pill_grow)
+    pill_templates: dict[str, np.ndarray] = {}
+    for side, cm in caps.items():
+        padded = cv2.copyMakeBorder(cm, pill_grow, pill_grow, pill_grow, pill_grow, cv2.BORDER_CONSTANT, value=0)
+        pill_templates[side] = cv2.dilate(padded, kp)
+    # Side-aware mapping retains only compact templates and tracked origins.
+    pill_m = _SideAwareLazyMasks(h, w, {"pill_side": chosen_sides}, pill_templates, pill_positions)
+    # Keep side-specific corner masks. Unioning left and right banners would over-mask a frame
+    # where only one side is present and can damage real scene detail.
+    ban_m = _SideAwareLazyMasks(h, w, traj, completed_banners, ban_positions, side_key="side")
     meta = {
         "banners": {k: [b.x, b.y, b.w, b.h] for k, b in banners.items()},
         "pills": {k: [p.w, p.h] for k, p in pills.items()},
