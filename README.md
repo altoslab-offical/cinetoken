@@ -1,8 +1,13 @@
-<p align="center"><img src="brand/logo-light.png" alt="CineToken" height="96"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo-dark.png">
+    <img src="brand/logo-light.png" alt="CineToken" height="96">
+  </picture>
+</p>
 
 # CineToken
 
-[![windows](https://github.com/altoslab-offical/cinetoken/actions/workflows/windows.yml/badge.svg)](https://github.com/altoslab-offical/cinetoken/actions/workflows/windows.yml)
+[![windows](https://github.com/altoslab-offical/cinetoken/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/altoslab-offical/cinetoken/actions/workflows/windows.yml)
 
 English | [中文](README.zh-TW.md)
 

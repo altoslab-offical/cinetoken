@@ -1,4 +1,9 @@
-<p align="center"><img src="brand/logo-light.png" alt="CineToken" height="96"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo-dark.png">
+    <img src="brand/logo-light.png" alt="CineToken" height="96">
+  </picture>
+</p>
 
 # CineToken（中文）
 
