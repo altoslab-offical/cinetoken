@@ -452,6 +452,8 @@ def seg_key(v: VSeg, s: Settings, rig: Rig, fingerprints: dict[str, str]) -> str
             del d["facebox"]  # keys of shots without a webcam box stay as they were before the field existed
         if d.get("track_x") is None:
             d.pop("track_x", None)  # keep existing cache keys unchanged for untracked shots
+        if "t" in camera.exprs(layer.cam, layer.shot_dur, layer.t0)[0]:
+            d["zoom"] = 2  # animated zooms cached before the aim fix are off target: re-render only those
         for p in d["pieces"] + d["pieces2"]:
             p["fp"] = fingerprints.get(p["media"], "")
         return d

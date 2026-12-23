@@ -107,6 +107,20 @@ def test_animated_zoom_stays_on_target(cam, at, want):
     assert xs.mean() + 0.5 == pytest.approx(want[0], abs=2) and ys.mean() + 0.5 == pytest.approx(want[1], abs=2)
 
 
+@pytest.mark.parametrize("cam,redo", [("push_slow", True), ("push_face:0.6:0.4", True), ("static", False), ("punch_130", False), ("pan_r", False)])
+def test_only_animated_zooms_leave_the_old_segment_cache(cam, redo, monkeypatch):
+    from cinetoken import render
+    from cinetoken.rigs import get_rig
+    from cinetoken.timeline import Layer, VSeg
+
+    seen = {}
+    real = render.json.dumps
+    monkeypatch.setattr(render.json, "dumps", lambda o, **k: seen.update(o) or real(o, **k))
+    seg = VSeg(index=0, row=0, frame_start=0, frames=30, layer=Layer(pieces=[], cam=cam, t0=0.0, shot_dur=1.0))
+    render.seg_key(seg, render.Settings("final", 640, 360, 30, "x264", "tetrahedral"), get_rig("studio_clean"), {})
+    assert ("zoom" in seen["layer"]) is redo
+
+
 def test_identity_rig_is_exact():
     lat = lattice(9)
     assert np.allclose(apply_grade(lat, Grade()), lat)
