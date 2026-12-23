@@ -89,6 +89,24 @@ def test_animated_camera_is_subpixel_smooth():
     assert (deltas < 0.05).sum() == 0, deltas
 
 
+@pytest.mark.parametrize("cam,at,want", [
+    ("push_fast", (320, 162), (320, 162)),  # centred push (0.45 of the height) leaves its anchor in place
+    ("zoom_to:0.3:0.3:2", (192, 108), (320, 180)),  # aimed zooms bring their target to the middle
+])
+def test_animated_zoom_stays_on_target(cam, at, want):
+    """Same landing point on every FFmpeg version (crop's iw/ih go stale before 9.0)."""
+    import subprocess
+
+    x, y = at
+    src = f"color=black:s=640x360:r=30:d=1,drawbox=x={x - 6}:y={y - 6}:w=12:h=12:c=white:t=fill"
+    cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", src, "-vf", camera.filter_chain(cam, 1.0, 640, 360),
+           "-frames:v", "30", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+    last = np.frombuffer(raw, np.uint8).reshape(-1, 360, 640)[-1]
+    ys, xs = np.nonzero(last > 128)
+    assert xs.mean() + 0.5 == pytest.approx(want[0], abs=2) and ys.mean() + 0.5 == pytest.approx(want[1], abs=2)
+
+
 def test_identity_rig_is_exact():
     lat = lattice(9)
     assert np.allclose(apply_grade(lat, Grade()), lat)

@@ -139,20 +139,18 @@ def filter_chain(
         const_zoom = all(c not in z for c in ("t", "PI", "max"))
         animated = any(c in (z + cx + cy) for c in ("t", "PI", "max"))
         if animated:
+            # Sizes are spelled out instead of read from crop's iw/ih: before FFmpeg 9 those keep the first frame's
+            # value, so every animated zoom slid toward the lower right. Even sizes keep the centre offset whole.
             w2, h2 = w * 2, h * 2
-            parts.append("format=yuv444p")
             if const_zoom:
-                zw, zh = max(w2, round(w2 * float(z))), max(h2, round(h2 * float(z)))
-                parts.append(f"scale={zw}:{zh}:flags=bicubic")
+                zw, zh = (str(max(n, round(n * float(z) / 2) * 2)) for n in (w2, h2))
+                parts.append(f"format=yuv444p,scale={zw}:{zh}:flags=bicubic")
             else:
-                parts.append(
-                    f"scale=w='{_esc(f'max({w2},round({w2}*{z}))')}'"
-                    f":h='{_esc(f'max({h2},round({h2}*{z}))')}'"
-                    ":eval=frame:flags=bilinear"
-                )
+                zw, zh = (f"max({n},2*round({n // 2}*{z}))" for n in (w2, h2))
+                parts.append(f"format=yuv444p,scale=w='{_esc(zw)}':h='{_esc(zh)}':eval=frame:flags=bilinear")
             parts.append(
-                f"crop={w2}:{h2}:x='{_esc(f'(iw-{w2})*clip({cx},0,1)')}'"
-                f":y='{_esc(f'(ih-{h2})*clip({cy},0,1)')}':exact=1"
+                f"crop={w2}:{h2}:x='{_esc(f'({zw}-{w2})*clip({cx},0,1)')}'"
+                f":y='{_esc(f'({zh}-{h2})*clip({cy},0,1)')}':exact=1"
             )
             parts.append(f"scale={w}:{h}:flags=bicubic,format=yuv420p")
         else:
